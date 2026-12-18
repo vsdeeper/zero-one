@@ -1,0 +1,5 @@
+# 本地与 CI 共用的 Rust 版本；升级时改这里，再修掉新版 clippy 报出的问题
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy", "llvm-tools-preview"]

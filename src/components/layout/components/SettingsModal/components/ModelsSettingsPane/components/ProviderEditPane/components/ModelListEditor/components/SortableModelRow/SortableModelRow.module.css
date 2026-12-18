@@ -1,0 +1,64 @@
+.row {
+  width: 100%;
+}
+
+.header {
+  width: 100%;
+}
+
+.handle {
+  cursor: move;
+  color: var(--app-color-text-tertiary);
+}
+
+.handlePlaceholder {
+  width: 24px;
+  flex: none;
+}
+
+.toggle {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  text-align: start;
+}
+
+.title {
+  display: block;
+  min-width: 0;
+}
+
+.body {
+  /* 与标题的间距交给外层 Flex gap */
+  padding-block-end: 12px;
+  padding-inline-start: 32px;
+}
+
+.bodyHidden {
+  display: none;
+}
+
+/* 开关项：标签左、控件右；无校验，压缩与下方档位的间距 */
+.switchField {
+  margin-block-end: 4px;
+}
+
+.switchField :global(.ant-form-item-row) {
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.switchField :global(.ant-form-item-control) {
+  flex: none;
+  width: auto;
+  max-width: none;
+}
+
+.switchField :global(.ant-form-item-additional) {
+  display: none;
+}

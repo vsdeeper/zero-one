@@ -1,0 +1,173 @@
+﻿name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  frontend-static:
+    name: 前端静态检查（Linux）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v6
+      - name: 安装 Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: pnpm typecheck
+
+  frontend-test:
+    name: 前端单测与覆盖率（Linux）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v6
+      - name: 安装 Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # 覆盖率任务已跑全部单测，不再单独 pnpm test
+      - run: pnpm test:coverage
+
+  frontend-windows:
+    name: 前端单测（Windows）
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      # runner 工作区前缀较长，嵌套组件路径会超过 Windows 默认 MAX_PATH
+      - name: 允许 Git 超长路径
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v6
+      - name: 安装 Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # 路径分隔符、快捷键等平台差异只在 Windows 才暴露；lint / 类型 / 覆盖率已在 Linux 跑过，这里只跑单测
+      - run: pnpm test
+
+  rust-fmt:
+    name: Rust 格式检查（Linux）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      # 只读源码，不编译，无需 Tauri 系统依赖
+      - name: 安装 Rust 工具链（版本与组件见 rust-toolchain.toml）
+        working-directory: src-tauri
+        run: rustup toolchain install
+      - name: Cargo fmt
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check
+
+  rust-clippy:
+    name: Rust Clippy（Linux）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: 安装 Tauri Linux 依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: 安装 Rust 工具链（版本与组件见 rust-toolchain.toml）
+        working-directory: src-tauri
+        run: rustup toolchain install
+      - name: Cargo clippy
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+  rust-test:
+    name: Rust 测试与覆盖率（Linux）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: 安装 Tauri Linux 依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: 安装 Rust 工具链（版本与组件见 rust-toolchain.toml）
+        working-directory: src-tauri
+        run: rustup toolchain install
+      - name: 安装 cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+      # 插桩运行全部测试并检查覆盖率门槛，同时完成 ts-rs 绑定与常量的生成；参数见 src-tauri/.cargo/config.toml
+      - name: Cargo test + 覆盖率（SQLite 内存库，零外部依赖）
+        working-directory: src-tauri
+        run: cargo cov
+      - name: 校验共享类型与生成常量无漂移
+        run: git diff --exit-code -- src/lib/api/bindings src/constants/generated
+
+  rust-windows:
+    name: Rust 测试（Windows）
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      # runner 工作区前缀较长，嵌套组件路径会超过 Windows 默认 MAX_PATH
+      - name: 允许 Git 超长路径
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v5
+      - name: 安装 Rust 工具链（版本与组件见 rust-toolchain.toml）
+        working-directory: src-tauri
+        run: rustup toolchain install
+      # 文件占用、reparse point、控制台窗口这些行为只在 Windows 才暴露
+      - name: Cargo test
+        working-directory: src-tauri
+        run: cargo test --all
+
+  rust-macos:
+    name: Rust 测试（macOS）
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: 安装 Rust 工具链（版本与组件见 rust-toolchain.toml）
+        working-directory: src-tauri
+        run: rustup toolchain install
+      # 托盘、自启、Keychain 等 macOS 专属依赖与 cfg 分支只有在这里才会被编译
+      - name: Cargo test
+        working-directory: src-tauri
+        run: cargo test --all
+
+  audit:
+    name: 依赖安全审计（观察期，不阻断）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 先观察误报率；稳定后去掉 continue-on-error 转为强制
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v6
+      - name: 安装 Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # 步骤级也放行，前端审计失败时 Rust 审计仍会执行
+      - name: 前端生产依赖审计
+        continue-on-error: true
+        run: pnpm audit --prod
+      - name: 安装 cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+      - name: Rust 依赖审计
+        continue-on-error: true
+        working-directory: src-tauri
+        run: cargo audit

@@ -1,0 +1,9 @@
+.list {
+  border: 1px solid var(--app-color-border-secondary);
+  border-radius: var(--app-border-radius-lg);
+  overflow: hidden;
+}
+
+.list :global(.ant-listy-item:last-child) {
+  border-bottom: none;
+}

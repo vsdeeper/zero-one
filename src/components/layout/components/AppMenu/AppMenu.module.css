@@ -1,0 +1,7 @@
+.menu {
+  flex: 1;
+  padding: 0 8px;
+  overflow-y: auto;
+  background: transparent;
+  border-inline-end: none !important;
+}

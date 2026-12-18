@@ -1,0 +1,27 @@
+.card {
+  height: 100%;
+}
+
+.icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 12px;
+  font-size: 18px;
+  color: var(--app-color-primary);
+  background: var(--app-color-primary-bg);
+  border-radius: 10px;
+}
+
+.title {
+  margin-bottom: 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--app-color-text-base);
+}
+
+.description {
+  color: var(--app-color-text-secondary);
+}

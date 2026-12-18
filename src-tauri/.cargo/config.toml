@@ -1,0 +1,6 @@
+[alias]
+# 覆盖率门槛只统计核心代码：壳层、命令转发与启动入口需真实运行 Tauri 才会执行
+cov = [
+  "llvm-cov", "--all", "--summary-only", "--fail-under-lines", "85",
+  "--ignore-filename-regex", 'src[/\\](lib|main|state)\.rs$|src[/\\](commands|shell)[/\\]',
+]

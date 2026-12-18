@@ -1,0 +1,20 @@
+.card {
+  border: 1px solid var(--app-color-border-secondary);
+  border-radius: var(--app-border-radius-lg);
+  overflow: hidden;
+}
+
+/* 卡片已有外描边，末行分隔线会和底边叠成双线 */
+.card :global(.ant-listy-item:last-child) {
+  border-bottom: none;
+}
+
+.helpIcon {
+  color: var(--app-color-text-tertiary);
+  cursor: help;
+  font-size: 12px;
+}
+
+.title {
+  margin-block: 0 4px !important;
+}

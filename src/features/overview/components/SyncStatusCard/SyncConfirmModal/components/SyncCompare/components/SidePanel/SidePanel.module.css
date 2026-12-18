@@ -1,0 +1,17 @@
+.panel {
+  flex: 1;
+  min-width: 0;
+  padding: 12px;
+  background: var(--app-color-fill-quaternary);
+  border: 1px solid var(--app-color-border-secondary);
+  border-radius: var(--app-border-radius-lg);
+}
+
+.panelWarning {
+  background: var(--app-color-warning-bg);
+  border-color: var(--app-color-warning-border);
+}
+
+.small {
+  font-size: var(--app-font-size-sm);
+}

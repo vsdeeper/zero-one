@@ -1,0 +1,24 @@
+.card {
+  position: relative;
+  border-radius: var(--app-border-radius-lg);
+}
+
+.delete {
+  position: absolute;
+  inset-block-start: 12px;
+  inset-inline-end: 16px;
+  z-index: 1;
+  line-height: 1;
+}
+
+.form {
+  width: 100%;
+}
+
+.modelsHeader {
+  margin-block: 8px 12px;
+}
+
+.actions {
+  margin-block-start: 16px;
+}

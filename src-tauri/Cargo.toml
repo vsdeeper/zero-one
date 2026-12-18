@@ -1,0 +1,86 @@
+[package]
+name = "zero-one"
+version = "0.1.0"
+description = "Zero One"
+edition = "2021"
+rust-version = "1.77.2"
+default-run = "zero-one"
+
+# Tauri 实际运行的是 lib，bin 只做入口转发
+[lib]
+name = "zero_one_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "zero-one"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+# 设置页选择云盘目录用系统目录选择框
+tauri-plugin-dialog = "2"
+tauri-plugin-store = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# 运行时查询（不用编译期宏）、bundled 静态链接 SQLite，免装数据库
+sqlx = { version = "0.9", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "uuid",
+  "chrono",
+  "migrate",
+  "macros",
+] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 日志落文件：release 下 Windows 没有控制台，stdout 日志会丢失
+tracing-appender = "0.2"
+ts-rs = { version = "12", features = ["chrono-impl"] }
+# 取色结果写入系统剪贴板
+tauri-plugin-clipboard-manager = "2"
+
+# 仅桌面需要：移动端不编入，避免增大包体
+[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+# 桌面端单实例：双开会同时操作同一份库与同步目录
+tauri-plugin-single-instance = "2"
+# 设置页「开机启动」：读写系统自启注册（Windows 为注册表 Run 项）
+tauri-plugin-autostart = "2"
+# 屏幕取色全局快捷键
+tauri-plugin-global-shortcut = "2"
+# 记住窗口位置、大小与最大化状态
+tauri-plugin-window-state = "2"
+# 模型供应商 API Key：系统凭据库（须显式开平台 feature，否则 keyring 3 回落进程内 mock、不落盘）
+keyring = { version = "3", features = [
+  "apple-native",
+  "windows-native",
+  "sync-secret-service",
+  "crypto-rust",
+] }
+
+# 标题栏底色 / 屏幕取色：版本与 tauri 依赖的 windows 保持一致，HWND 类型才能互通
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[dev-dependencies]
+# 供应商列模型等出站 HTTP 用本地 mock 服务器测试，不打真实接口
+wiremock = "0.6"
+# 集成测试的临时应用目录：Drop 时自动清理，panic 也不残留
+tempfile = "3"
+
+[features]
+# 生产构建使用，DO NOT REMOVE
+custom-protocol = ["tauri/custom-protocol"]

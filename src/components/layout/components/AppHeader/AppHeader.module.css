@@ -1,0 +1,16 @@
+.header {
+  border-bottom: 1px solid var(--app-color-border-secondary);
+}
+
+.inner {
+  height: 100%;
+}
+
+/* 提高一级选择器优先级，压过 Typography.Title 自带的 margin。 */
+.inner .title {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

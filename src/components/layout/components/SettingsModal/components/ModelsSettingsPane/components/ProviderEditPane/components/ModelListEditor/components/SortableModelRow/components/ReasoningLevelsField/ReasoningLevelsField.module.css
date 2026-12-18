@@ -1,0 +1,30 @@
+.levelHeader {
+  min-height: 22px;
+}
+
+.levelTierCol {
+  flex: none;
+  width: 140px;
+}
+
+.levelFieldItem {
+  margin-block-end: 0;
+}
+
+.levelFieldItem :global(.ant-form-item-explain) {
+  display: none;
+}
+
+.levelTierSelect {
+  width: 100%;
+}
+
+.levelApiCol {
+  flex: 1;
+  min-width: 0;
+}
+
+.levelActionCol {
+  flex: none;
+  width: 24px;
+}

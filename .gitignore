@@ -1,0 +1,48 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Dependencies
+node_modules
+.pnp
+.pnp.*
+
+# Build output
+dist
+dist-ssr
+*.local
+
+# Tauri / Rust
+src-tauri/target
+src-tauri/gen
+
+# Test coverage
+coverage
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+Thumbs.db
+*.suo
+*.njsproj
+*.sln
+*.sw?
+
+# AI 规则生成产物（源在 agent-rules/，install / rules:render 生成）
+.cursor/rules/
+.claude/rules/
+
+# TypeScript
+*.tsbuildinfo
+
+# 本地数据目录（若 dataDir 指向项目内，库与配置不进版本库）
+/data/

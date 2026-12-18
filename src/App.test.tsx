@@ -1,0 +1,40 @@
+﻿import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...actual,
+    listItems: vi.fn(async () => []),
+    getSyncData: vi.fn(async () => ({ remoteDataDir: '' })),
+    getSyncPreview: vi.fn(async () => ({
+      remoteDir: '',
+      remoteDirExists: false,
+      localDbModified: null,
+      snapshots: [],
+      latestSnapshot: null,
+      localChanged: null,
+      remoteChanged: null,
+      prunableSnapshots: [],
+      snapshotKeep: 3,
+    })),
+    applyStartupPrefs: vi.fn(async () => undefined),
+  };
+});
+
+import App from './App';
+
+describe('App', () => {
+  it('默认展示工作台，点击菜单切到示例页', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: '工作台' })).toBeInTheDocument();
+
+    await user.click(screen.getByText('示例条目'));
+
+    expect(await screen.findByRole('heading', { name: '示例条目' })).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('名称')).toBeInTheDocument();
+  });
+});

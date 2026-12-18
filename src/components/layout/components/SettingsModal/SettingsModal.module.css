@@ -1,0 +1,31 @@
+.body {
+  max-height: var(--modal-body-max-height);
+  overflow: hidden;
+}
+
+.shell {
+  min-height: 420px;
+}
+
+.nav {
+  flex: none;
+  border-inline-end: none !important;
+  padding-block-start: 8px;
+  background: none !important;
+}
+
+.nav > :global(.ant-menu-item) {
+  margin-inline: 0 !important;
+}
+
+.pane {
+  flex: 1;
+  min-width: 0;
+  max-height: var(--modal-body-max-height);
+  overflow-y: auto;
+}
+
+.inset {
+  padding: 16px;
+  padding-inline-end: 24px;
+}

@@ -1,0 +1,68 @@
+:root {
+  /* ===== 布局专用（antd 无对应 token）===== */
+  --content-max-width: 960px;
+  /* 弹框 body 内容区上限：预留标题/页脚与视口边距；min-height 仍按场景自定 */
+  --modal-body-max-height: calc(100vh - 200px);
+
+  /* ===== 滚动条 ===== */
+  --scrollbar-size: 7px;
+  --scrollbar-color: #e5e5e5;
+  --scrollbar-hover-color: #d4d4d4;
+}
+
+/* 暗色：antd 的 --app-* 自动切换，这里只覆盖 antd 无对应的滚动条变量 */
+html[data-theme='dark'] {
+  color-scheme: dark;
+  --scrollbar-color: #2b2b2b;
+  --scrollbar-hover-color: #3c3c3c;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  color: var(--app-color-text-base);
+  background: var(--app-color-bg-base);
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'Noto Sans',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Firefox 等 */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-color) transparent;
+  }
+}
+
+/* Chromium / Safari */
+@supports selector(::-webkit-scrollbar) {
+  *::-webkit-scrollbar {
+    width: var(--scrollbar-size);
+    height: var(--scrollbar-size);
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-color);
+    border-radius: 999px;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-hover-color);
+  }
+}
+
+/* ===== 页面骨架由各页面 CSS Modules 维护，这里只保留全局 reset 与变量 ===== */

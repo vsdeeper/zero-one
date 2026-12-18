@@ -1,0 +1,9 @@
+.hint {
+  color: var(--app-color-text-secondary);
+  cursor: help;
+}
+
+.path {
+  font-size: var(--app-font-size-sm);
+  font-weight: normal;
+}

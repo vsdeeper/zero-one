@@ -1,0 +1,34 @@
+/* 外层铺侧栏底色，右侧面板的圆角才能透出来 */
+.layout {
+  height: 100%;
+  background: var(--app-color-bg-layout);
+}
+
+.sider {
+  overflow: hidden;
+  background: var(--app-color-bg-layout);
+}
+
+/* Sider 把内容包在 children 容器里，flex 落在这里才能让菜单区撑开、设置钉底 */
+.sider :global(.ant-layout-sider-children) {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.settings {
+  padding: 12px;
+}
+
+.main {
+  min-width: 0;
+  overflow: hidden;
+  border-start-start-radius: var(--app-border-radius-lg);
+}
+
+.content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--app-color-bg-base);
+}

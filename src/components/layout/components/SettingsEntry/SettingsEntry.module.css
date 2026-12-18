@@ -1,0 +1,6 @@
+.entry {
+  display: flex;
+  justify-content: flex-start;
+  gap: 10px;
+  font-weight: 500;
+}

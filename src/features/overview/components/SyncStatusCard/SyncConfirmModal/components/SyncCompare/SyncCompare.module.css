@@ -1,0 +1,5 @@
+.arrow {
+  align-self: center;
+  font-size: 16px;
+  color: var(--app-color-primary);
+}

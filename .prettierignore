@@ -1,0 +1,11 @@
+dist
+coverage
+node_modules
+src-tauri/target
+src-tauri/gen
+src/lib/api/bindings
+src/constants/generated
+pnpm-lock.yaml
+*.tsbuildinfo
+.cursor/rules
+.claude/rules

@@ -1,0 +1,54 @@
+.section {
+  margin-top: 24px;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.label {
+  flex-shrink: 0;
+  width: 96px;
+  white-space: nowrap;
+  color: var(--app-color-text-secondary);
+}
+
+.value {
+  flex: 1;
+  min-width: 0;
+  color: var(--app-color-text-base);
+}
+
+.syncInfo {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.time {
+  color: var(--app-color-text-secondary);
+}
+
+.error {
+  margin: 4px 0 12px;
+}
+
+.hint {
+  margin: 0 0 12px;
+}
+
+.actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 8px;
+}
