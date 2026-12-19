@@ -1,7 +1,8 @@
 import { PlusOutlined } from '@ant-design/icons';
 import { Bubble, Prompts, Sender, Welcome } from '@ant-design/x';
-import { Button, Cascader, Flex, Typography } from 'antd';
+import { Button, Flex } from 'antd';
 import AssistantContent from './components/AssistantContent';
+import ModelCascader from './components/ModelCascader';
 import { BUBBLE_ROLES, CHAT_PROMPTS } from './constants';
 import type { AgentChatController } from './hooks/use-agent-chat';
 import styles from './AgentPage.module.css';
@@ -58,14 +59,13 @@ export default function AgentPage({ chat }: AgentPageProps) {
         )}
       </div>
       <div className={styles.composer}>
-        {chat.modelOptions.length === 0 ? (
-          <Typography.Text type="secondary">请先在设置中添加模型供应商和可用模型。</Typography.Text>
-        ) : null}
         <Sender
           value={chat.draft}
           loading={chat.running}
           disabled={chat.modelOptions.length === 0}
-          placeholder="请输入"
+          placeholder={
+            chat.modelOptions.length === 0 ? '请先在设置中添加模型供应商和可用模型。' : '请输入'
+          }
           suffix={false}
           onChange={chat.setDraft}
           onSubmit={(value) => {
@@ -85,19 +85,12 @@ export default function AgentPage({ chat }: AgentPageProps) {
                 disabled={chat.modelOptions.length === 0}
               />
               <Flex align="center" gap={8}>
-                <Cascader
-                  size="small"
-                  variant="borderless"
-                  className={styles.modelSelect}
-                  // Cascader 默认 controlWidth 184px，长模型名会被截断
-                  style={{ width: 'max-content' }}
-                  placeholder="请选择"
-                  allowClear={false}
-                  displayRender={(labels) => <span>{labels.join(' / ')}</span>}
+                <ModelCascader
                   options={chat.cascaderOptions}
                   value={chat.cascaderValue}
-                  disabled={chat.running}
-                  onChange={(value) => chat.setCascaderValue(value?.map(String))}
+                  disabled={chat.running || chat.modelOptions.length === 0}
+                  empty={chat.modelOptions.length === 0}
+                  onChange={chat.setCascaderValue}
                 />
                 {actions}
               </Flex>

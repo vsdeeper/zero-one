@@ -29,7 +29,7 @@ export async function startAgent(
   }
 }
 
-/** 取消指定会话正在进行的循环 */
-export function cancelAgent(sessionId: string): Promise<void> {
-  return call<void>(Command.AgentCancel, { sessionId });
+/** 取消指定会话的指定轮次；启动尚未登记时由后端记下 */
+export function cancelAgent(sessionId: string, turnId: number): Promise<void> {
+  return call<void>(Command.AgentCancel, { sessionId, turnId });
 }

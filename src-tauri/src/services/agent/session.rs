@@ -21,6 +21,23 @@ struct Session {
     items: Vec<Item>,
     cancel: Option<CancellationToken>,
     steer: SteerQueue,
+    /// 当前正在跑的轮次；空闲为 None
+    active_turn: Option<u32>,
+    /// 已登记过的最大轮次；用于丢掉本轮结束后的迟到取消
+    last_turn: u32,
+    /// start 尚未登记时到达的取消
+    pending_cancel_turn: Option<u32>,
+}
+
+fn empty_session() -> Session {
+    Session {
+        items: Vec::new(),
+        cancel: None,
+        steer: Arc::new(Mutex::new(VecDeque::new())),
+        active_turn: None,
+        last_turn: 0,
+        pending_cancel_turn: None,
+    }
 }
 
 /// 内存会话表，挂在 AppState 上
@@ -35,18 +52,27 @@ impl AgentHub {
         }
     }
 
-    /// 取消指定会话正在进行的循环；没有运行中任务时视为成功
-    pub async fn cancel(&self, session_id: &str) -> AppResult<()> {
+    /// 取消指定轮次；启动尚未登记时记下，本轮已结束后的迟到取消忽略
+    pub async fn cancel(&self, session_id: &str, turn_id: u32) -> AppResult<()> {
         let session_id = session_id.trim();
         if session_id.is_empty() {
             return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
         }
-        let sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get(session_id) {
+        let mut sessions = self.sessions.lock().await;
+        let session = sessions
+            .entry(session_id.to_string())
+            .or_insert_with(empty_session);
+        if session.active_turn == Some(turn_id) {
             if let Some(cancel) = &session.cancel {
                 cancel.cancel();
             }
+            return Ok(());
         }
+        // 正在跑别的轮次，或本轮已经结束：迟到取消不能记到下一轮
+        if session.active_turn.is_some() || turn_id <= session.last_turn {
+            return Ok(());
+        }
+        session.pending_cancel_turn = Some(turn_id);
         Ok(())
     }
 
@@ -64,6 +90,7 @@ impl AgentHub {
         let mut sessions = self.sessions.lock().await;
         if let Some(session) = sessions.get_mut(session_id) {
             session.cancel = None;
+            session.active_turn = None;
         }
     }
 
@@ -76,11 +103,15 @@ impl AgentHub {
         emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
     ) -> AppResult<()> {
         let session_id = request.session_id.trim().to_string();
+        let turn_id = request.turn_id;
         let input = request.input.trim().to_string();
         let provider_id = request.provider_id.trim().to_string();
         let model = request.model.trim().to_string();
         if session_id.is_empty() {
             return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
+        }
+        if turn_id == 0 {
+            return Err(AppError::InvalidArgument("轮次不能为空".into()));
         }
         if input.is_empty() {
             return Err(AppError::InvalidArgument("消息不能为空".into()));
@@ -97,15 +128,19 @@ impl AgentHub {
             let mut sessions = self.sessions.lock().await;
             let session = sessions
                 .entry(session_id.clone())
-                .or_insert_with(|| Session {
-                    items: Vec::new(),
-                    cancel: None,
-                    steer: Arc::new(Mutex::new(VecDeque::new())),
-                });
+                .or_insert_with(empty_session);
             if session.cancel.is_some() {
                 return Err(AppError::InvalidArgument("当前会话已有任务在运行".into()));
             }
             session.cancel = Some(cancel.clone());
+            session.active_turn = Some(turn_id);
+            session.last_turn = turn_id;
+            if session.pending_cancel_turn == Some(turn_id) {
+                cancel.cancel();
+            }
+            session.pending_cancel_turn = None;
+            // 先写入用户消息：后续读密钥或解析地址失败时，界面上的提问仍能进入下一轮上下文
+            session.items.push(Item::User { text: input });
         }
 
         let secret = match api_key.map(str::trim).filter(|s| !s.is_empty()) {
@@ -129,46 +164,46 @@ impl AgentHub {
         let steer;
         let history;
         {
-            let mut sessions = self.sessions.lock().await;
-            let Some(session) = sessions.get_mut(&session_id) else {
+            let sessions = self.sessions.lock().await;
+            let Some(session) = sessions.get(&session_id) else {
+                self.clear_cancel(&session_id).await;
                 return Err(AppError::InvalidArgument("会话不存在".into()));
             };
-            session.items.push(Item::User { text: input });
             steer = session.steer.clone();
             history = session.items.clone();
         }
 
         let adapter = Arc::new(OpenAiChatAdapter::new(http.clone(), base_url, secret));
-        let config = AgentConfig::main_chat(
+        let mut config = AgentConfig::main_chat(
             provider_id,
             model,
             request.reasoning_enabled,
             request.reasoning_effort.clone(),
         );
+        config.max_output_tokens = request.max_output_tokens.filter(|value| *value > 0);
         let events = EventSink::main(session_id.clone(), emit.clone());
         let result = runner::run(config, history, adapter, cancel, events, steer).await;
 
         let mut sessions = self.sessions.lock().await;
         if let Some(session) = sessions.get_mut(&session_id) {
             session.cancel = None;
+            session.active_turn = None;
             match &result {
                 Ok(outcome) => session.items = outcome.items.clone(),
-                Err(_) => {
-                    // 失败时至少保留已经写入的用户消息，便于下一轮继续
-                }
+                Err(failure) => session.items = failure.items.clone(),
             }
         }
 
         match result {
             Ok(_) => Ok(()),
-            Err(err) => {
+            Err(failure) => {
                 emit(AgentEventDto::Error {
                     session_id,
                     agent_id: super::config::MAIN_AGENT_ID.to_string(),
                     parent_agent_id: None,
-                    message: err.to_string(),
+                    message: failure.error.to_string(),
                 });
-                Err(err)
+                Err(failure.error)
             }
         }
     }
@@ -210,12 +245,14 @@ mod tests {
                 &Client::new(),
                 AgentStartRequestDto {
                     session_id: " ".into(),
+                    turn_id: 1,
                     input: "hi".into(),
                     provider_id: "deepseek".into(),
                     model: "deepseek-flash".into(),
                     base_url: None,
                     reasoning_enabled: false,
                     reasoning_effort: None,
+                    max_output_tokens: None,
                 },
                 Some("sk-test"),
                 Arc::new(|_| {}),
@@ -245,12 +282,14 @@ mod tests {
             &Client::new(),
             AgentStartRequestDto {
                 session_id: "s1".into(),
+                turn_id: 1,
                 input: "在吗".into(),
                 provider_id: "deepseek".into(),
                 model: "deepseek-flash".into(),
                 base_url: Some(server.uri()),
                 reasoning_enabled: false,
                 reasoning_effort: None,
+                max_output_tokens: None,
             },
             Some("sk-test"),
             Arc::new(move |event| {
@@ -282,6 +321,9 @@ mod tests {
                     items: Vec::new(),
                     cancel: Some(CancellationToken::new()),
                     steer: Arc::new(Mutex::new(VecDeque::new())),
+                    active_turn: Some(1),
+                    last_turn: 1,
+                    pending_cancel_turn: None,
                 },
             );
         }
@@ -291,12 +333,14 @@ mod tests {
                 &Client::new(),
                 AgentStartRequestDto {
                     session_id: s1_id(),
+                    turn_id: 1,
                     input: "hi".into(),
                     provider_id: "deepseek".into(),
                     model: "deepseek-flash".into(),
                     base_url: Some("http://127.0.0.1:1".into()),
                     reasoning_enabled: false,
                     reasoning_effort: None,
+                    max_output_tokens: None,
                 },
                 Some("sk-test"),
                 Arc::new(|_| {}),
@@ -315,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_unknown_session_is_ok() {
         let hub = AgentHub::new();
-        hub.cancel("missing").await.unwrap();
+        hub.cancel("missing", 1).await.unwrap();
         hub.cancel_all().await;
     }
 
@@ -327,12 +371,14 @@ mod tests {
                 &Client::new(),
                 AgentStartRequestDto {
                     session_id: "s1".into(),
+                    turn_id: 1,
                     input: "hi".into(),
                     provider_id: "unknown".into(),
                     model: "deepseek-flash".into(),
                     base_url: None,
                     reasoning_enabled: false,
                     reasoning_effort: None,
+                    max_output_tokens: None,
                 },
                 Some("sk-test"),
                 Arc::new(|_| {}),
@@ -356,18 +402,309 @@ mod tests {
             &Client::new(),
             AgentStartRequestDto {
                 session_id: "s1".into(),
+                turn_id: 1,
                 input: "再试".into(),
                 provider_id: "deepseek".into(),
                 model: "deepseek-flash".into(),
                 base_url: Some(server.uri()),
                 reasoning_enabled: false,
                 reasoning_effort: None,
+                max_output_tokens: None,
             },
             Some("sk-test"),
             Arc::new(|_| {}),
         )
         .await
         .unwrap();
+    }
+
+    fn request_body(request: &wiremock::Request) -> String {
+        String::from_utf8_lossy(&request.body).into_owned()
+    }
+
+    #[tokio::test]
+    async fn failed_start_keeps_user_message_for_next_turn() {
+        let hub = AgentHub::new();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                session_id: "s1".into(),
+                turn_id: 1,
+                input: "先问一句".into(),
+                provider_id: "unknown".into(),
+                model: "deepseek-flash".into(),
+                base_url: None,
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: None,
+            },
+            Some("sk-test"),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap_err();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                session_id: "s1".into(),
+                turn_id: 1,
+                input: "再试".into(),
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                base_url: Some(server.uri()),
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: None,
+            },
+            Some("sk-test"),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body = request_body(requests.last().unwrap());
+        assert!(body.contains("先问一句"));
+        assert!(body.contains("再试"));
+    }
+
+    #[tokio::test]
+    async fn stream_failure_keeps_partial_assistant_for_next_turn() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\ndata: not-json\n\n",
+                    ),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let hub = AgentHub::new();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                session_id: "s1".into(),
+                turn_id: 1,
+                input: "在吗".into(),
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                base_url: Some(server.uri()),
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: None,
+            },
+            Some("sk-test"),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap_err();
+
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                session_id: "s1".into(),
+                turn_id: 1,
+                input: "继续".into(),
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                base_url: Some(server.uri()),
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: None,
+            },
+            Some("sk-test"),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let body = request_body(&requests[1]);
+        assert!(body.contains("半截"));
+        assert!(body.contains("继续"));
+    }
+
+    #[tokio::test]
+    async fn length_finish_fails_and_keeps_truncated_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"截断了\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+                    ),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let hub = AgentHub::new();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_clone = events.clone();
+        let err = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    session_id: "s1".into(),
+                    turn_id: 1,
+                    input: "写长文".into(),
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                Some("sk-test"),
+                Arc::new(move |event| {
+                    events_clone.lock().unwrap().push(event);
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Config(ref msg) if msg.contains("长度上限")));
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            AgentEventDto::Error { message, .. } if message.contains("长度上限")
+        )));
+
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                session_id: "s1".into(),
+                turn_id: 1,
+                input: "接着写".into(),
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                base_url: Some(server.uri()),
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: None,
+            },
+            Some("sk-test"),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body = request_body(&requests[1]);
+        assert!(body.contains("截断了"));
+        assert!(body.contains("接着写"));
+    }
+
+    #[tokio::test]
+    async fn stream_error_chunk_keeps_partial_assistant_for_next_turn() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\n",
+                        "data: {\"choices\":[],\"error\":{\"message\":\"The model failed to generate a complete response. Please retry.\"}}\n\n",
+                    )),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let hub = AgentHub::new();
+        let err = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    session_id: "s1".into(),
+                    turn_id: 1,
+                    input: "在吗".into(),
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: Some(4096),
+                },
+                Some("sk-test"),
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Config(ref msg) if msg.contains("failed to generate")));
+
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                session_id: "s1".into(),
+                turn_id: 1,
+                input: "继续".into(),
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                base_url: Some(server.uri()),
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: Some(4096),
+            },
+            Some("sk-test"),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = request_body(&requests[0]);
+        assert!(first.contains("\"max_tokens\":4096"));
+        let second = request_body(&requests[1]);
+        assert!(second.contains("半截"));
+        assert!(second.contains("继续"));
     }
 
     #[tokio::test]
@@ -394,12 +731,14 @@ mod tests {
                     &Client::new(),
                     AgentStartRequestDto {
                         session_id: "s1".into(),
+                        turn_id: 1,
                         input: "在吗".into(),
                         provider_id: "deepseek".into(),
                         model: "deepseek-flash".into(),
                         base_url: Some(server.uri()),
                         reasoning_enabled: false,
                         reasoning_effort: None,
+                        max_output_tokens: None,
                     },
                     Some("sk-test"),
                     Arc::new(move |event| {
@@ -410,12 +749,127 @@ mod tests {
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        hub.cancel("s1").await.unwrap();
+        hub.cancel("s1", 1).await.unwrap();
         start.await.unwrap().unwrap();
 
         let got = events.lock().unwrap();
         assert!(got.iter().any(
             |event| matches!(event, AgentEventDto::TurnFinished { cancelled, .. } if *cancelled)
         ));
+    }
+
+    #[tokio::test]
+    async fn cancel_before_start_stops_the_same_turn() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let hub = AgentHub::new();
+        hub.cancel("s1", 1).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_clone = events.clone();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                session_id: "s1".into(),
+                turn_id: 1,
+                input: "在吗".into(),
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                base_url: Some(server.uri()),
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: None,
+            },
+            Some("sk-test"),
+            Arc::new(move |event| {
+                events_clone.lock().unwrap().push(event);
+            }),
+        )
+        .await
+        .unwrap();
+
+        {
+            let got = events.lock().unwrap();
+            assert!(got.iter().any(
+                |event| matches!(event, AgentEventDto::TurnFinished { cancelled, .. } if *cancelled)
+            ));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_cancel_of_finished_turn_does_not_stop_next_turn() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let hub = AgentHub::new();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                session_id: "s1".into(),
+                turn_id: 1,
+                input: "先问".into(),
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                base_url: Some(server.uri()),
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: None,
+            },
+            Some("sk-test"),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        hub.cancel("s1", 1).await.unwrap();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_clone = events.clone();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                session_id: "s1".into(),
+                turn_id: 2,
+                input: "再问".into(),
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                base_url: Some(server.uri()),
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: None,
+            },
+            Some("sk-test"),
+            Arc::new(move |event| {
+                events_clone.lock().unwrap().push(event);
+            }),
+        )
+        .await
+        .unwrap();
+
+        let got = events.lock().unwrap();
+        assert!(got.iter().any(
+            |event| matches!(event, AgentEventDto::TurnFinished { cancelled, .. } if !cancelled)
+        ));
+        assert!(got.iter().any(|event| matches!(
+            event,
+            AgentEventDto::TextDelta { text, .. } if text == "你好"
+        )));
     }
 }

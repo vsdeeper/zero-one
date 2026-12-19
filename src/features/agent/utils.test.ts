@@ -88,6 +88,15 @@ describe('agent utils', () => {
       reasoningEnabled: false,
       reasoningEffort: null,
     });
+    expect(
+      resolveChatReasoning({
+        ...flash,
+        reasoningLevels: [],
+      }),
+    ).toEqual({
+      reasoningEnabled: true,
+      reasoningEffort: null,
+    });
     expect(resolveProviderBaseUrl('deepseek')).toBe('https://api.deepseek.com');
     expect(resolveProviderBaseUrl('unknown')).toBeNull();
   });

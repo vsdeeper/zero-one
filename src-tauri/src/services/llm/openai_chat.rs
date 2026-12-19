@@ -89,12 +89,17 @@ where
             tools: BTreeMap::new(),
             emitted_tools: false,
             finished: false,
+            stop_reason: None,
+            pending_error: None,
             cancel,
         },
         |mut state| async move {
             loop {
                 if let Some(event) = state.pending.pop_front_event() {
                     return Some((Ok(event), state));
+                }
+                if let Some(err) = state.pending_error.take() {
+                    return Some((Err(err), state));
                 }
                 if state.finished {
                     return None;
@@ -126,30 +131,30 @@ where
                     Some(Ok(bytes)) => {
                         for payload in state.decoder.push(bytes.as_ref()) {
                             if let Err(err) = ingest_payload(&mut state, &payload) {
+                                // 同一段字节里可能已解析出增量，先吐完再报错
+                                state.pending_error = Some(err);
                                 state.finished = true;
-                                return Some((Err(err), state));
+                                break;
                             }
                         }
                     }
                     Some(Err(err)) => {
+                        state.pending_error = Some(AppError::from(err));
                         state.finished = true;
-                        return Some((Err(AppError::from(err)), state));
                     }
                     None => {
                         for payload in state.decoder.finish() {
                             if let Err(err) = ingest_payload(&mut state, &payload) {
+                                state.pending_error = Some(err);
                                 state.finished = true;
-                                return Some((Err(err), state));
+                                break;
                             }
                         }
-                        if !state.emitted_tools {
-                            flush_tool_calls(&mut state);
-                        }
-                        if !state.finished {
-                            state.pending.push(StreamEvent::Done {
-                                stop_reason: StopReason::Stop,
-                            });
-                            state.finished = true;
+                        if state.pending_error.is_none() {
+                            if !state.emitted_tools {
+                                flush_tool_calls(&mut state);
+                            }
+                            finish_stream(&mut state);
                         }
                     }
                 }
@@ -165,6 +170,8 @@ struct StreamState<S> {
     tools: BTreeMap<u32, ToolAcc>,
     emitted_tools: bool,
     finished: bool,
+    stop_reason: Option<StopReason>,
+    pending_error: Option<AppError>,
     cancel: CancellationToken,
 }
 
@@ -199,12 +206,7 @@ fn ingest_payload<S>(state: &mut StreamState<S>, payload: &str) -> AppResult<()>
         if !state.emitted_tools {
             flush_tool_calls(state);
         }
-        if !state.finished {
-            state.pending.push(StreamEvent::Done {
-                stop_reason: StopReason::Stop,
-            });
-            state.finished = true;
-        }
+        finish_stream(state);
         return Ok(());
     }
 
@@ -216,6 +218,11 @@ fn ingest_payload<S>(state: &mut StreamState<S>, payload: &str) -> AppResult<()>
             input_tokens: usage.prompt_tokens.unwrap_or(0),
             output_tokens: usage.completion_tokens.unwrap_or(0),
         });
+    }
+
+    // DeepSeek 生成开始后失败时，最后一块带 error 且 choices 为空，也不会再发 [DONE]
+    if let Some(error) = chunk.error {
+        return Err(stream_chunk_error(error));
     }
 
     let Some(choice) = chunk.choices.into_iter().next() else {
@@ -245,11 +252,44 @@ fn ingest_payload<S>(state: &mut StreamState<S>, payload: &str) -> AppResult<()>
         }
     }
 
-    if choice.finish_reason.filter(|s| !s.is_empty()).is_some() && !state.emitted_tools {
-        flush_tool_calls(state);
+    if let Some(reason) = choice.finish_reason.filter(|s| !s.is_empty()) {
+        if !state.emitted_tools {
+            flush_tool_calls(state);
+        }
+        state.stop_reason = Some(map_finish_reason(&reason));
     }
 
     Ok(())
+}
+
+/// 把上游 finish_reason 收成内部结束原因；未知值不当成正常完成
+fn map_finish_reason(reason: &str) -> StopReason {
+    match reason {
+        "stop" => StopReason::Stop,
+        "length" => StopReason::Length,
+        "tool_calls" => StopReason::ToolCalls,
+        _ => StopReason::Other,
+    }
+}
+
+/// 上游中途失败块的可读错误；没有 message 时给固定文案
+fn stream_chunk_error(error: ChatStreamError) -> AppError {
+    let message = error
+        .message
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "模型生成失败".into());
+    AppError::Config(message)
+}
+
+fn finish_stream<S>(state: &mut StreamState<S>) {
+    if state.finished {
+        return;
+    }
+    state.pending.push(StreamEvent::Done {
+        stop_reason: state.stop_reason.unwrap_or(StopReason::Stop),
+    });
+    state.finished = true;
 }
 
 fn flush_tool_calls<S>(state: &mut StreamState<S>) {
@@ -344,9 +384,10 @@ fn take_assistant_message(items: &[Item], start: usize) -> (Value, usize) {
         }
     }
 
+    // DeepSeek 要求 content 为非 null 字符串；思考中取消或只留下 tool_calls 时正文为空
     let mut message = json!({
         "role": "assistant",
-        "content": if content.is_empty() { Value::Null } else { Value::String(content) },
+        "content": content,
     });
     if !reasoning.is_empty() {
         message["reasoning_content"] = Value::String(reasoning);
@@ -380,6 +421,10 @@ fn build_request_body(req: &ModelRequest) -> Value {
         body["reasoning_effort"] = Value::String("none".into());
     }
 
+    if let Some(max_tokens) = req.max_output_tokens.filter(|value| *value > 0) {
+        body["max_tokens"] = json!(max_tokens);
+    }
+
     if !req.tools.is_empty() {
         body["tools"] = Value::Array(
             req.tools
@@ -407,6 +452,14 @@ struct ChatChunk {
     choices: Vec<ChatChoice>,
     #[serde(default)]
     usage: Option<ChatUsage>,
+    #[serde(default)]
+    error: Option<ChatStreamError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatStreamError {
+    #[serde(default)]
+    message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -497,6 +550,7 @@ mod tests {
             model: "deepseek-flash".into(),
             reasoning_enabled: true,
             reasoning_effort: Some("high".into()),
+            max_output_tokens: None,
         }
     }
 
@@ -527,6 +581,32 @@ mod tests {
         assert_eq!(messages[1]["tool_calls"][0]["id"], "c1");
         assert_eq!(messages[2]["role"], "tool");
         assert_eq!(messages[2]["tool_call_id"], "c1");
+    }
+
+    #[test]
+    fn empty_assistant_content_is_empty_string() {
+        let reasoning_only = items_to_messages(&[
+            Item::User { text: "问".into() },
+            Item::Reasoning {
+                text: Some("想".into()),
+                opaque: None,
+            },
+        ]);
+        assert_eq!(reasoning_only[1]["role"], "assistant");
+        assert_eq!(reasoning_only[1]["content"], "");
+        assert_eq!(reasoning_only[1]["reasoning_content"], "想");
+
+        let tools_only = items_to_messages(&[
+            Item::User { text: "问".into() },
+            Item::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{\"path\":\"a.rs\"}".into(),
+            },
+        ]);
+        assert_eq!(tools_only[1]["role"], "assistant");
+        assert_eq!(tools_only[1]["content"], "");
+        assert_eq!(tools_only[1]["tool_calls"][0]["id"], "c1");
     }
 
     #[tokio::test]
@@ -628,6 +708,197 @@ mod tests {
         assert!(
             matches!(err, AppError::Config(ref msg) if msg.contains("401") && msg.contains("invalid api key"))
         );
+    }
+
+    async fn collect_finish_reason(reason: &str) -> Vec<StreamEvent> {
+        let server = MockServer::start().await;
+        let finish = format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"{reason}"}}]}}"#);
+        let body = sse(&[r#"{"choices":[{"delta":{"content":"半截"}}]}"#, &finish]);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+
+        let adapter = OpenAiChatAdapter::new(Client::new(), server.uri(), "sk-test");
+        collect_events(&adapter, sample_request()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn maps_length_finish_reason() {
+        let events = collect_finish_reason("length").await;
+        assert!(events.contains(&StreamEvent::TextDelta("半截".into())));
+        assert!(matches!(
+            events.last(),
+            Some(StreamEvent::Done {
+                stop_reason: StopReason::Length
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn maps_tool_calls_finish_reason() {
+        let events = collect_finish_reason("tool_calls").await;
+        assert!(matches!(
+            events.last(),
+            Some(StreamEvent::Done {
+                stop_reason: StopReason::ToolCalls
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn maps_content_filter_finish_reason_to_other() {
+        let events = collect_finish_reason("content_filter").await;
+        assert!(matches!(
+            events.last(),
+            Some(StreamEvent::Done {
+                stop_reason: StopReason::Other
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn maps_aborted_finish_reason_to_other() {
+        let events = collect_finish_reason("aborted").await;
+        assert!(events.contains(&StreamEvent::TextDelta("半截".into())));
+        assert!(matches!(
+            events.last(),
+            Some(StreamEvent::Done {
+                stop_reason: StopReason::Other
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_error_chunk_fails_after_partial_text() {
+        let server = MockServer::start().await;
+        // 失败块之后没有 [DONE]，模拟 DeepSeek 生成中途出错
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\n",
+            "data: {\"choices\":[],\"error\":{\"type\":\"api_error\",\"message\":\"The model failed to generate a complete response. Please retry.\"},\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+
+        let adapter = OpenAiChatAdapter::new(Client::new(), server.uri(), "sk-test");
+        let mut stream = adapter
+            .stream(sample_request(), CancellationToken::new())
+            .await
+            .unwrap();
+        let mut saw_text = false;
+        let mut saw_usage = false;
+        let mut stream_err = None;
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(StreamEvent::TextDelta(text)) if text == "半截" => saw_text = true,
+                Ok(StreamEvent::Usage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                }) => saw_usage = true,
+                Ok(StreamEvent::Done { .. }) => panic!("error 块不应被收成成功结束"),
+                Ok(_) => {}
+                Err(err) => {
+                    stream_err = Some(err);
+                    break;
+                }
+            }
+        }
+
+        assert!(saw_text);
+        assert!(saw_usage);
+        assert!(matches!(
+            stream_err,
+            Some(AppError::Config(ref msg)) if msg.contains("failed to generate")
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_error_chunk_without_message_uses_fallback() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"choices\":[],\"error\":{\"type\":\"api_error\"}}\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let adapter = OpenAiChatAdapter::new(Client::new(), server.uri(), "sk-test");
+        let mut stream = adapter
+            .stream(sample_request(), CancellationToken::new())
+            .await
+            .unwrap();
+        let err = loop {
+            match stream.next().await {
+                Some(Ok(_)) => {}
+                Some(Err(err)) => break err,
+                None => panic!("缺少 message 的 error 块应失败"),
+            }
+        };
+        assert!(matches!(err, AppError::Config(ref msg) if msg == "模型生成失败"));
+    }
+
+    #[tokio::test]
+    async fn sends_max_tokens_when_configured() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(json!({ "max_tokens": 8192 })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse(&[
+                        r#"{"choices":[{"delta":{"content":"你好"}}]}"#,
+                        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                    ])),
+            )
+            .mount(&server)
+            .await;
+
+        let adapter = OpenAiChatAdapter::new(Client::new(), server.uri(), "sk-test");
+        let mut req = sample_request();
+        req.max_output_tokens = Some(8192);
+        let events = collect_events(&adapter, req).await.unwrap();
+        assert!(events.contains(&StreamEvent::TextDelta("你好".into())));
+    }
+
+    #[tokio::test]
+    async fn omits_max_tokens_when_unset() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse(&[
+                        r#"{"choices":[{"delta":{"content":"你好"}}]}"#,
+                        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                    ])),
+            )
+            .mount(&server)
+            .await;
+
+        let adapter = OpenAiChatAdapter::new(Client::new(), server.uri(), "sk-test");
+        collect_events(&adapter, sample_request()).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert!(body.get("max_tokens").is_none());
     }
 
     #[tokio::test]

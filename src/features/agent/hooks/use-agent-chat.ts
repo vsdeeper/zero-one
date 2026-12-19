@@ -27,6 +27,8 @@ export function useAgentChat() {
   // 同步挡住 loading 生效前的重复提交；running 只驱动界面
   const runningRef = useRef(false);
   const errorNotifiedRef = useRef(false);
+  // Channel 可能晚于 agent_start 落定；sessionId 整段会话复用，用轮次丢掉上一轮迟到事件
+  const turnRef = useRef(0);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
   const [running, setRunning] = useState(false);
@@ -36,10 +38,13 @@ export function useAgentChat() {
   const [selectedReasoning, setSelectedReasoning] = useState<ReasoningTier>();
 
   const modelOptions = useMemo(() => listChatModelOptions(settings.items), [settings.items]);
+  // 手选模型若已不在当前列表，回落默认项，避免级联框画出内部 value
   const modelValue =
-    selectedModel === undefined
-      ? pickDefaultModelValue(modelOptions)
-      : (selectedModel ?? undefined);
+    selectedModel === null
+      ? undefined
+      : selectedModel && modelOptions.some((item) => item.value === selectedModel)
+        ? selectedModel
+        : pickDefaultModelValue(modelOptions);
   const selectedOption = modelOptions.find((item) => item.value === modelValue);
   const currentModel = selectedOption
     ? findProviderModel(settings.items, selectedOption.providerId, selectedOption.modelId)
@@ -84,7 +89,8 @@ export function useAgentChat() {
     setRunning(false);
   };
 
-  const handleEvent = (event: AgentEventDto) => {
+  const handleEvent = (event: AgentEventDto, turn: number) => {
+    if (turn !== turnRef.current || !runningRef.current) return;
     if (event.sessionId !== sessionIdRef.current) return;
     if (event.kind === 'textDelta') {
       appendAssistantDelta('text', event.text);
@@ -118,6 +124,7 @@ export function useAgentChat() {
 
     runningRef.current = true;
     errorNotifiedRef.current = false;
+    const turn = ++turnRef.current;
     setMessages((current) => [
       ...current,
       {
@@ -143,27 +150,32 @@ export function useAgentChat() {
       await startAgent(
         {
           sessionId: sessionIdRef.current,
+          turnId: turn,
           input,
           providerId: option.providerId,
           model: option.modelId,
           baseUrl: resolveProviderBaseUrl(option.providerId),
           reasoningEnabled: reasoning.reasoningEnabled,
           reasoningEffort: reasoning.reasoningEffort,
+          maxOutputTokens: model?.maxOutputTokens ?? null,
         },
-        handleEvent,
+        (event) => handleEvent(event, turn),
       );
     } catch (error) {
+      if (turn !== turnRef.current) return;
       if (!errorNotifiedRef.current) {
         message.error(toErrorMessage(error));
       }
-      finishAssistant();
+      if (runningRef.current) {
+        finishAssistant();
+      }
     }
   };
 
   const cancel = async () => {
     if (!runningRef.current) return;
     try {
-      await cancelAgent(sessionIdRef.current);
+      await cancelAgent(sessionIdRef.current, turnRef.current);
     } catch (error) {
       message.error(toErrorMessage(error));
     }

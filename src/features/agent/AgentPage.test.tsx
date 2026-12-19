@@ -1,9 +1,27 @@
 import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderWithProviders } from '@tests/render';
 import AgentPage from './AgentPage';
 import type { AgentChatController } from './hooks/use-agent-chat';
+
+const OriginalResizeObserver = window.ResizeObserver;
+
+/** 模拟浏览器：observe 后立刻回调，用来暴露重复绑定造成的同步循环 */
+class ImmediateResizeObserver {
+  private readonly callback: ResizeObserverCallback;
+
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+  }
+
+  observe(): void {
+    this.callback([], this as unknown as ResizeObserver);
+  }
+
+  unobserve(): void {}
+  disconnect(): void {}
+}
 
 function createChat(overrides: Partial<AgentChatController> = {}): AgentChatController {
   return {
@@ -49,8 +67,15 @@ function createChat(overrides: Partial<AgentChatController> = {}): AgentChatCont
 }
 
 describe('AgentPage', () => {
+  beforeEach(() => {
+    window.ResizeObserver = ImmediateResizeObserver as unknown as typeof ResizeObserver;
+    globalThis.ResizeObserver = window.ResizeObserver;
+  });
+
   afterEach(() => {
     vi.useRealTimers();
+    window.ResizeObserver = OriginalResizeObserver;
+    globalThis.ResizeObserver = OriginalResizeObserver;
   });
 
   it('空会话展示欢迎与快捷提示，点击提示会发送', async () => {
@@ -138,6 +163,21 @@ describe('AgentPage', () => {
     await user.click(await screen.findByText('Flash'));
     await user.click(await screen.findByText('low'));
     expect(chat.setCascaderValue).toHaveBeenCalledWith(['deepseek::deepseek-flash', 'low']);
+  });
+
+  it('打开级联后第一列上方显示弱化的模型标题', async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<AgentPage chat={createChat()} />);
+    await user.click(screen.getByRole('combobox'));
+    expect(await screen.findByText('模型')).toBeInTheDocument();
+  });
+
+  it('展开带推理的模型后第二列上方显示推理等级标题', async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<AgentPage chat={createChat()} />);
+    await user.click(screen.getByRole('combobox'));
+    await user.click(await screen.findByText('Flash'));
+    expect(await screen.findByText('推理等级')).toBeInTheDocument();
   });
 
   it('多段思考按流式顺序穿插在正文之间', () => {
@@ -254,6 +294,23 @@ describe('AgentPage', () => {
     expect(screen.queryByText('Flash / high')).not.toBeInTheDocument();
   });
 
+  it('未开启推理时下拉不显示推理等级标题', async () => {
+    const user = userEvent.setup();
+    renderWithProviders(
+      <AgentPage
+        chat={createChat({
+          reasoningOptions: [],
+          reasoningValue: undefined,
+          cascaderOptions: [{ value: 'deepseek::deepseek-flash', label: 'Flash', title: '' }],
+          cascaderValue: ['deepseek::deepseek-flash'],
+        })}
+      />,
+    );
+    await user.click(screen.getByRole('combobox'));
+    expect(await screen.findByText('模型')).toBeInTheDocument();
+    expect(screen.queryByText('推理等级')).not.toBeInTheDocument();
+  });
+
   it('未配置模型时提示去设置', () => {
     renderWithProviders(
       <AgentPage
@@ -267,6 +324,12 @@ describe('AgentPage', () => {
         })}
       />,
     );
-    expect(screen.getByText('请先在设置中添加模型供应商和可用模型。')).toBeInTheDocument();
+    expect(
+      screen.getByPlaceholderText('请先在设置中添加模型供应商和可用模型。'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('请先在设置中添加模型供应商和可用模型。')).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('请输入')).not.toBeInTheDocument();
+    expect(screen.getByText('暂无可选模型')).toBeInTheDocument();
+    expect(screen.queryByText('请选择')).not.toBeInTheDocument();
   });
 });

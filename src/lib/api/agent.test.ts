@@ -39,12 +39,14 @@ describe('agent api', () => {
     await startAgent(
       {
         sessionId: 's1',
+        turnId: 1,
         input: '在吗',
         providerId: 'deepseek',
         model: 'deepseek-flash',
         baseUrl: 'https://api.deepseek.com',
         reasoningEnabled: true,
         reasoningEffort: 'high',
+        maxOutputTokens: 8192,
       },
       onEvent,
     );
@@ -64,12 +66,14 @@ describe('agent api', () => {
     const error = await startAgent(
       {
         sessionId: 's1',
+        turnId: 1,
         input: '在吗',
         providerId: 'deepseek',
         model: 'deepseek-flash',
         baseUrl: null,
         reasoningEnabled: false,
         reasoningEffort: null,
+        maxOutputTokens: null,
       },
       vi.fn(),
     ).catch((item: unknown) => item);
@@ -82,12 +86,14 @@ describe('agent api', () => {
     const error = await startAgent(
       {
         sessionId: 's1',
+        turnId: 1,
         input: '在吗',
         providerId: 'deepseek',
         model: 'deepseek-flash',
         baseUrl: null,
         reasoningEnabled: false,
         reasoningEffort: null,
+        maxOutputTokens: null,
       },
       vi.fn(),
     ).catch((item: unknown) => item);
@@ -95,9 +101,9 @@ describe('agent api', () => {
     expect(error).toMatchObject({ code: null, message: 'channel closed' });
   });
 
-  it('取消命令带上 sessionId', async () => {
+  it('取消命令带上 sessionId 与 turnId', async () => {
     invokeMock.mockResolvedValue(undefined);
-    await cancelAgent('s1');
-    expect(invokeMock).toHaveBeenCalledWith('agent_cancel', { sessionId: 's1' });
+    await cancelAgent('s1', 1);
+    expect(invokeMock).toHaveBeenCalledWith('agent_cancel', { sessionId: 's1', turnId: 1 });
   });
 });

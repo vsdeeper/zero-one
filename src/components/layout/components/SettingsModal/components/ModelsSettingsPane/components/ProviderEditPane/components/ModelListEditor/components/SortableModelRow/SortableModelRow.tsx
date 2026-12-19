@@ -16,7 +16,13 @@ import {
 } from 'antd';
 import type { FormListFieldData } from 'antd/es/form/FormList';
 import type { CSSProperties } from 'react';
-import { createDefaultReasoningLevels } from '@/components/model-providers';
+import {
+  createDefaultReasoningLevels,
+  kToTokens,
+  mapEffortLevelsToReasoning,
+  resolveTokenInputMaxK,
+  tokensToK,
+} from '@/components/model-providers';
 import type { ProviderModel } from '@/types/provider';
 import ReasoningLevelsField from './components/ReasoningLevelsField';
 import styles from './SortableModelRow.module.css';
@@ -64,13 +70,36 @@ export default function SortableModelRow({
     boolean | undefined;
   const reasoningLevels = Form.useWatch([listName, field.name, 'reasoningLevels'], form) as
     ProviderModel['reasoningLevels'] | undefined;
+  // 支持集没有可见控件，Form.useWatch 读不到未挂载字段，从 store 取
+  const effortSupportedLevels = form.getFieldValue([
+    listName,
+    field.name,
+    'effortSupportedLevels',
+  ]) as ProviderModel['effortSupportedLevels'];
+  const listedContextWindow = form.getFieldValue([
+    listName,
+    field.name,
+    'listedContextWindow',
+  ]) as ProviderModel['listedContextWindow'];
+  const listedMaxOutputTokens = form.getFieldValue([
+    listName,
+    field.name,
+    'listedMaxOutputTokens',
+  ]) as ProviderModel['listedMaxOutputTokens'];
 
   const seedReasoningLevelsIfEmpty = (enabled: boolean) => {
     if (!enabled) return;
     const path = [listName, field.name, 'reasoningLevels'] as const;
     const levels = form.getFieldValue(path) as ProviderModel['reasoningLevels'] | undefined;
     if (levels?.length) return;
-    form.setFieldValue(path, createDefaultReasoningLevels(providerId));
+    const supported = form.getFieldValue([listName, field.name, 'effortSupportedLevels']) as
+      ProviderModel['effortSupportedLevels'] | undefined;
+    form.setFieldValue(
+      path,
+      supported?.length
+        ? mapEffortLevelsToReasoning(supported, providerId)
+        : createDefaultReasoningLevels(providerId),
+    );
   };
 
   const style: CSSProperties = {
@@ -144,13 +173,37 @@ export default function SortableModelRow({
             </Form.Item>
           </Col>
           <Col span={12}>
-            <Form.Item label="上下文窗口" name={[field.name, 'contextWindow']}>
-              <InputNumber style={{ width: '100%' }} min={1} placeholder="请输入" />
+            <Form.Item
+              label="上下文窗口（K）"
+              name={[field.name, 'contextWindow']}
+              tooltip="按 K 填写，1K = 1024 token。有上限时不能超过该模型允许的最大值。"
+              getValueProps={(value: number | null) => ({ value: tokensToK(value) })}
+              getValueFromEvent={(value: number | null) => kToTokens(value)}
+            >
+              <InputNumber
+                style={{ width: '100%' }}
+                min={1}
+                max={resolveTokenInputMaxK(listedContextWindow)}
+                precision={0}
+                placeholder="请输入"
+              />
             </Form.Item>
           </Col>
           <Col span={12}>
-            <Form.Item label="最大输出 token 数" name={[field.name, 'maxOutputTokens']}>
-              <InputNumber style={{ width: '100%' }} min={1} placeholder="请输入" />
+            <Form.Item
+              label="最大输出（K）"
+              name={[field.name, 'maxOutputTokens']}
+              tooltip="按 K 填写，1K = 1024 token。有上限时不能超过该模型允许的最大值。"
+              getValueProps={(value: number | null) => ({ value: tokensToK(value) })}
+              getValueFromEvent={(value: number | null) => kToTokens(value)}
+            >
+              <InputNumber
+                style={{ width: '100%' }}
+                min={1}
+                max={resolveTokenInputMaxK(listedMaxOutputTokens)}
+                precision={0}
+                placeholder="请输入"
+              />
             </Form.Item>
           </Col>
           <Col span={24}>
@@ -177,6 +230,19 @@ export default function SortableModelRow({
               valuePropName="checked"
               tooltip="开关为功能级；档位 off 为任务级无思考"
               colon={false}
+              dependencies={[[listName, field.name, 'reasoningLevels']]}
+              rules={[
+                {
+                  validator: async (_, enabled: boolean) => {
+                    if (!enabled) return;
+                    const levels = form.getFieldValue([listName, field.name, 'reasoningLevels']) as
+                      ProviderModel['reasoningLevels'] | undefined;
+                    if (!levels?.length) {
+                      throw new Error('请至少保留一个推理档位');
+                    }
+                  },
+                },
+              ]}
             >
               <Switch onChange={seedReasoningLevelsIfEmpty} />
             </Form.Item>
@@ -188,6 +254,7 @@ export default function SortableModelRow({
                 fieldName={field.name}
                 providerId={providerId}
                 reasoningLevels={reasoningLevels}
+                effortSupportedLevels={effortSupportedLevels}
               />
             </Col>
           ) : null}

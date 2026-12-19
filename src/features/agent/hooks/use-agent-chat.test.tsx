@@ -2,6 +2,7 @@ import { act, renderHook, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWrapper } from '@tests/render';
 import { setProvidersSettings } from '@/components/model-providers/store';
+import type { AgentEventDto } from '@/lib/api';
 
 const { startAgent, cancelAgent } = vi.hoisted(() => ({
   startAgent: vi.fn(),
@@ -92,8 +93,10 @@ describe('useAgentChat', () => {
       expect.objectContaining({
         providerId: 'deepseek',
         model: 'deepseek-flash',
+        turnId: 1,
         reasoningEnabled: true,
         reasoningEffort: 'high',
+        maxOutputTokens: 8192,
       }),
       expect.any(Function),
     );
@@ -159,6 +162,7 @@ describe('useAgentChat', () => {
       expect.objectContaining({
         reasoningEnabled: true,
         reasoningEffort: 'low',
+        maxOutputTokens: 8192,
       }),
       expect.any(Function),
     );
@@ -175,11 +179,30 @@ describe('useAgentChat', () => {
     expect(result.current.modelValue).toBeUndefined();
   });
 
+  it('已选模型从配置中消失后回落默认项', async () => {
+    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    await waitFor(() => {
+      expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
+    });
+    act(() => {
+      result.current.setCascaderValue(['deepseek::deepseek-flash', 'high']);
+    });
+
+    await act(async () => {
+      await setProvidersSettings({ items: [] });
+    });
+    expect(result.current.modelOptions).toEqual([]);
+    expect(result.current.modelValue).toBeUndefined();
+    expect(result.current.cascaderValue).toBeUndefined();
+  });
+
   it('运行中取消会调用 cancelAgent', async () => {
     let finish: (() => void) | undefined;
+    let sessionId = '';
     startAgent.mockImplementation(
-      () =>
+      (request) =>
         new Promise<void>((resolve) => {
+          sessionId = request.sessionId;
           finish = resolve;
         }),
     );
@@ -193,7 +216,7 @@ describe('useAgentChat', () => {
     await act(async () => {
       await result.current.cancel();
     });
-    expect(cancelAgent).toHaveBeenCalled();
+    expect(cancelAgent).toHaveBeenCalledWith(sessionId, 1);
     finish?.();
   });
 
@@ -261,5 +284,118 @@ describe('useAgentChat', () => {
     await waitFor(() => {
       expect(result.current.running).toBe(false);
     });
+  });
+
+  it('命令先拒绝时迟到的错误与增量不重复提示、不改写本轮消息', async () => {
+    let emit: ((event: AgentEventDto) => void) | undefined;
+    let sessionId = '';
+    startAgent.mockImplementation(async (request, onEvent) => {
+      emit = onEvent;
+      sessionId = request.sessionId;
+      throw new Error('模型挂了');
+    });
+    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    await waitFor(() => {
+      expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
+    });
+
+    await act(async () => {
+      await result.current.send('问一句');
+    });
+
+    expect(await screen.findByText('模型挂了')).toBeInTheDocument();
+    expect(document.querySelectorAll('.ant-message-notice')).toHaveLength(1);
+
+    act(() => {
+      emit?.({
+        kind: 'error',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        message: '模型挂了',
+      });
+      emit?.({
+        kind: 'textDelta',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '不该出现',
+      });
+    });
+
+    expect(document.querySelectorAll('.ant-message-notice')).toHaveLength(1);
+    const assistant = result.current.messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role !== 'assistant') return;
+    expect(assistant.streaming).toBe(false);
+    expect(assistant.parts).toEqual([]);
+  });
+
+  it('上一轮迟到的增量不会写进下一轮助手消息', async () => {
+    const handlers: Array<(event: AgentEventDto) => void> = [];
+    let sessionId = '';
+    startAgent.mockImplementation(async (request, onEvent) => {
+      handlers.push(onEvent);
+      sessionId = request.sessionId;
+      if (handlers.length === 1) {
+        onEvent({
+          kind: 'textDelta',
+          sessionId: request.sessionId,
+          agentId: 'main',
+          parentAgentId: null,
+          text: '第一轮',
+        });
+        onEvent({
+          kind: 'turnFinished',
+          sessionId: request.sessionId,
+          agentId: 'main',
+          parentAgentId: null,
+          cancelled: false,
+        });
+        return;
+      }
+      await new Promise<void>(() => {
+        /* 卡住第二轮，方便投递第一轮迟到事件 */
+      });
+    });
+
+    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    await waitFor(() => {
+      expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
+    });
+
+    await act(async () => {
+      await result.current.send('第一问');
+    });
+    await waitFor(() => {
+      expect(result.current.running).toBe(false);
+    });
+
+    act(() => {
+      void result.current.send('第二问');
+    });
+    await waitFor(() => {
+      expect(result.current.running).toBe(true);
+    });
+
+    act(() => {
+      handlers[0]?.({
+        kind: 'textDelta',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '串台',
+      });
+    });
+
+    expect(result.current.messages).toHaveLength(4);
+    const secondAssistant = result.current.messages[3];
+    expect(secondAssistant?.role).toBe('assistant');
+    if (secondAssistant?.role !== 'assistant') return;
+    expect(secondAssistant.parts).toEqual([]);
+    const firstAssistant = result.current.messages[1];
+    expect(firstAssistant?.role).toBe('assistant');
+    if (firstAssistant?.role !== 'assistant') return;
+    expect(firstAssistant.parts.map((part) => part.text)).toEqual(['第一轮']);
   });
 });

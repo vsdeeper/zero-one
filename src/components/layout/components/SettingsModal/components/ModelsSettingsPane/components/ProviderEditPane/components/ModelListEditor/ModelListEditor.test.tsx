@@ -72,7 +72,7 @@ describe('ModelListEditor', () => {
     ]);
 
     await user.click(screen.getByRole('button', { name: /添加档位/ }));
-    expect(values().models[0].reasoningLevels).toContainEqual({ tier: 'minimal', apiValue: 'low' });
+    expect(values().models[0].reasoningLevels).toContainEqual({ tier: 'off', apiValue: 'off' });
 
     // 第一个删除按钮属于模型行，其后依次是各档位
     await user.click(screen.getAllByRole('button', { name: 'delete' })[1]);
@@ -80,6 +80,104 @@ describe('ModelListEditor', () => {
     await user.click(within(confirm).getByRole('button', { name: /删\s*除/ }));
     await waitFor(() => expect(values().models[0].reasoningLevels).toHaveLength(3));
     expect(values().models[0].reasoningLevels.map((item) => item.tier)).not.toContain('low');
+  });
+
+  it('推理打开时不能删掉最后一档', async () => {
+    const user = userEvent.setup();
+    const { values } = renderEditor([
+      {
+        ...chatModel,
+        reasoningEnabled: true,
+        reasoningLevels: [{ tier: 'high', apiValue: 'high' }],
+      },
+    ]);
+
+    await user.click(screen.getByRole('button', { name: 'Chat' }));
+    await screen.findByText('API 参数值');
+
+    const deleteButtons = screen.getAllByRole('button', { name: 'delete' });
+    expect(deleteButtons[1]).toBeDisabled();
+    expect(values().models[0].reasoningLevels).toEqual([{ tier: 'high', apiValue: 'high' }]);
+  });
+
+  it('开启推理时若有接口支持集则按实际档位预填', async () => {
+    const user = userEvent.setup();
+    const { values } = renderEditor([
+      {
+        ...chatModel,
+        effortSupportedLevels: ['low', 'high', 'max'],
+        reasoningLevels: [],
+      },
+    ]);
+
+    await user.click(screen.getByRole('button', { name: 'Chat' }));
+    await user.click(screen.getByRole('switch', { name: /推理等级/ }));
+
+    await screen.findByText('API 参数值');
+    expect(values().models[0].reasoningLevels).toEqual([
+      { tier: 'off', apiValue: 'off' },
+      { tier: 'low', apiValue: 'low' },
+      { tier: 'high', apiValue: 'high' },
+      { tier: 'max', apiValue: 'max' },
+    ]);
+  });
+
+  it('有接口支持集时档位选项与添加只含实际档位', async () => {
+    const user = userEvent.setup();
+    renderEditor([
+      {
+        ...chatModel,
+        reasoningEnabled: true,
+        effortSupportedLevels: ['low', 'high', 'max'],
+        reasoningLevels: [
+          { tier: 'off', apiValue: 'off' },
+          { tier: 'low', apiValue: 'low' },
+          { tier: 'high', apiValue: 'high' },
+          { tier: 'max', apiValue: 'max' },
+        ],
+      },
+    ]);
+
+    await user.click(screen.getByRole('button', { name: 'Chat' }));
+    await screen.findByText('API 参数值');
+
+    await user.click(screen.getAllByRole('combobox')[0]);
+    const visibleTitles = await waitFor(() => {
+      const titles = [
+        ...document.querySelectorAll(
+          '.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option',
+        ),
+      ].map((item) => item.getAttribute('title'));
+      expect(titles.length).toBeGreaterThan(0);
+      return titles;
+    });
+    expect(visibleTitles).toEqual(['off', 'low', 'high', 'max']);
+    expect(screen.getByRole('button', { name: /添加档位/ })).toBeDisabled();
+  });
+
+  it('旧档位不在接口支持集内时当前行仍显示该值', async () => {
+    const user = userEvent.setup();
+    renderEditor([
+      {
+        ...chatModel,
+        reasoningEnabled: true,
+        effortSupportedLevels: ['low', 'high', 'max'],
+        reasoningLevels: [{ tier: 'minimal', apiValue: 'low' }],
+      },
+    ]);
+
+    await user.click(screen.getByRole('button', { name: 'Chat' }));
+    await user.click(screen.getAllByRole('combobox')[0]);
+    const visibleTitles = await waitFor(() => {
+      const titles = [
+        ...document.querySelectorAll(
+          '.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option',
+        ),
+      ].map((item) => item.getAttribute('title'));
+      expect(titles.length).toBeGreaterThan(0);
+      return titles;
+    });
+    expect(visibleTitles).toEqual(['off', 'minimal', 'low', 'high', 'max']);
   });
 
   it('删除模型需二次确认', async () => {

@@ -96,15 +96,83 @@ describe('ProviderEditPane', () => {
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     const [entry] = getProvidersSettings().items;
     expect(entry.models.map((model) => model.id)).toEqual(['deepseek-chat', 'deepseek-reasoner']);
-    expect(entry.models[0]).toMatchObject({ contextWindow: 65536, maxOutputTokens: 8192 });
+    expect(entry.models[0]).toMatchObject({
+      contextWindow: 65536,
+      maxOutputTokens: 8192,
+      listedContextWindow: 65536,
+    });
     expect(entry.models[1]).toMatchObject({
       displayName: 'deepseek-reasoner',
       inputTypes: ['text'],
       reasoningEnabled: false,
     });
     const expectedLevels = mapEffortLevelsToReasoning(['high'], 'deepseek');
-    expect(expectedLevels.length).toBeGreaterThan(0);
+    expect(expectedLevels).toEqual([
+      { tier: 'off', apiValue: 'off' },
+      { tier: 'high', apiValue: 'high' },
+    ]);
     expect(entry.models[1].reasoningLevels).toEqual(expectedLevels);
+    expect(entry.models[1].effortSupportedLevels).toEqual(['high']);
+  });
+
+  it('再次更新列表时接口无档位则保留原模型', async () => {
+    const user = userEvent.setup();
+    api.hasProviderSecret.mockResolvedValue(true);
+    api.listProviderModels.mockResolvedValue([{ id: 'deepseek-chat', name: 'Chat' }]);
+    await setProvidersSettings({ items: [{ id: 'deepseek', models: [savedModel] }] });
+    const { onClose } = renderPane('deepseek');
+
+    await user.click(await screen.findByRole('button', { name: '获取可用模型' }));
+    await user.click(await screen.findByRole('button', { name: '更新列表' }));
+    await user.click(saveButton());
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(getProvidersSettings().items[0].models).toEqual([savedModel]);
+  });
+
+  it('再次更新列表时去掉接口未返回的档位', async () => {
+    const user = userEvent.setup();
+    api.hasProviderSecret.mockResolvedValue(true);
+    api.listProviderModels.mockResolvedValue([
+      { id: 'deepseek-chat', name: 'Chat', effortSupportedLevels: ['low', 'high', 'max'] },
+    ]);
+    await setProvidersSettings({
+      items: [
+        {
+          id: 'deepseek',
+          models: [
+            {
+              ...savedModel,
+              reasoningEnabled: true,
+              reasoningLevels: [
+                { tier: 'minimal', apiValue: 'low' },
+                { tier: 'low', apiValue: 'low' },
+                { tier: 'medium', apiValue: 'high' },
+                { tier: 'high', apiValue: 'high' },
+                { tier: 'max', apiValue: 'max' },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const { onClose } = renderPane('deepseek');
+
+    await user.click(await screen.findByRole('button', { name: '获取可用模型' }));
+    await user.click(await screen.findByRole('button', { name: '更新列表' }));
+    await user.click(saveButton());
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(getProvidersSettings().items[0].models[0].reasoningLevels).toEqual([
+      { tier: 'low', apiValue: 'low' },
+      { tier: 'high', apiValue: 'high' },
+      { tier: 'max', apiValue: 'max' },
+    ]);
+    expect(getProvidersSettings().items[0].models[0].effortSupportedLevels).toEqual([
+      'low',
+      'high',
+      'max',
+    ]);
   });
 
   it('获取模型失败时提示后端错误', async () => {
@@ -127,6 +195,9 @@ describe('ProviderEditPane', () => {
 
     expect(await screen.findByPlaceholderText('已保存，留空则不修改')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Chat' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Chat' }));
+    expect(screen.getByRole('spinbutton', { name: /上下文窗口（K）/ })).toHaveValue('64');
+    expect(screen.getByRole('spinbutton', { name: /最大输出（K）/ })).toHaveValue('8');
     await user.click(saveButton());
 
     await waitFor(() => expect(onClose).toHaveBeenCalled());
@@ -184,6 +255,25 @@ describe('ProviderEditPane', () => {
     expect(getProvidersSettings().items).toEqual([]);
   });
 
+  it('推理打开但档位为空时不能保存', async () => {
+    const user = userEvent.setup();
+    await setProvidersSettings({
+      items: [
+        {
+          id: 'deepseek',
+          models: [{ ...savedModel, reasoningEnabled: true, reasoningLevels: [] }],
+        },
+      ],
+    });
+    const { onClose } = renderPane('deepseek');
+
+    await screen.findByRole('button', { name: 'Chat' });
+    await user.click(saveButton());
+
+    expect(await screen.findByText('请至少保留一个推理档位')).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it('模型字段校验失败时不保存并展开出错行', async () => {
     const user = userEvent.setup();
     await setProvidersSettings({
@@ -198,5 +288,35 @@ describe('ProviderEditPane', () => {
     expect(await screen.findByText('请填写模型 ID')).toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: '模型 ID' })).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('再次拉取时写入接口上限，保存后仍落盘 token', async () => {
+    const user = userEvent.setup();
+    api.hasProviderSecret.mockResolvedValue(true);
+    api.listProviderModels.mockResolvedValue([
+      {
+        id: 'deepseek-chat',
+        name: 'Chat',
+        contextWindow: 65536,
+        maxOutputTokens: 8192,
+      },
+    ]);
+    await setProvidersSettings({ items: [{ id: 'deepseek', models: [savedModel] }] });
+    const { onClose } = renderPane('deepseek');
+
+    await user.click(await screen.findByRole('button', { name: '获取可用模型' }));
+    await user.click(await screen.findByRole('button', { name: '更新列表' }));
+    await user.click(screen.getByRole('button', { name: 'Chat' }));
+    expect(screen.getByRole('spinbutton', { name: /上下文窗口（K）/ })).toHaveValue('64');
+    expect(screen.getByRole('spinbutton', { name: /最大输出（K）/ })).toHaveValue('8');
+    await user.click(saveButton());
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(getProvidersSettings().items[0].models[0]).toMatchObject({
+      contextWindow: 65536,
+      maxOutputTokens: 8192,
+      listedContextWindow: 65536,
+      listedMaxOutputTokens: 8192,
+    });
   });
 });

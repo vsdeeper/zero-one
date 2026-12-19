@@ -27,6 +27,7 @@ pub struct AgentConfig {
     pub can_spawn: bool,
     pub reasoning_enabled: bool,
     pub reasoning_effort: Option<String>,
+    pub max_output_tokens: Option<u64>,
 }
 
 impl AgentConfig {
@@ -48,6 +49,7 @@ impl AgentConfig {
             can_spawn: false,
             reasoning_enabled,
             reasoning_effort,
+            max_output_tokens: None,
         }
     }
 }

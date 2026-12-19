@@ -81,6 +81,7 @@ pub struct ModelRequest {
     pub model: String,
     pub reasoning_enabled: bool,
     pub reasoning_effort: Option<String>,
+    pub max_output_tokens: Option<u64>,
 }
 
 /// 协议适配器：把内部条目编成上游请求，再把 SSE 译回 StreamEvent

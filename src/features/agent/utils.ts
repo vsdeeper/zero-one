@@ -91,7 +91,7 @@ export function pickDefaultReasoningTier(
   );
 }
 
-/** 聊天请求用的推理参数：功能关闭或档位 off 时不传强度；否则用所选档位的 API 值 */
+/** 聊天请求用的推理参数：功能关闭或档位 off 时不传强度；档位被删光时仍开启思考但不传强度 */
 export function resolveChatReasoning(
   model: ProviderModel | undefined,
   tier?: ReasoningTier | null,
@@ -106,8 +106,11 @@ export function resolveChatReasoning(
     (tier ? model.reasoningLevels.find((item) => item.tier === tier) : undefined) ??
     model.reasoningLevels.find((item) => item.tier === 'high') ??
     model.reasoningLevels.find((item) => item.tier !== 'off');
-  if (!selected || selected.tier === 'off') {
+  if (selected?.tier === 'off') {
     return { reasoningEnabled: false, reasoningEffort: null };
+  }
+  if (!selected) {
+    return { reasoningEnabled: true, reasoningEffort: null };
   }
   return {
     reasoningEnabled: true,

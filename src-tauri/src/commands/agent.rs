@@ -23,8 +23,12 @@ pub async fn agent_start(
         .await
 }
 
-/// 取消指定会话正在进行的循环
+/// 取消指定会话的指定轮次；启动尚未登记时记下，对上后再停
 #[tauri::command]
-pub async fn agent_cancel(state: State<'_, AppState>, session_id: String) -> AppResult<()> {
-    state.agent.cancel(&session_id).await
+pub async fn agent_cancel(
+    state: State<'_, AppState>,
+    session_id: String,
+    turn_id: u32,
+) -> AppResult<()> {
+    state.agent.cancel(&session_id, turn_id).await
 }

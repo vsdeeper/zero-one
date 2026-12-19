@@ -2,7 +2,10 @@ import { App, Form } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 import {
   buildProviderModelFromListed,
+  listSelectableReasoningTiers,
   normalizeProviderModel,
+  refreshListedTokenLimits,
+  withOffLevelFirst,
   useProvidersSettings,
 } from '@/components/model-providers';
 import { getProviderCatalogItem, PROVIDER_CATALOG } from '@/constants/provider-catalog';
@@ -67,7 +70,10 @@ export function useProviderEditPane({ editingId, onClose }: UseProviderEditPaneP
     form.setFieldsValue({
       providerId: id,
       apiKey: undefined,
-      models: entry?.models ?? [],
+      models: (entry?.models ?? []).map((model) => ({
+        ...model,
+        reasoningLevels: withOffLevelFirst(model.reasoningLevels),
+      })),
     });
 
     if (!entry?.id) return;
@@ -116,7 +122,24 @@ export function useProviderEditPane({ editingId, onClose }: UseProviderEditPaneP
     for (const id of selectedIds) {
       const existing = existingById.get(id);
       if (existing) {
-        next.push(existing);
+        const listed = listedById.get(id);
+        const refreshed = listed ? refreshListedTokenLimits(existing, listed) : existing;
+        if (listed?.effortSupportedLevels) {
+          const allowed = new Set(listSelectableReasoningTiers(listed.effortSupportedLevels));
+          // 再次拉取时刷新支持集，并去掉接口已不再返回的档位；保留仍合法档位上的自定义映射
+          next.push({
+            ...refreshed,
+            effortSupportedLevels: listed.effortSupportedLevels,
+            reasoningLevels: withOffLevelFirst(
+              (refreshed.reasoningLevels ?? []).filter((item) => allowed.has(item.tier)),
+            ),
+          });
+        } else {
+          next.push({
+            ...refreshed,
+            reasoningLevels: withOffLevelFirst(refreshed.reasoningLevels),
+          });
+        }
         continue;
       }
       const listed = listedById.get(id);
@@ -142,12 +165,18 @@ export function useProviderEditPane({ editingId, onClose }: UseProviderEditPaneP
       const storedModels = (form.getFieldValue('models') ?? []) as Partial<ProviderModel>[];
       const entry: ProviderEntry = {
         id,
-        // 推理关闭时档位字段未挂载，提交值不含 reasoningLevels，从表单存储取回
+        // 推理关闭时档位字段未挂载，提交值不含 reasoningLevels / 支持集，从表单存储取回
         models: values.models
           .map((item, index) =>
             normalizeProviderModel({
               ...item,
               reasoningLevels: item.reasoningLevels ?? storedModels[index]?.reasoningLevels,
+              effortSupportedLevels:
+                item.effortSupportedLevels ?? storedModels[index]?.effortSupportedLevels,
+              listedContextWindow:
+                item.listedContextWindow ?? storedModels[index]?.listedContextWindow,
+              listedMaxOutputTokens:
+                item.listedMaxOutputTokens ?? storedModels[index]?.listedMaxOutputTokens,
             }),
           )
           .filter((item): item is ProviderModel => item !== null),

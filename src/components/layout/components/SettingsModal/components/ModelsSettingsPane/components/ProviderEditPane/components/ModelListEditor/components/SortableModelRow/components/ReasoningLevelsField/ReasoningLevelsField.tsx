@@ -1,6 +1,10 @@
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { Button, Flex, Form, Input, Popconfirm, Select, Typography } from 'antd';
-import { resolveReasoningApiValue, REASONING_TIERS } from '@/components/model-providers';
+import {
+  listSelectableReasoningTiers,
+  resolveReasoningApiValue,
+  REASONING_TIERS,
+} from '@/components/model-providers';
 import type { ProviderModel, ReasoningTier } from '@/types/provider';
 import styles from './ReasoningLevelsField.module.css';
 
@@ -9,6 +13,7 @@ type ReasoningLevelsFieldProps = {
   fieldName: number;
   providerId?: string;
   reasoningLevels: ProviderModel['reasoningLevels'] | undefined;
+  effortSupportedLevels?: ProviderModel['effortSupportedLevels'];
 };
 
 /** 单个模型下的推理档位 Form.List */
@@ -17,9 +22,11 @@ export default function ReasoningLevelsField({
   fieldName,
   providerId,
   reasoningLevels,
+  effortSupportedLevels,
 }: ReasoningLevelsFieldProps) {
   const form = Form.useFormInstance();
   const usedTiers = new Set((reasoningLevels ?? []).map((item) => item.tier));
+  const selectableTiers = listSelectableReasoningTiers(effortSupportedLevels);
 
   return (
     <Form.List name={[fieldName, 'reasoningLevels']}>
@@ -38,6 +45,11 @@ export default function ReasoningLevelsField({
           ) : null}
           {levelFields.map((levelField, levelIndex) => {
             const tier = reasoningLevels?.[levelIndex]?.tier;
+            // 旧配置可能含接口未返回的档位，当前行仍须能显示已选值
+            const optionTiers =
+              tier && !selectableTiers.includes(tier)
+                ? REASONING_TIERS.filter((item) => selectableTiers.includes(item) || item === tier)
+                : selectableTiers;
             return (
               <Flex key={levelField.key} gap={8} align="center">
                 <div className={styles.levelTierCol}>
@@ -49,7 +61,7 @@ export default function ReasoningLevelsField({
                     <Select
                       allowClear
                       placeholder="请选择"
-                      options={REASONING_TIERS.map((item) => ({
+                      options={optionTiers.map((item) => ({
                         value: item,
                         label: item,
                         disabled: usedTiers.has(item) && item !== tier,
@@ -78,6 +90,7 @@ export default function ReasoningLevelsField({
                   okText="删除"
                   cancelText="取消"
                   okButtonProps={{ danger: true }}
+                  disabled={levelFields.length <= 1}
                   onConfirm={() => levelOps.remove(levelField.name)}
                 >
                   <Button
@@ -85,6 +98,7 @@ export default function ReasoningLevelsField({
                     size="small"
                     shape="circle"
                     danger
+                    disabled={levelFields.length <= 1}
                     icon={<DeleteOutlined />}
                     className={styles.levelActionCol}
                   />
@@ -95,9 +109,9 @@ export default function ReasoningLevelsField({
           <Button
             type="dashed"
             icon={<PlusOutlined />}
-            disabled={levelFields.length >= REASONING_TIERS.length}
+            disabled={levelFields.length >= selectableTiers.length}
             onClick={() => {
-              const nextTier = REASONING_TIERS.find((item) => !usedTiers.has(item));
+              const nextTier = selectableTiers.find((item) => !usedTiers.has(item));
               if (!nextTier) return;
               levelOps.add({
                 tier: nextTier,

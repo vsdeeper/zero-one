@@ -100,21 +100,21 @@ src-tauri/src/            Rust 后端源码
 - `pnpm rules:check` 仅校验本机已生成产物与源一致；`pnpm test` 会实际跑一遍写出，确认源文件可解析。
 - 下表是规则镜像，增删规则或改 paths 时必须同步更新：
 
-| 规则源文件               | 生效路径                              | 要点                                                                                           |
-| ------------------------ | ------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `bugbot-zh.md`           | 始终生效                              | Bugbot / 审查 findings 面向用户时用中文汇总                                                    |
-| `antd-app-hooks.md`      | `src/**/*.{ts,tsx}`                   | Popconfirm 二次确认、`App.useApp()`、禁止静态 message/modal                                    |
-| `antd-button.md`         | `src/**/*.tsx`                        | 纯图标 Button 默认 `shape="circle"`                                                            |
-| `antd-deprecations.md`   | `src/**/*.tsx`                        | antd 弃用 API 与控制台警告索引（`labelAlign` / `maskClosable` / `List`），出现新警告须修并补表 |
-| `antd-flex.md`           | `src/**/*.tsx`、`src/**/*.module.css` | flex 布局用 antd Flex 组件，不手写 `display:flex`                                              |
-| `antd-form.md`           | `src/**/*.tsx`、`src/**/*.module.css` | antd Form；支持 placeholder 必写占位；多行/数字/说明（用户语言）/开关左右/标签行操作           |
-| `antd-list.md`           | `src/**/*.tsx`                        | 列表用 `Listy`，禁用已废弃的 `List`                                                            |
-| `antd-modal.md`          | `src/**/*.tsx`、`src/**/*.module.css` | `mask.closable`、框内滚动用 `--modal-body-max-height`                                          |
-| `antd-select.md`         | `src/**/*.tsx`                        | Select `allowClear`                                                                            |
-| `antd-style-override.md` | `src/**/*.tsx`、`src/**/*.module.css` | 优先组件属性禁冗余样式；勿硬盖已声明 padding；间距写自有内容层                                 |
-| `antd-table.md`          | `src/**/*.tsx`                        | middle 尺寸、link 行操作                                                                       |
-| `modal-actions.md`       | `src/**/*.tsx`                        | 弹窗按钮纯文字                                                                                 |
-| `css-modules.md`         | `src/**/*.module.css`                 | CSS Modules 引用方式、按场景用已有变量不写死数值、`:global` 覆盖边界                           |
+| 规则源文件               | 生效路径                              | 要点                                                                                                     |
+| ------------------------ | ------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `bugbot-zh.md`           | 始终生效                              | Bugbot / 审查 findings 面向用户时用中文汇总                                                              |
+| `antd-app-hooks.md`      | `src/**/*.{ts,tsx}`                   | Popconfirm 二次确认、`App.useApp()`、禁止静态 message/modal                                              |
+| `antd-button.md`         | `src/**/*.tsx`                        | 纯图标 Button 默认 `shape="circle"`                                                                      |
+| `antd-deprecations.md`   | `src/**/*.tsx`                        | antd 弃用 API 与控制台警告索引（`labelAlign` / `maskClosable` / `List`），出现新警告须修并补表           |
+| `antd-flex.md`           | `src/**/*.tsx`、`src/**/*.module.css` | flex 布局用 antd Flex 组件，不手写 `display:flex`                                                        |
+| `antd-form.md`           | `src/**/*.tsx`、`src/**/*.module.css` | antd Form；支持 placeholder 必写占位；多行/数字（默认安全整数上限）/说明（用户语言）/开关左右/标签行操作 |
+| `antd-list.md`           | `src/**/*.tsx`                        | 列表用 `Listy`，禁用已废弃的 `List`                                                                      |
+| `antd-modal.md`          | `src/**/*.tsx`、`src/**/*.module.css` | `mask.closable`、框内滚动用 `--modal-body-max-height`                                                    |
+| `antd-select.md`         | `src/**/*.tsx`                        | Select `allowClear`                                                                                      |
+| `antd-style-override.md` | `src/**/*.tsx`、`src/**/*.module.css` | 优先组件属性禁冗余样式；勿硬盖已声明 padding；间距写自有内容层                                           |
+| `antd-table.md`          | `src/**/*.tsx`                        | middle 尺寸、link 行操作                                                                                 |
+| `modal-actions.md`       | `src/**/*.tsx`                        | 弹窗按钮纯文字                                                                                           |
+| `css-modules.md`         | `src/**/*.module.css`                 | CSS Modules 引用方式、按场景用已有变量不写死数值、`:global` 覆盖边界                                     |
 
 - 上表之外的目录（`src-tauri/**`、`scripts/**` 等）没有路径规则，直接回落到本文件的通用约定。
 

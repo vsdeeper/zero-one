@@ -10,6 +10,8 @@ use ts_rs::TS;
 )]
 pub struct AgentStartRequestDto {
     pub session_id: String,
+    /// 前端本轮序号；取消必须对上同一轮，避免启动前的停止被丢掉或迟到取消误伤下一轮
+    pub turn_id: u32,
     pub input: String,
     pub provider_id: String,
     pub model: String,
@@ -18,6 +20,10 @@ pub struct AgentStartRequestDto {
     pub reasoning_enabled: bool,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// 当前模型配置的最大输出 token；空则不向上游发送
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// 经 Channel 推给前端的运行事件；M1 不会发工具相关变体，但先占好字段
@@ -100,12 +106,14 @@ mod tests {
     fn export_agent_dtos() {
         let _ = AgentStartRequestDto {
             session_id: "s".into(),
+            turn_id: 1,
             input: "hi".into(),
             provider_id: "deepseek".into(),
             model: "deepseek-flash".into(),
             base_url: None,
             reasoning_enabled: true,
             reasoning_effort: Some("high".into()),
+            max_output_tokens: Some(8192),
         };
         let event = AgentEventDto::TextDelta {
             session_id: "s".into(),

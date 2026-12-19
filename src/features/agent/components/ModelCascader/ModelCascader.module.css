@@ -1,0 +1,21 @@
+/* borderless 默认连悬浮底色一起去掉了，这里只在悬浮/展开时补回 */
+.modelSelect:global(.ant-select-borderless):hover:not(:global(.ant-select-disabled)),
+.modelSelect:global(.ant-select-open):not(:global(.ant-select-disabled)) {
+  --ant-select-background-color: var(--app-color-bg-container);
+  background: var(--app-color-bg-container);
+}
+
+.headers {
+  padding-block: var(--app-padding-xs) 0;
+}
+
+.header {
+  flex: none;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding-inline: var(--app-padding-sm);
+  padding-block-end: var(--app-padding-xs);
+  color: var(--app-color-text-tertiary);
+  font-size: var(--app-font-size-sm);
+  white-space: nowrap;
+}

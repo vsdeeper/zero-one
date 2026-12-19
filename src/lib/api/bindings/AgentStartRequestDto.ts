@@ -3,4 +3,12 @@
 /**
  * 启动一轮对话的入参；供应商元数据由前端传入，密钥仍由 Rust 读凭据库
  */
-export type AgentStartRequestDto = { sessionId: string, input: string, providerId: string, model: string, baseUrl: string | null, reasoningEnabled: boolean, reasoningEffort: string | null, };
+export type AgentStartRequestDto = { sessionId: string, 
+/**
+ * 前端本轮序号；取消必须对上同一轮，避免启动前的停止被丢掉或迟到取消误伤下一轮
+ */
+turnId: number, input: string, providerId: string, model: string, baseUrl: string | null, reasoningEnabled: boolean, reasoningEffort: string | null, 
+/**
+ * 当前模型配置的最大输出 token；空则不向上游发送
+ */
+maxOutputTokens: number | null, };
