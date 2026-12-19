@@ -1,0 +1,35 @@
+import { Channel, invoke } from '@tauri-apps/api/core';
+import type { AgentEventDto } from './bindings/AgentEventDto';
+import type { AgentStartRequestDto } from './bindings/AgentStartRequestDto';
+import { call, Command, IpcError, toErrorMessage } from './ipc';
+
+export type { AgentEventDto, AgentStartRequestDto };
+
+function toIpcError(error: unknown): IpcError {
+  if (error && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    return new IpcError(
+      toErrorMessage(error),
+      typeof code === 'string' ? (code as IpcError['code']) : null,
+    );
+  }
+  return new IpcError(toErrorMessage(error), null);
+}
+
+/** 启动一轮流式对话；事件经 Channel 回调，命令在本轮结束后返回 */
+export async function startAgent(
+  request: AgentStartRequestDto,
+  onEvent: (event: AgentEventDto) => void,
+): Promise<void> {
+  const channel = new Channel<AgentEventDto>(onEvent);
+  try {
+    await invoke(Command.AgentStart, { request, channel });
+  } catch (error) {
+    throw toIpcError(error);
+  }
+}
+
+/** 取消指定会话正在进行的循环 */
+export function cancelAgent(sessionId: string): Promise<void> {
+  return call<void>(Command.AgentCancel, { sessionId });
+}

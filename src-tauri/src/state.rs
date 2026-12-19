@@ -2,6 +2,7 @@ use reqwest::Client;
 
 use crate::db::manager::DbManager;
 use crate::db::paths::ResolvedPaths;
+use crate::services::agent::AgentHub;
 use crate::services::sync::SyncGate;
 
 /// 应用托管状态：数据库、HTTP 客户端与数据路径。
@@ -9,18 +10,24 @@ use crate::services::sync::SyncGate;
 pub struct AppState {
     pub db: DbManager,
     pub http: Client,
+    /// 模型流式请求客户端：无总超时，避免长回复被列模型用的 15 秒切断
+    pub llm_http: Client,
     pub resolved: ResolvedPaths,
     /// 同步闸门：push/pull 会关池与替换库，必须串行执行
     pub sync_guard: SyncGate,
+    /// 内存中的 agent 会话与运行句柄
+    pub agent: AgentHub,
 }
 
 impl AppState {
-    pub fn new(db: DbManager, http: Client, resolved: ResolvedPaths) -> Self {
+    pub fn new(db: DbManager, http: Client, llm_http: Client, resolved: ResolvedPaths) -> Self {
         Self {
             db,
             http,
+            llm_http,
             resolved,
             sync_guard: SyncGate::new(),
+            agent: AgentHub::new(),
         }
     }
 }

@@ -44,6 +44,21 @@ class ResizeObserverStub {
 window.ResizeObserver = ResizeObserverStub;
 globalThis.ResizeObserver = ResizeObserverStub;
 
+// Bubble.List 自动滚动依赖 IntersectionObserver，jsdom 未实现
+class IntersectionObserverStub {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+  takeRecords(): IntersectionObserverEntry[] {
+    return [];
+  }
+  readonly root = null;
+  readonly rootMargin = '';
+  readonly thresholds = [];
+}
+window.IntersectionObserver = IntersectionObserverStub as unknown as typeof IntersectionObserver;
+globalThis.IntersectionObserver = window.IntersectionObserver;
+
 // getComputedStyle 桩（jsdom 对部分伪元素支持不完整）
 window.getComputedStyle = vi.fn().mockImplementation(
   () =>

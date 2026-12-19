@@ -10,6 +10,15 @@ pub fn build_http_client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
+/// 模型流式请求专用客户端：只限制连接与读取空闲，不设总超时，避免长回复被 15 秒切断
+pub fn build_llm_http_client() -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(120))
+        .user_agent("zero-one/0.1")
+        .build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29,6 +38,28 @@ mod tests {
             .await;
 
         let client = build_http_client().unwrap();
+        let response = client
+            .get(format!("{}/ping", server.uri()))
+            .send()
+            .await
+            .unwrap();
+
+        assert!(response.status().is_success());
+    }
+
+    /// 流式客户端同样带统一 UA，且能完成普通短请求
+    #[tokio::test]
+    async fn llm_client_sends_unified_user_agent() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ping"))
+            .and(header("user-agent", "zero-one/0.1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = build_llm_http_client().unwrap();
         let response = client
             .get(format!("{}/ping", server.uri()))
             .send()

@@ -1,4 +1,4 @@
-import { DashboardOutlined, UnorderedListOutlined } from '@ant-design/icons';
+import { DashboardOutlined, MessageOutlined } from '@ant-design/icons';
 import type { MenuItemConfig, MenuKey } from './types';
 
 /** 侧边栏宽度 */
@@ -13,8 +13,8 @@ export const SETTINGS_NAV_WIDTH = 160;
 /** 默认选中菜单 */
 export const DEFAULT_MENU_KEY: MenuKey = 'overview';
 
-/** 侧边栏菜单；页面组件映射在 App.tsx 的 PAGES，新增菜单键会被类型检查强制补齐 */
+/** 侧边栏菜单；聊天页由 App 保活挂载，不走按菜单卸载的页面映射 */
 export const MENU_ITEMS: MenuItemConfig[] = [
   { key: 'overview', label: '工作台', Icon: DashboardOutlined },
-  { key: 'items', label: '示例条目', Icon: UnorderedListOutlined },
+  { key: 'chat', label: '对话', Icon: MessageOutlined },
 ];

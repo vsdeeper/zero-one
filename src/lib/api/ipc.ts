@@ -22,6 +22,8 @@ export const Command = {
   HasProviderSecret: 'has_provider_secret',
   DeleteProviderSecret: 'delete_provider_secret',
   ListProviderModels: 'list_provider_models',
+  AgentStart: 'agent_start',
+  AgentCancel: 'agent_cancel',
 } as const;
 
 /** 命令名联合类型，写错命令名在编译期就会报错 */

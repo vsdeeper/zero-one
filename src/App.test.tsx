@@ -20,21 +20,30 @@ vi.mock('@/lib/api', async (importOriginal) => {
       snapshotKeep: 3,
     })),
     applyStartupPrefs: vi.fn(async () => undefined),
+    startAgent: vi.fn(async () => undefined),
+    cancelAgent: vi.fn(async () => undefined),
   };
 });
 
 import App from './App';
+import { cancelAgent } from '@/lib/api';
 
 describe('App', () => {
-  it('默认展示工作台，点击菜单切到示例页', async () => {
+  it('默认展示工作台，切到对话后再回工作台不取消任务', async () => {
     const user = userEvent.setup();
     render(<App />);
 
     expect(await screen.findByRole('heading', { name: '工作台' })).toBeInTheDocument();
 
-    await user.click(screen.getByText('示例条目'));
+    await user.click(screen.getByText('对话'));
+    expect(await screen.findByRole('heading', { name: '新对话' })).toBeInTheDocument();
+    expect(screen.getByText('开始一段对话')).toBeInTheDocument();
 
-    expect(await screen.findByRole('heading', { name: '示例条目' })).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('名称')).toBeInTheDocument();
+    await user.click(screen.getByText('工作台'));
+    expect(await screen.findByRole('heading', { name: '工作台' })).toBeInTheDocument();
+    expect(cancelAgent).not.toHaveBeenCalled();
+
+    await user.click(screen.getByText('对话'));
+    expect(await screen.findByText('开始一段对话')).toBeInTheDocument();
   });
 });

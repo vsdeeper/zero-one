@@ -1,7 +1,7 @@
 import type { ComponentType } from 'react';
 
 /** 菜单 key，与 App.tsx 的页面映射一一对应 */
-export type MenuKey = 'overview' | 'items';
+export type MenuKey = 'overview' | 'chat';
 
 /** 侧边栏菜单项配置 */
 export type MenuItemConfig = {

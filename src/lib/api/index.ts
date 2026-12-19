@@ -1,3 +1,4 @@
+export * from './agent';
 export * from './color-picker';
 export * from './health';
 export * from './ipc';

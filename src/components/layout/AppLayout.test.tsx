@@ -25,7 +25,7 @@ function renderLayout() {
     const [activeKey, setActiveKey] = useState<MenuKey>(DEFAULT_MENU_KEY);
     return (
       <AppLayout items={MENU_ITEMS} activeKey={activeKey} onSelect={setActiveKey}>
-        {activeKey === 'overview' ? <div>工作台内容</div> : <div>条目内容</div>}
+        {activeKey === 'overview' ? <div>工作台内容</div> : <div>对话内容</div>}
       </AppLayout>
     );
   }
@@ -46,9 +46,9 @@ describe('AppLayout', () => {
     renderLayout();
     expect(screen.getByRole('heading', { level: 4, name: '工作台' })).toBeInTheDocument();
     expect(screen.getByText('工作台内容')).toBeInTheDocument();
-    await user.click(screen.getByText('示例条目'));
-    expect(await screen.findByText('条目内容')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { level: 4, name: '示例条目' })).toBeInTheDocument();
+    await user.click(screen.getByText('对话'));
+    expect(await screen.findByText('对话内容')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 4, name: '对话' })).toBeInTheDocument();
   });
 
   it('点击设置入口打开弹窗', async () => {

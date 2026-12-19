@@ -11,6 +11,7 @@ pub mod settings;
 pub mod shell;
 pub mod state;
 
+use commands::agent::{agent_cancel, agent_start};
 use commands::color_picker::{apply_color_picker_prefs, start_color_pick};
 use commands::health::db_status;
 use commands::items::{create_item, delete_item, list_items};
@@ -102,8 +103,12 @@ pub fn run() {
                 tracing::error!("HTTP 客户端构建失败，使用默认客户端: {err}");
                 Client::new()
             });
+            let llm_http = http::client::build_llm_http_client().unwrap_or_else(|err| {
+                tracing::error!("模型 HTTP 客户端构建失败，使用默认客户端: {err}");
+                Client::new()
+            });
 
-            app.manage(AppState::new(db, http, resolved));
+            app.manage(AppState::new(db, http, llm_http, resolved));
 
             // 数据库连接放后台，避免阻塞窗口首屏；失败则进入重连循环
             let handle = app.handle().clone();
@@ -133,7 +138,9 @@ pub fn run() {
             set_provider_secret,
             has_provider_secret,
             delete_provider_secret,
-            list_provider_models
+            list_provider_models,
+            agent_start,
+            agent_cancel
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -150,6 +157,10 @@ fn hold_exit_during_sync(app: &AppHandle, code: Option<i32>, api: &ExitRequestAp
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
+    let cancel_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        cancel_handle.state::<AppState>().agent.cancel_all().await;
+    });
     if !state.sync_guard.is_busy() {
         return;
     }
