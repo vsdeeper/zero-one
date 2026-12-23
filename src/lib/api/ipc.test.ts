@@ -49,7 +49,7 @@ describe('ipc', () => {
       code: 'db_unavailable',
       message: '数据库当前不可用，请稍后重试',
     });
-    const error = await call(Command.ListItems).catch((e: unknown) => e);
+    const error = await call(Command.DbStatus).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(IpcError);
     expect(error).toMatchObject({
       code: 'db_unavailable',
@@ -58,8 +58,8 @@ describe('ipc', () => {
   });
 
   it('非结构化错误的 code 为 null', async () => {
-    invokeMock.mockRejectedValueOnce('invalid args `input` for command `create_item`');
-    const error = await call(Command.CreateItem).catch((e: unknown) => e);
+    invokeMock.mockRejectedValueOnce('invalid args `remoteDataDir` for command `set_sync_config`');
+    const error = await call(Command.SetSyncConfig).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(IpcError);
     expect((error as IpcError).code).toBeNull();
   });

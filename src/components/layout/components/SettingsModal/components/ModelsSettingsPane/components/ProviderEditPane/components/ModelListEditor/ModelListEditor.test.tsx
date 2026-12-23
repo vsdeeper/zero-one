@@ -6,7 +6,7 @@ import { createRef } from 'react';
 import { describe, expect, it } from 'vitest';
 import type { ProviderModel } from '@/types/provider';
 import ModelListEditor from './ModelListEditor';
-import type { ModelListExpandSignal } from './ModelListEditor';
+import type { ModelListExpandSignal } from './types';
 
 type Values = { models: ProviderModel[] };
 

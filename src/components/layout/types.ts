@@ -1,4 +1,13 @@
-import type { ComponentType } from 'react';
+import type { ComponentType, ReactNode } from 'react';
+
+export type AppLayoutProps = {
+  items: MenuItemConfig[];
+  activeKey: MenuKey;
+  onSelect: (key: MenuKey) => void;
+  /** 覆盖页头标题；对话页用会话名，不跟菜单文案绑死 */
+  title?: string;
+  children: ReactNode;
+};
 
 /** 菜单 key，与 App.tsx 的页面映射一一对应 */
 export type MenuKey = 'overview' | 'chat';

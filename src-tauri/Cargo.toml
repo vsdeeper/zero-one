@@ -49,6 +49,11 @@ tracing-appender = "0.2"
 ts-rs = { version = "12", features = ["chrono-impl"] }
 # 取色结果写入系统剪贴板
 tauri-plugin-clipboard-manager = "2"
+ignore = "0.4.30"
+globset = "0.4.19"
+grep-searcher = "0.1.17"
+grep-regex = "0.1.14"
+grep-matcher = "0.1.9"
 
 # 仅桌面需要：移动端不编入，避免增大包体
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
@@ -60,6 +65,8 @@ tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
 # 记住窗口位置、大小与最大化状态
 tauri-plugin-window-state = "2"
+# 工具调用卡片中的路径点击后，用系统默认程序打开文件或目录
+opener = "0.8.5"
 # 模型供应商 API Key：系统凭据库（须显式开平台 feature，否则 keyring 3 回落进程内 mock、不落盘）
 keyring = { version = "3", features = [
   "apple-native",

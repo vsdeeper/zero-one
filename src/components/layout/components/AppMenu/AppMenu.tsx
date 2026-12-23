@@ -1,12 +1,7 @@
 import { Menu } from 'antd';
-import type { MenuItemConfig, MenuKey } from '../../types';
+import type { MenuKey } from '../../types';
 import styles from './AppMenu.module.css';
-
-type AppMenuProps = {
-  items: MenuItemConfig[];
-  activeKey: MenuKey;
-  onSelect: (key: MenuKey) => void;
-};
+import type { AppMenuProps } from './types';
 
 /** 侧边栏菜单区，选中态由外部驱动 */
 export default function AppMenu({ items, activeKey, onSelect }: AppMenuProps) {

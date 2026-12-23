@@ -1,0 +1,23 @@
+/* 卡片底色与页面不同；滑块颜色跟 Listy 一致，宽度沿用全局。默认藏起，滚动或悬停再显示 */
+.body {
+  --scrollbar-color: transparent;
+  --scrollbar-hover-color: transparent;
+}
+
+.body.visible {
+  --scrollbar-color: var(--app-color-split);
+  --scrollbar-hover-color: var(--app-color-split);
+}
+
+/* Chromium 只改变量时不一定重绘滑块，显隐要直接改 thumb 背景 */
+@supports selector(::-webkit-scrollbar) {
+  .body::-webkit-scrollbar-thumb,
+  .body::-webkit-scrollbar-thumb:hover {
+    background: transparent !important;
+  }
+
+  .body.visible::-webkit-scrollbar-thumb,
+  .body.visible::-webkit-scrollbar-thumb:hover {
+    background: var(--app-color-split) !important;
+  }
+}

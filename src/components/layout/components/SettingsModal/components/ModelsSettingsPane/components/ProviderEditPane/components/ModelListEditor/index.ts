@@ -1,2 +1,2 @@
 export { default } from './ModelListEditor';
-export type { ModelListExpandSignal } from './ModelListEditor';
+export type { ModelListExpandSignal } from './types';

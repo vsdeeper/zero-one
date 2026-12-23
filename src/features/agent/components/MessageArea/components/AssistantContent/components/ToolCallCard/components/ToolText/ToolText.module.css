@@ -1,0 +1,38 @@
+.text:global(.ant-typography),
+.text :global(.ant-typography) {
+  color: var(--app-color-text-tertiary);
+  font-size: var(--app-font-size-sm);
+  line-height: var(--app-line-height-sm);
+  overflow-wrap: anywhere;
+}
+
+.text {
+  white-space: pre-wrap;
+}
+
+/* 较长的正则表达式需要能在卡片内折行 */
+.text :global(code) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.path {
+  overflow-wrap: anywhere;
+}
+
+/* 与周围普通文字同色。点击后焦点或按下状态会命中 antd 的链接色，
+   选择器带上外层和 antd 的两个类，保证权重高于这些状态样式 */
+.text .path:global(.ant-typography.ant-typography-link),
+.text .path:global(.ant-typography.ant-typography-link):hover,
+.text .path:global(.ant-typography.ant-typography-link):focus,
+.text .path:global(.ant-typography.ant-typography-link):focus-visible,
+.text .path:global(.ant-typography.ant-typography-link):active,
+.text .path:global(.ant-typography.ant-typography-link):visited {
+  color: inherit;
+}
+
+/* 悬停和键盘聚焦时保留下划线 */
+.text .path:global(.ant-typography.ant-typography-link):hover,
+.text .path:global(.ant-typography.ant-typography-link):focus-visible {
+  text-decoration: underline;
+}

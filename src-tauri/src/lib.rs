@@ -11,16 +11,17 @@ pub mod settings;
 pub mod shell;
 pub mod state;
 
-use commands::agent::{agent_cancel, agent_start};
+use commands::agent::{agent_cancel, agent_start, agent_steer};
 use commands::color_picker::{apply_color_picker_prefs, start_color_pick};
 use commands::health::db_status;
-use commands::items::{create_item, delete_item, list_items};
+use commands::path_open::open_path;
 use commands::providers::{
     delete_provider_secret, has_provider_secret, list_provider_models, set_provider_secret,
 };
 use commands::startup::apply_startup_prefs;
 use commands::sync::{get_sync_data, set_sync_config, sync_preview, sync_pull, sync_push};
 use commands::window::set_title_bar_color;
+use commands::workspace::{workspace_add, workspace_list, workspace_relocate, workspace_remove};
 use db::manager::DbManager;
 use db::paths::resolve_paths;
 use reqwest::Client;
@@ -119,13 +120,18 @@ pub fn run() {
                     state.db.reconnect_loop().await;
                 }
             });
+            // agent.db 与默认工作区在后台准备；失败时工作区命令会再次尝试连接
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = handle.state::<AppState>();
+                if let Err(err) = state.workspaces.list().await {
+                    tracing::warn!("启动时工作区登记未就绪: {err}");
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             db_status,
-            list_items,
-            create_item,
-            delete_item,
             get_sync_data,
             set_sync_config,
             sync_push,
@@ -140,7 +146,13 @@ pub fn run() {
             delete_provider_secret,
             list_provider_models,
             agent_start,
-            agent_cancel
+            agent_steer,
+            agent_cancel,
+            workspace_list,
+            workspace_add,
+            workspace_remove,
+            workspace_relocate,
+            open_path
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

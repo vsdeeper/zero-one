@@ -19,6 +19,12 @@ pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const SYNC_MARKER_FILE_NAME: &str = ".app-sync";
 /// 可同步工作区目录名：库与使用中产生的资源放这里，镜像只针对该目录
 pub const SYNCABLE_DIR_NAME: &str = "data";
+/// 本机 agent 库文件名，放在应用数据根，不参与同步
+pub const AGENT_DB_FILE_NAME: &str = "agent.db";
+/// 默认工作区所在的目录名，位于应用数据根下
+pub const WORKSPACES_DIR_NAME: &str = "workspaces";
+/// 默认工作区目录名
+pub const DEFAULT_WORKSPACE_DIR_NAME: &str = "default";
 
 /// 数据库目标：文件库；测试额外提供内存库
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +54,10 @@ pub struct ResolvedPaths {
     pub target: DbTarget,
     /// 同步状态文件，固定在应用数据根
     pub sync_path: PathBuf,
+    /// 本机 agent 库，与 settings.json 同级
+    pub agent_db_path: PathBuf,
+    /// 默认工作区根目录：`<应用数据根>/workspaces/default/`
+    pub default_workspace_dir: PathBuf,
 }
 
 /// 解析路径：库在 `<应用数据根>/data/app.db`，本机设置与 sync.json 在应用数据根。
@@ -63,6 +73,10 @@ pub fn resolve_paths(base_dir: &Path) -> AppResult<ResolvedPaths> {
     Ok(ResolvedPaths {
         target: DbTarget::File(data_dir.join(DB_FILE_NAME)),
         sync_path: app_dir.join(SYNC_FILE_NAME),
+        agent_db_path: app_dir.join(AGENT_DB_FILE_NAME),
+        default_workspace_dir: app_dir
+            .join(WORKSPACES_DIR_NAME)
+            .join(DEFAULT_WORKSPACE_DIR_NAME),
         app_dir,
         data_dir,
     })
@@ -85,6 +99,12 @@ mod tests {
             DbTarget::File(base.join(SYNCABLE_DIR_NAME).join(DB_FILE_NAME))
         );
         assert_eq!(paths.sync_path, base.join(SYNC_FILE_NAME));
+        assert_eq!(paths.agent_db_path, base.join(AGENT_DB_FILE_NAME));
+        assert_eq!(
+            paths.default_workspace_dir,
+            base.join(WORKSPACES_DIR_NAME)
+                .join(DEFAULT_WORKSPACE_DIR_NAME)
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -35,7 +35,7 @@ Zero One（zero-one）：Tauri v2 桌面应用，Rust 负责后端能力（IPC�
 ```
 docs/                     非全平台能力说明（集中在 应用平台差异说明.md）
 src/                      前端源码
-  features/               功能页：一个页面模块一个目录（overview / items），页面与 hooks、页面私有组件 colocation
+  features/               功能页：一个页面模块一个目录（overview / agent），页面与 hooks、页面私有组件 colocation
   components/             跨功能共享组件（theme、startup、color-picker、model-providers、Providers、布局外壳）
   lib/
     api/                  类型化 IPC 封装；bindings/ 为 ts-rs 生成，禁止手改
@@ -50,7 +50,7 @@ src-tauri/src/            Rust 后端源码
   commands/               Tauri 命令，仅做参数接收与转发
   services/               领域服务：业务编排与校验；sync/ 为同步编排（push/pull/镜像/快照/串行闸门）
   db/                     连接管理、连接池、迁移、库文件只读检查、实体与仓储
-  dto/                    跨 IPC 边界 DTO，与 DB 实体解耦（item / sync / health / startup / tools / hotkeys）
+  dto/                    跨 IPC 边界 DTO，与 DB 实体解耦（sync / health / startup / tools / hotkeys）
   shell/                  桌面壳层：与 OS / Tauri 插件接线（非领域服务）
     system_tray.rs        系统托盘：图标生命周期、关闭到托盘、启动显隐、取色菜单项
     color_picker.rs       屏幕取色：全局快捷键、Windows 取样与剪贴板（仅 Windows 吸色）
@@ -79,9 +79,16 @@ src-tauri/src/            Rust 后端源码
 - 一个公开组件一个目录（PascalCase），测试、样式、子文件就近 colocation；仅单文件且无样式时可平铺。
 - 带样式的组件统一走「三件套」目录：`Xxx/Xxx.tsx`（实现）、`Xxx/Xxx.module.css`（私有样式）、`Xxx/index.ts`（桶导出）。
 - 模块根组件直接放模块根目录、与模块级 `index.ts` 同级，不再额外套一层文件夹；子组件各自文件夹化。
-- 目录层级须体现引用关系：仅被单一父组件使用的，放在该父组件的 `components/` 下；被同层多个组件引用时上提到共同父级的 `components/`；跨模块复用才上提到 `src/components` / `lib` 等。禁止同级组件互相 import（有依赖就嵌套或上提）。
+- 目录层级须体现引用关系：仅被单一父组件使用的，放在该父组件的 `components/` 下；被同层多个组件引用时，上提到共同父级的 `components/`；跨模块复用才上提到 `src/components` / `lib` 等。
+- **禁止同级交叉引用**。以组件目录为归属单元：目录内的实现、样式、`index.ts`、`types.ts`、`utils.ts`、`constants.ts`、`hooks/`，以及该目录 `components/` 下的子组件，都归属于这个组件。
+  - 允许的引用方向：引用本组件目录内的文件；向下引用本组件 `components/` 下的子组件，以及直接放在本组件目录下的子组件；向上引用祖先目录中的 `hooks/`、`types.ts`、`utils.ts`、`constants.ts`，以及祖先 `components/` 下供多个组件共用的共享组件；引用同一 `components/` 下供多个同级组件共用的共享组件；引用 `src/components`、`src/lib`、`src/types`、`src/constants`、`src/utils` 等项目级共享层，并遵守这些层已有的依赖限制。
+  - 同一 `components/` 目录下的组件互为同级。除引用其中供多个同级组件共用的共享组件外，禁止互相 import。先向上、再进入祖先 `components/` 下另一个组件目录的引用，同样属于交叉引用；该目录下供多个组件共用的共享组件除外。
+  - 约束覆盖组件实现、类型、样式、常量和工具函数，`import type` 与样式模块引用也在内；经 `index.ts` 转出后再引用，按最终指向的文件判断。
+  - 只被一个组件使用的依赖，嵌套进该组件的 `components/`；被同层多个组件使用的依赖，上提到共同父级的 `components/`。
+  - 测试文件（`*.test.ts`、`*.test.tsx`）豁免，可以为断言读取其他组件内部的样式等文件。
 - 样式统一用 CSS Modules（`*.module.css`，Vite 原生支持），组件内 `import styles from './Xxx.module.css'` 引用；`global.css` 只保留全局 reset 与 `--app-*` 变量，页面骨架样式放各自模块。
 - 主文件不内联子组件、常量或 Hook，分别拆到子目录、`constants.ts`、`hooks/`。
+- 组件代码（`*.tsx`）中不定义纯函数和类型（含组件 Props）：纯函数放到同级 `utils.ts`，类型放到同级 `types.ts`；被多个组件共用时，上提到共同父级的 `utils.ts` / `types.ts`。
 - `types` 与 `constants` 分离：类型只放 types，运行时值放 constants。
 - **`hooks/`**：存放依赖 React 的状态与行为编排（本地 state、effect、表单实例、query/mutation、对 `lib/api` / store 的组装），把可复用或过重的逻辑从视图拆出，组件主文件以 JSX 为主。不放纯函数（归 `utils`）、不放 IPC/存储封装（归 `lib`）、不负责渲染。命名 `useXxx`；有实际 hook 文件才建目录，不为空目录占位。落点按「就近上提」：仅服务单一组件 → 该组件下 `hooks/`；同 feature 多组件共用 → `features/<page>/hooks/`；跨模块共享 → 上提到对应共享模块（可平铺 `use-xxx.ts`，不必硬套 `hooks/`）。
 - 避免单文件多职责，也不过度抽象。单文件混入多个可独立命名的 UI 单元，或编排逻辑与大块表单/列表 JSX 缠在一起时，按职责拆到同目录 `components/`、`hooks/`；行数只作信号（常见超过约 250–300 行就该审视），不要为凑行数硬拆。
@@ -95,26 +102,28 @@ src-tauri/src/            Rust 后端源码
 ## 细则规则
 
 - 细则写在 `agent-rules/`，源文件带 frontmatter（`description`、`alwaysApply`、`paths`）；路径规则与 `alwaysApply` 规则都放这里。
-- **按需加载**：动手改某个文件前，先按下的映射表读出 paths 命中的规则全文，再开始写；不要凭记忆或只看文件摘要。一次改动跨多个路径时，命中的规则全部读完。
+- `agent-rules` 正文写跨项目可复用的约定：不写仓库路径、业务组件名，也不把规则绑死在只属于当前项目的文件上。候选范围只写在 frontmatter 的 `paths` 里。
+- **按需加载**：动手改某个文件前，先用下表的 paths 筛出候选规则，再根据 `description` / 要点和本次改动决定读哪些全文，然后开始写。与本次改动无关的候选不必读全文；相关规则不要凭记忆或只看摘要。拿不准某条是否相关时读全文。一次改动跨多个路径时，先合并候选再筛选。
 - `pnpm install`（`prepare`）会生成 `.cursor/rules/` 与 `.claude/rules/`；改完源规则也可手动 `pnpm rules:render`。两套产物不进版本库、禁止手改。
 - `pnpm rules:check` 仅校验本机已生成产物与源一致；`pnpm test` 会实际跑一遍写出，确认源文件可解析。
-- 下表是规则镜像，增删规则或改 paths 时必须同步更新：
+- 下表是规则镜像：paths 用来筛候选，要点用来判断是否与本次改动相关。增删规则或改 paths 时必须同步更新：
 
-| 规则源文件               | 生效路径                              | 要点                                                                                                     |
-| ------------------------ | ------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `bugbot-zh.md`           | 始终生效                              | Bugbot / 审查 findings 面向用户时用中文汇总                                                              |
-| `antd-app-hooks.md`      | `src/**/*.{ts,tsx}`                   | Popconfirm 二次确认、`App.useApp()`、禁止静态 message/modal                                              |
-| `antd-button.md`         | `src/**/*.tsx`                        | 纯图标 Button 默认 `shape="circle"`                                                                      |
-| `antd-deprecations.md`   | `src/**/*.tsx`                        | antd 弃用 API 与控制台警告索引（`labelAlign` / `maskClosable` / `List`），出现新警告须修并补表           |
-| `antd-flex.md`           | `src/**/*.tsx`、`src/**/*.module.css` | flex 布局用 antd Flex 组件，不手写 `display:flex`                                                        |
-| `antd-form.md`           | `src/**/*.tsx`、`src/**/*.module.css` | antd Form；支持 placeholder 必写占位；多行/数字（默认安全整数上限）/说明（用户语言）/开关左右/标签行操作 |
-| `antd-list.md`           | `src/**/*.tsx`                        | 列表用 `Listy`，禁用已废弃的 `List`                                                                      |
-| `antd-modal.md`          | `src/**/*.tsx`、`src/**/*.module.css` | `mask.closable`、框内滚动用 `--modal-body-max-height`                                                    |
-| `antd-select.md`         | `src/**/*.tsx`                        | Select `allowClear`                                                                                      |
-| `antd-style-override.md` | `src/**/*.tsx`、`src/**/*.module.css` | 优先组件属性禁冗余样式；勿硬盖已声明 padding；间距写自有内容层                                           |
-| `antd-table.md`          | `src/**/*.tsx`                        | middle 尺寸、link 行操作                                                                                 |
-| `modal-actions.md`       | `src/**/*.tsx`                        | 弹窗按钮纯文字                                                                                           |
-| `css-modules.md`         | `src/**/*.module.css`                 | CSS Modules 引用方式、按场景用已有变量不写死数值、`:global` 覆盖边界                                     |
+| 规则源文件               | 候选路径                                   | 要点                                                                                                                                              |
+| ------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bugbot-zh.md`           | 始终生效                                   | Bugbot / 审查 findings 面向用户时用中文汇总                                                                                                       |
+| `antd-app-hooks.md`      | `src/**/*.{ts,tsx}`                        | Popconfirm 二次确认、`App.useApp()`、禁止静态 message/modal                                                                                       |
+| `antd-button.md`         | `src/**/*.tsx`                             | 纯图标 Button 默认 `shape="circle"`                                                                                                               |
+| `antd-deprecations.md`   | `src/**/*.tsx`                             | antd 弃用 API 与控制台警告索引（`labelAlign` / `maskClosable` / `List`），出现新警告须修并补表                                                    |
+| `antd-flex.md`           | `src/**/*.tsx`、`src/**/*.module.css`      | flex 布局用 antd Flex 组件，不手写 `display:flex`                                                                                                 |
+| `antd-form.md`           | `src/**/*.tsx`、`src/**/*.module.css`      | antd Form；支持 placeholder 必写占位；多行/数字（默认安全整数上限）/说明（用户语言）/开关左右/标签行操作                                          |
+| `antd-list.md`           | `src/**/*.tsx`                             | 列表用 `Listy`，禁用已废弃的 `List`                                                                                                               |
+| `antd-modal.md`          | `src/**/*.tsx`、`src/**/*.module.css`      | `mask.closable`、框内滚动用 `--modal-body-max-height`                                                                                             |
+| `antd-select.md`         | `src/**/*.tsx`                             | Select `allowClear`                                                                                                                               |
+| `antd-style-override.md` | `src/**/*.tsx`、`src/**/*.module.css`      | 优先组件属性禁冗余样式；勿硬盖已声明 padding；间距写自有内容层                                                                                    |
+| `antd-table.md`          | `src/**/*.tsx`                             | middle 尺寸、link 行操作                                                                                                                          |
+| `modal-actions.md`       | `src/**/*.tsx`                             | 弹窗按钮纯文字                                                                                                                                    |
+| `css-modules.md`         | `src/**/*.module.css`、`src/**/*.{ts,tsx}` | CSS Modules 引用方式、组件样式由组件自己定义且不由调用方从外部控制、按场景用已有变量不写死数值、`:global` 覆盖边界                                |
+| `scrollbar.md`           | `src/**/*.css`、`src/**/*.{ts,tsx}`        | 自定义滚动条集中写在全局样式；Chromium 须先 unset `scrollbar-width`/`scrollbar-color`，并去掉 Windows 箭头；Shadow DOM 内滚动要单独注入同一套规则 |
 
 - 上表之外的目录（`src-tauri/**`、`scripts/**` 等）没有路径规则，直接回落到本文件的通用约定。
 

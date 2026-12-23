@@ -1,0 +1,76 @@
+import { describe, expect, it } from 'vitest';
+import type { ChatPart } from '../../../../types';
+import { formatThinkTitle, isProcessPart } from './utils';
+
+describe('AssistantContent utils', () => {
+  it('按秒数生成思考标题', () => {
+    const open: ChatPart = {
+      id: 'r1',
+      kind: 'reasoning',
+      text: '想',
+      startedAt: 0,
+      endedAt: null,
+    };
+    const closed: ChatPart = { ...open, endedAt: 2400 };
+    expect(formatThinkTitle(open, 2400)).toBe('思考了 2秒');
+    expect(formatThinkTitle(closed, 9000)).toBe('思考了 2秒');
+  });
+
+  it('工具调用之前和之间的正文属于过程，最后一次工具调用之后的正文属于答复', () => {
+    const parts: ChatPart[] = [
+      {
+        id: 't1',
+        kind: 'text',
+        text: '我会先读取工作区的目录结构和关键文件。',
+        startedAt: 0,
+        endedAt: 1,
+      },
+      {
+        id: 'tool1',
+        kind: 'tool',
+        text: '',
+        startedAt: 1,
+        endedAt: 2,
+        callId: 'c1',
+        name: 'list_dir',
+      },
+      { id: 't2', kind: 'text', text: '继续读取文件', startedAt: 2, endedAt: 3 },
+      {
+        id: 'tool2',
+        kind: 'tool',
+        text: '',
+        startedAt: 3,
+        endedAt: 4,
+        callId: 'c2',
+        name: 'read_file',
+      },
+      { id: 'r1', kind: 'reasoning', text: '整理', startedAt: 4, endedAt: 5 },
+      { id: 't3', kind: 'text', text: '项目概览：ai-profile', startedAt: 5, endedAt: 6 },
+    ];
+
+    expect(parts.map((_, index) => isProcessPart(parts, index))).toEqual([
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+    ]);
+  });
+
+  it('只有思考穿插时，正文仍属于答复', () => {
+    const parts: ChatPart[] = [
+      { id: 'r1', kind: 'reasoning', text: '先看结构', startedAt: 0, endedAt: 1 },
+      { id: 't1', kind: 'text', text: '中间结论', startedAt: 1, endedAt: 2 },
+      { id: 'r2', kind: 'reasoning', text: '再核对细节', startedAt: 2, endedAt: 3 },
+      { id: 't2', kind: 'text', text: '最终答复', startedAt: 3, endedAt: 4 },
+    ];
+
+    expect(parts.map((_, index) => isProcessPart(parts, index))).toEqual([
+      true,
+      false,
+      true,
+      false,
+    ]);
+  });
+});

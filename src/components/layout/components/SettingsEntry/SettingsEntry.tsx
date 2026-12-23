@@ -1,10 +1,7 @@
 import { SettingOutlined } from '@ant-design/icons';
 import { Button } from 'antd';
 import styles from './SettingsEntry.module.css';
-
-type SettingsEntryProps = {
-  onClick: () => void;
-};
+import type { SettingsEntryProps } from './types';
 
 /** 侧边栏底部设置入口 */
 export default function SettingsEntry({ onClick }: SettingsEntryProps) {

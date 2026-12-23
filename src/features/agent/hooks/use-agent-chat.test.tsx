@@ -2,16 +2,17 @@ import { act, renderHook, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWrapper } from '@tests/render';
 import { setProvidersSettings } from '@/components/model-providers/store';
-import type { AgentEventDto } from '@/lib/api';
+import { IpcError, type AgentEventDto } from '@/lib/api';
 
-const { startAgent, cancelAgent } = vi.hoisted(() => ({
+const { startAgent, cancelAgent, steerAgent } = vi.hoisted(() => ({
   startAgent: vi.fn(),
   cancelAgent: vi.fn(async () => undefined),
+  steerAgent: vi.fn(),
 }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
-  return { ...actual, startAgent, cancelAgent };
+  return { ...actual, startAgent, cancelAgent, steerAgent };
 });
 
 import { useAgentChat } from './use-agent-chat';
@@ -34,8 +35,18 @@ describe('useAgentChat', () => {
   beforeEach(async () => {
     startAgent.mockReset();
     cancelAgent.mockReset();
+    steerAgent.mockReset();
+    steerAgent.mockResolvedValue('queued');
     await setProvidersSettings({ items: [{ id: 'deepseek', models: [flashModel] }] });
   });
+
+  function renderChat() {
+    const rendered = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    act(() => {
+      rendered.result.current.selectWorkspace('default');
+    });
+    return rendered;
+  }
 
   it('发送后把流式事件写进助手消息', async () => {
     startAgent.mockImplementation(async (_request, onEvent) => {
@@ -62,10 +73,7 @@ describe('useAgentChat', () => {
       });
     });
 
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
-    act(() => {
-      result.current.setDraft('问一句');
-    });
+    const { result } = renderChat();
     await act(async () => {
       await result.current.send('问一句');
     });
@@ -73,7 +81,6 @@ describe('useAgentChat', () => {
     await waitFor(() => {
       expect(result.current.running).toBe(false);
     });
-    expect(result.current.draft).toBe('');
     expect(result.current.messages[0]).toMatchObject({ role: 'user', content: '问一句' });
     expect(result.current.messages[1]).toMatchObject({
       role: 'assistant',
@@ -117,7 +124,7 @@ describe('useAgentChat', () => {
       onEvent({ ...base, kind: 'turnFinished', cancelled: false });
     });
 
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    const { result } = renderChat();
     await act(async () => {
       await result.current.send('问一句');
     });
@@ -138,7 +145,7 @@ describe('useAgentChat', () => {
 
   it('默认推理档位为 high，改选后按所选档位发送', async () => {
     startAgent.mockResolvedValue(undefined);
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    const { result } = renderChat();
     await waitFor(() => {
       expect(result.current.reasoningValue).toBe('high');
     });
@@ -169,7 +176,7 @@ describe('useAgentChat', () => {
   });
 
   it('清空模型后不再回落到默认项', async () => {
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    const { result } = renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -180,7 +187,7 @@ describe('useAgentChat', () => {
   });
 
   it('已选模型从配置中消失后回落默认项', async () => {
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    const { result } = renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -206,7 +213,7 @@ describe('useAgentChat', () => {
           finish = resolve;
         }),
     );
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    const { result } = renderChat();
     act(() => {
       void result.current.send('慢慢答');
     });
@@ -220,14 +227,14 @@ describe('useAgentChat', () => {
     finish?.();
   });
 
-  it('同一轮重复发送只会启动一次', async () => {
+  it('运行中再次发送作为插话，不重复启动顶层循环', async () => {
     startAgent.mockImplementation(
       () =>
         new Promise<void>(() => {
           /* 卡住第一轮，模拟 loading 尚未生效 */
         }),
     );
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    const { result } = renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -238,8 +245,16 @@ describe('useAgentChat', () => {
     });
 
     expect(startAgent).toHaveBeenCalledTimes(1);
+    expect(steerAgent).toHaveBeenCalledTimes(1);
+    expect(steerAgent).toHaveBeenCalledWith(
+      expect.objectContaining({ input: '二次', expectRunning: true, turnId: 1 }),
+      expect.any(Function),
+    );
     expect(result.current.messages.filter((item) => item.role === 'user')).toHaveLength(1);
     expect(result.current.messages[0]).toMatchObject({ role: 'user', content: '一次' });
+    expect(result.current.messages).toContainEqual(
+      expect.objectContaining({ role: 'system', content: '二次', status: 'queued' }),
+    );
   });
 
   it('流失败时错误事件与命令拒绝只提示一次', async () => {
@@ -253,7 +268,7 @@ describe('useAgentChat', () => {
       });
       throw new Error('模型挂了');
     });
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    const { result } = renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -271,7 +286,7 @@ describe('useAgentChat', () => {
 
   it('仅命令拒绝时仍提示错误', async () => {
     startAgent.mockRejectedValue(new Error('未配置密钥'));
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    const { result } = renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -286,6 +301,159 @@ describe('useAgentChat', () => {
     });
   });
 
+  it('启动失败后把仍排队的插话标成未生效，再次发送也不会一直 queued', async () => {
+    let rejectStart: ((error: Error) => void) | undefined;
+    startAgent.mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectStart = reject;
+        }),
+    );
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    await act(async () => {
+      await result.current.send('补充');
+    });
+    expect(result.current.messages.find((item) => item.role === 'system')).toMatchObject({
+      content: '补充',
+      status: 'queued',
+    });
+
+    await act(async () => {
+      rejectStart?.(new Error('未配置密钥'));
+    });
+    expect(await screen.findByText('未配置密钥')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(result.current.running).toBe(false);
+    });
+    expect(result.current.messages.find((item) => item.role === 'system')).toMatchObject({
+      content: '补充',
+      status: 'discarded',
+    });
+
+    startAgent.mockImplementation(() => new Promise(() => undefined));
+    act(() => {
+      void result.current.send('再问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    expect(result.current.messages.find((item) => item.role === 'system')).toMatchObject({
+      content: '补充',
+      status: 'discarded',
+    });
+  });
+
+  it('启动失败后迟到的注入事件仍把插话标成已注入', async () => {
+    let emit: ((event: AgentEventDto) => void) | undefined;
+    let sessionId = '';
+    let rejectStart: ((error: Error) => void) | undefined;
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>((_resolve, reject) => {
+          emit = onEvent;
+          sessionId = request.sessionId;
+          rejectStart = reject;
+        }),
+    );
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    await act(async () => {
+      await result.current.send('补充');
+    });
+    const steer = result.current.messages.find((item) => item.role === 'system');
+    expect(steer).toMatchObject({ content: '补充', status: 'queued' });
+    const steerId = steer?.role === 'system' ? steer.steerId : '';
+
+    await act(async () => {
+      rejectStart?.(new Error('模型挂了'));
+    });
+    expect(await screen.findByText('模型挂了')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(result.current.running).toBe(false);
+    });
+    expect(result.current.messages.find((item) => item.role === 'system')).toMatchObject({
+      status: 'discarded',
+    });
+
+    act(() => {
+      emit?.({
+        kind: 'steerInjected',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        steerIds: [steerId],
+      });
+    });
+    expect(result.current.messages.find((item) => item.role === 'system')).toMatchObject({
+      content: '补充',
+      status: 'injected',
+    });
+  });
+
+  it('启动失败后再次发送，迟到的注入事件仍能改回已注入', async () => {
+    let emit: ((event: AgentEventDto) => void) | undefined;
+    let sessionId = '';
+    let rejectStart: ((error: Error) => void) | undefined;
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>((_resolve, reject) => {
+          emit = onEvent;
+          sessionId = request.sessionId;
+          rejectStart = reject;
+        }),
+    );
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    await act(async () => {
+      await result.current.send('补充');
+    });
+    const steer = result.current.messages.find((item) => item.role === 'system');
+    const steerId = steer?.role === 'system' ? steer.steerId : '';
+
+    await act(async () => {
+      rejectStart?.(new Error('模型挂了'));
+    });
+    await waitFor(() => {
+      expect(result.current.running).toBe(false);
+    });
+
+    startAgent.mockImplementation(() => new Promise(() => undefined));
+    act(() => {
+      void result.current.send('再问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    expect(result.current.messages.find((item) => item.role === 'system')).toMatchObject({
+      status: 'discarded',
+    });
+
+    act(() => {
+      emit?.({
+        kind: 'steerInjected',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        steerIds: [steerId],
+      });
+    });
+    expect(result.current.messages.find((item) => item.role === 'system')).toMatchObject({
+      content: '补充',
+      status: 'injected',
+    });
+    const last = result.current.messages.at(-1);
+    expect(last?.role).toBe('assistant');
+    if (last?.role === 'assistant') {
+      expect(last.streaming).toBe(true);
+    }
+  });
+
   it('命令先拒绝时迟到的错误与增量不重复提示、不改写本轮消息', async () => {
     let emit: ((event: AgentEventDto) => void) | undefined;
     let sessionId = '';
@@ -294,7 +462,7 @@ describe('useAgentChat', () => {
       sessionId = request.sessionId;
       throw new Error('模型挂了');
     });
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    const { result } = renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -359,7 +527,7 @@ describe('useAgentChat', () => {
       });
     });
 
-    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    const { result } = renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -397,5 +565,1151 @@ describe('useAgentChat', () => {
     expect(firstAssistant?.role).toBe('assistant');
     if (firstAssistant?.role !== 'assistant') return;
     expect(firstAssistant.parts.map((part) => part.text)).toEqual(['第一轮']);
+  });
+
+  it('工具事件写入工具卡片，忽略其他 agent 的事件', async () => {
+    let emit: ((event: AgentEventDto) => void) | undefined;
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>(() => {
+          emit = onEvent;
+          session = request.sessionId;
+        }),
+    );
+    let session = '';
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('查代码');
+    });
+    await waitFor(() => {
+      expect(emit).toBeDefined();
+    });
+    const base = () => ({ sessionId: session, agentId: 'main', parentAgentId: null });
+    act(() => {
+      emit?.({
+        ...base(),
+        agentId: 'sub',
+        kind: 'toolStarted',
+        callId: 'other',
+        name: 'read_file',
+        arguments: '{}',
+        workspaceRoot: 'D:\\work\\zero-one',
+      });
+      emit?.({
+        ...base(),
+        kind: 'toolStarted',
+        callId: 'c1',
+        name: 'read_file',
+        arguments: '{"path":"a.rs"}',
+        workspaceRoot: 'D:\\work\\zero-one',
+      });
+      emit?.({
+        ...base(),
+        kind: 'toolFinished',
+        callId: 'c1',
+        output: '内容',
+        isError: false,
+      });
+      emit?.({ ...base(), kind: 'limitReached' });
+    });
+
+    const assistant = result.current.messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role !== 'assistant') return;
+    expect(assistant.limitReached).toBe(true);
+    expect(assistant.parts).toHaveLength(1);
+    expect(assistant.parts[0]).toMatchObject({
+      kind: 'tool',
+      callId: 'c1',
+      name: 'read_file',
+      arguments: '{"path":"a.rs"}',
+      workspaceRoot: 'D:\\work\\zero-one',
+      output: '内容',
+      toolStatus: 'success',
+    });
+  });
+
+  it('插话注入前的输出留在插话上方，注入后的输出显示在插话下方', async () => {
+    let emit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>(() => {
+          emit = onEvent;
+          session = request.sessionId;
+        }),
+    );
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    const base = () => ({ sessionId: session, agentId: 'main', parentAgentId: null });
+    act(() => {
+      emit?.({ ...base(), kind: 'textDelta', text: '插话前' });
+    });
+    await act(async () => {
+      await result.current.send('插话内容');
+    });
+    const steer = result.current.messages.find((item) => item.role === 'system');
+    expect(steer).toMatchObject({ content: '插话内容', status: 'queued' });
+    const steerId = steer?.role === 'system' ? steer.steerId : '';
+
+    act(() => {
+      emit?.({ ...base(), kind: 'textDelta', text: '仍在输出' });
+    });
+    expect(result.current.messages.map((item) => item.role)).toEqual([
+      'user',
+      'assistant',
+      'system',
+    ]);
+
+    act(() => {
+      emit?.({ ...base(), kind: 'steerInjected', steerIds: [steerId] });
+      emit?.({ ...base(), kind: 'textDelta', text: '插话后' });
+    });
+    expect(result.current.messages.map((item) => item.role)).toEqual([
+      'user',
+      'assistant',
+      'system',
+      'assistant',
+    ]);
+    expect(result.current.messages[2]).toMatchObject({ status: 'injected' });
+    const before = result.current.messages[1];
+    const after = result.current.messages[3];
+    if (before?.role === 'assistant') {
+      expect(before.parts.map((part) => part.text)).toEqual(['插话前仍在输出']);
+      expect(before.streaming).toBe(false);
+    }
+    if (after?.role === 'assistant') {
+      expect(after.parts.map((part) => part.text)).toEqual(['插话后']);
+    }
+  });
+
+  it('取消后尚未注入的插话保留气泡并记为 discarded', async () => {
+    let emit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    let finish: (() => void) | undefined;
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>((resolve) => {
+          emit = onEvent;
+          session = request.sessionId;
+          finish = resolve;
+        }),
+    );
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    await act(async () => {
+      await result.current.send('未注入');
+    });
+    const steer = result.current.messages.find((item) => item.role === 'system');
+    const steerId = steer?.role === 'system' ? steer.steerId : '';
+    act(() => {
+      emit?.({
+        kind: 'steerDiscarded',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        steerIds: [steerId],
+      });
+      emit?.({
+        kind: 'turnFinished',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: true,
+      });
+    });
+    expect(result.current.messages.find((item) => item.role === 'system')).toMatchObject({
+      content: '未注入',
+      status: 'discarded',
+    });
+    finish?.();
+  });
+
+  it('插话到达时本轮已结束，改为普通用户消息并接收新一轮输出', async () => {
+    startAgent.mockImplementation(
+      () =>
+        new Promise<void>(() => {
+          /* 保持运行，发送走插话 */
+        }),
+    );
+    steerAgent.mockImplementation(async (request, onEvent) => {
+      onEvent({
+        kind: 'textDelta',
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '新一轮',
+      });
+      onEvent({
+        kind: 'turnFinished',
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+      return 'started';
+    });
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    await act(async () => {
+      await result.current.send('结束后的消息');
+    });
+
+    expect(result.current.messages.some((item) => item.role === 'system')).toBe(false);
+    expect(result.current.messages).toContainEqual(
+      expect.objectContaining({ role: 'user', content: '结束后的消息' }),
+    );
+    const last = result.current.messages.at(-1);
+    expect(last?.role).toBe('assistant');
+    if (last?.role === 'assistant') {
+      expect(last.parts.map((part) => part.text)).toEqual(['新一轮']);
+    }
+    expect(result.current.running).toBe(false);
+  });
+
+  it('插话开新一轮后忽略上一轮迟到的结束事件', async () => {
+    let startEmit: ((event: AgentEventDto) => void) | undefined;
+    let steerEmit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>(() => {
+          startEmit = onEvent;
+          session = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(async (_request, onEvent) => {
+      steerEmit = onEvent;
+      onEvent({
+        kind: 'textDelta',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '新一轮',
+      });
+      return 'started';
+    });
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    await act(async () => {
+      await result.current.send('结束后的消息');
+    });
+
+    act(() => {
+      startEmit?.({
+        kind: 'turnFinished',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    expect(result.current.running).toBe(true);
+
+    act(() => {
+      steerEmit?.({
+        kind: 'textDelta',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '继续写',
+      });
+    });
+    const last = result.current.messages.at(-1);
+    expect(last?.role).toBe('assistant');
+    if (last?.role === 'assistant') {
+      expect(last.parts.map((part) => part.text)).toEqual(['新一轮继续写']);
+      expect(last.streaming).toBe(true);
+    }
+
+    act(() => {
+      steerEmit?.({
+        kind: 'turnFinished',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    expect(result.current.running).toBe(false);
+  });
+
+  it('start 先返回时下一条按新一轮发送，旧轮结束事件不能掐掉新回复', async () => {
+    const handlers: Array<(event: AgentEventDto) => void> = [];
+    let sessionId = '';
+    startAgent.mockImplementation(async (request, onEvent) => {
+      handlers.push(onEvent);
+      sessionId = request.sessionId;
+      if (handlers.length === 1) return;
+      await new Promise<void>(() => {
+        /* 卡住第二轮，方便投递旧轮结束事件 */
+      });
+    });
+
+    const { result } = renderChat();
+    await waitFor(() => {
+      expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
+    });
+
+    await act(async () => {
+      await result.current.send('第一问');
+    });
+    expect(result.current.running).toBe(true);
+
+    await act(async () => {
+      void result.current.send('第二问');
+    });
+    await waitFor(() => {
+      expect(startAgent).toHaveBeenCalledTimes(2);
+    });
+    expect(steerAgent).not.toHaveBeenCalled();
+    expect(startAgent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ input: '第二问', turnId: 2 }),
+      expect.any(Function),
+    );
+    expect(result.current.messages.map((item) => item.role)).toEqual([
+      'user',
+      'assistant',
+      'user',
+      'assistant',
+    ]);
+
+    act(() => {
+      handlers[0]?.({
+        kind: 'turnFinished',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    expect(result.current.running).toBe(true);
+
+    act(() => {
+      handlers[1]?.({
+        kind: 'textDelta',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '新回复',
+      });
+    });
+    const secondAssistant = result.current.messages[3];
+    expect(secondAssistant?.role).toBe('assistant');
+    if (secondAssistant?.role === 'assistant') {
+      expect(secondAssistant.parts.map((part) => part.text)).toEqual(['新回复']);
+      expect(secondAssistant.streaming).toBe(true);
+    }
+
+    act(() => {
+      handlers[1]?.({
+        kind: 'turnFinished',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    expect(result.current.running).toBe(false);
+  });
+
+  it('命令落定后旧轮迟到的正文仍写进上一则助手消息', async () => {
+    const handlers: Array<(event: AgentEventDto) => void> = [];
+    let sessionId = '';
+    startAgent.mockImplementation(async (request, onEvent) => {
+      handlers.push(onEvent);
+      sessionId = request.sessionId;
+      if (handlers.length === 1) return;
+      await new Promise<void>(() => {
+        /* 卡住第二轮 */
+      });
+    });
+
+    const { result } = renderChat();
+    await waitFor(() => {
+      expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
+    });
+
+    await act(async () => {
+      await result.current.send('第一问');
+    });
+    await act(async () => {
+      void result.current.send('第二问');
+    });
+    await waitFor(() => {
+      expect(startAgent).toHaveBeenCalledTimes(2);
+    });
+
+    act(() => {
+      handlers[0]?.({
+        kind: 'textDelta',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '旧回复',
+      });
+      handlers[0]?.({
+        kind: 'turnFinished',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+      handlers[1]?.({
+        kind: 'textDelta',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '新回复',
+      });
+    });
+
+    const firstAssistant = result.current.messages[1];
+    expect(firstAssistant?.role).toBe('assistant');
+    if (firstAssistant?.role === 'assistant') {
+      expect(firstAssistant.parts.map((part) => part.text)).toEqual(['旧回复']);
+      expect(firstAssistant.streaming).toBe(false);
+    }
+    const secondAssistant = result.current.messages[3];
+    expect(secondAssistant?.role).toBe('assistant');
+    if (secondAssistant?.role === 'assistant') {
+      expect(secondAssistant.parts.map((part) => part.text)).toEqual(['新回复']);
+    }
+    expect(result.current.running).toBe(true);
+  });
+
+  it('插话开新一轮时命令先返回，仍接收随后到达的输出', async () => {
+    let steerEmit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    startAgent.mockImplementation(
+      (request) =>
+        new Promise<void>(() => {
+          session = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(async (_request, onEvent) => {
+      steerEmit = onEvent;
+      return 'started';
+    });
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    await act(async () => {
+      await result.current.send('结束后的消息');
+    });
+
+    expect(result.current.running).toBe(true);
+    expect(result.current.messages).toContainEqual(
+      expect.objectContaining({ role: 'user', content: '结束后的消息' }),
+    );
+
+    act(() => {
+      steerEmit?.({
+        kind: 'textDelta',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '晚到的回复',
+      });
+      steerEmit?.({
+        kind: 'turnFinished',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    const last = result.current.messages.at(-1);
+    expect(last?.role).toBe('assistant');
+    if (last?.role === 'assistant') {
+      expect(last.parts.map((part) => part.text)).toEqual(['晚到的回复']);
+    }
+    expect(result.current.running).toBe(false);
+  });
+
+  it('插话命令返回前上一轮结束事件不清运行态', async () => {
+    let startEmit: ((event: AgentEventDto) => void) | undefined;
+    let steerEmit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    let releaseSteer: ((outcome: 'started') => void) | undefined;
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>(() => {
+          startEmit = onEvent;
+          session = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(
+      (_request, onEvent) =>
+        new Promise<'started'>((resolve) => {
+          steerEmit = onEvent;
+          releaseSteer = resolve;
+        }),
+    );
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+
+    act(() => {
+      void result.current.send('结束后的消息');
+    });
+    await waitFor(() => expect(steerAgent).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      startEmit?.({
+        kind: 'turnFinished',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    expect(result.current.running).toBe(true);
+
+    await act(async () => {
+      releaseSteer?.('started');
+    });
+    expect(result.current.running).toBe(true);
+    expect(result.current.messages).toContainEqual(
+      expect.objectContaining({ role: 'user', content: '结束后的消息' }),
+    );
+
+    act(() => {
+      steerEmit?.({
+        kind: 'textDelta',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '新一轮回复',
+      });
+    });
+    const last = result.current.messages.at(-1);
+    expect(last?.role).toBe('assistant');
+    if (last?.role === 'assistant') {
+      expect(last.parts.map((part) => part.text)).toEqual(['新一轮回复']);
+    }
+  });
+
+  it('连续插话按发送顺序调用 steerAgent', async () => {
+    const inputs: string[] = [];
+    let releaseFirst: (() => void) | undefined;
+    startAgent.mockImplementation(
+      () =>
+        new Promise<void>(() => {
+          /* 保持运行，后续发送走插话 */
+        }),
+    );
+    steerAgent.mockImplementation(async (request) => {
+      inputs.push(request.input);
+      if (inputs.length === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return 'queued';
+    });
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+
+    act(() => {
+      void result.current.send('先补充');
+      void result.current.send('再纠正');
+    });
+    await waitFor(() => expect(steerAgent).toHaveBeenCalledTimes(1));
+    expect(inputs).toEqual(['先补充']);
+
+    await act(async () => {
+      releaseFirst?.();
+    });
+    await waitFor(() => expect(steerAgent).toHaveBeenCalledTimes(2));
+    expect(inputs).toEqual(['先补充', '再纠正']);
+    expect(result.current.messages.filter((item) => item.role === 'system')).toEqual([
+      expect.objectContaining({ content: '先补充', status: 'queued' }),
+      expect.objectContaining({ content: '再纠正', status: 'queued' }),
+    ]);
+  });
+
+  it('插话开新一轮后，后续插话不必等首条命令返回', async () => {
+    const turns: number[] = [];
+    let releaseFirst: (() => void) | undefined;
+    startAgent.mockImplementation(
+      () =>
+        new Promise<void>(() => {
+          /* 保持运行，后续发送走插话 */
+        }),
+    );
+    steerAgent.mockImplementation(async (request, onEvent) => {
+      turns.push(request.turnId);
+      if (turns.length === 1) {
+        onEvent({
+          kind: 'turnStarted',
+          sessionId: request.sessionId,
+          agentId: 'main',
+          parentAgentId: null,
+          turnId: 2,
+        });
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        return 'started';
+      }
+      return 'queued';
+    });
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+
+    act(() => {
+      void result.current.send('结束后的消息');
+    });
+    await waitFor(() => expect(steerAgent).toHaveBeenCalledTimes(1));
+    expect(result.current.messages).toContainEqual(
+      expect.objectContaining({ role: 'user', content: '结束后的消息' }),
+    );
+
+    act(() => {
+      void result.current.send('新一轮里的补充');
+    });
+    await waitFor(() => expect(steerAgent).toHaveBeenCalledTimes(2));
+    expect(turns).toEqual([1, 2]);
+    expect(steerAgent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ input: '新一轮里的补充', expectRunning: true, turnId: 2 }),
+      expect.any(Function),
+    );
+
+    await act(async () => {
+      releaseFirst?.();
+    });
+  });
+
+  it('插话开新一轮失败时保留用户气泡', async () => {
+    let startEmit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    let rejectSteer: ((error: Error) => void) | undefined;
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>(() => {
+          startEmit = onEvent;
+          session = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSteer = reject;
+        }),
+    );
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+
+    act(() => {
+      void result.current.send('结束后的消息');
+    });
+    await waitFor(() => expect(steerAgent).toHaveBeenCalledTimes(1));
+    act(() => {
+      startEmit?.({
+        kind: 'turnFinished',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    await act(async () => {
+      rejectSteer?.(new Error('工作区不可用'));
+    });
+
+    expect(await screen.findByText('工作区不可用')).toBeInTheDocument();
+    expect(result.current.messages.some((item) => item.role === 'system')).toBe(false);
+    expect(result.current.messages).toContainEqual(
+      expect.objectContaining({ role: 'user', content: '结束后的消息' }),
+    );
+    expect(result.current.running).toBe(false);
+  });
+
+  it('开新一轮失败后迟到的 turnStarted 不会把界面留在运行中', async () => {
+    let startEmit: ((event: AgentEventDto) => void) | undefined;
+    let steerEmit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    let rejectSteer: ((error: Error) => void) | undefined;
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>(() => {
+          startEmit = onEvent;
+          session = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(
+      (_request, onEvent) =>
+        new Promise((_resolve, reject) => {
+          steerEmit = onEvent;
+          rejectSteer = reject;
+        }),
+    );
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    act(() => {
+      void result.current.send('结束后的消息');
+    });
+    await waitFor(() => expect(steerAgent).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      rejectSteer?.(new Error('未配置密钥'));
+    });
+    expect(await screen.findByText('未配置密钥')).toBeInTheDocument();
+
+    act(() => {
+      steerEmit?.({
+        kind: 'turnStarted',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 2,
+      });
+      startEmit?.({
+        kind: 'turnFinished',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+
+    expect(result.current.messages.some((item) => item.role === 'system')).toBe(false);
+    expect(result.current.messages).toContainEqual(
+      expect.objectContaining({ role: 'user', content: '结束后的消息' }),
+    );
+    expect(result.current.running).toBe(false);
+  });
+
+  it('登记前失败且上一轮结束事件未到时仍保留用户气泡', async () => {
+    let startEmit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    let rejectSteer: ((error: Error) => void) | undefined;
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>(() => {
+          startEmit = onEvent;
+          session = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSteer = reject;
+        }),
+    );
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    act(() => {
+      void result.current.send('结束后的消息');
+    });
+    await waitFor(() => expect(steerAgent).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      rejectSteer?.(new IpcError('工作区不可用', 'invalid_argument'));
+    });
+
+    expect(await screen.findByText('工作区不可用')).toBeInTheDocument();
+    expect(result.current.messages.some((item) => item.role === 'system')).toBe(false);
+    expect(result.current.messages).toContainEqual(
+      expect.objectContaining({ role: 'user', content: '结束后的消息' }),
+    );
+    expect(result.current.running).toBe(false);
+
+    act(() => {
+      startEmit?.({
+        kind: 'turnFinished',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    expect(result.current.running).toBe(false);
+    expect(result.current.messages).toContainEqual(
+      expect.objectContaining({ role: 'user', content: '结束后的消息' }),
+    );
+  });
+
+  it('原轮仍在输出时插话失败不中断当前回复', async () => {
+    let startEmit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>(() => {
+          startEmit = onEvent;
+          session = request.sessionId;
+        }),
+    );
+    steerAgent.mockRejectedValue(new Error('插话失败'));
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+
+    await act(async () => {
+      await result.current.send('补充');
+    });
+
+    expect(await screen.findByText('插话失败')).toBeInTheDocument();
+    expect(result.current.running).toBe(true);
+    expect(result.current.messages.find((item) => item.role === 'system')).toMatchObject({
+      content: '补充',
+      status: 'discarded',
+    });
+
+    act(() => {
+      startEmit?.({
+        kind: 'textDelta',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '仍在答',
+      });
+    });
+    const assistant = result.current.messages.find((item) => item.role === 'assistant');
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.parts.map((part) => part.text)).toEqual(['仍在答']);
+      expect(assistant.streaming).toBe(true);
+    }
+  });
+
+  it('插话开新一轮后取消使用新轮次', async () => {
+    let sessionId = '';
+    startAgent.mockImplementation(
+      (request) =>
+        new Promise<void>(() => {
+          sessionId = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(async (request, onEvent) => {
+      onEvent({
+        kind: 'turnStarted',
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 2,
+      });
+      await new Promise<void>(() => {
+        /* 卡住新一轮，方便取消 */
+      });
+    });
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    act(() => {
+      void result.current.send('结束后的消息');
+    });
+    await waitFor(() =>
+      expect(result.current.messages).toContainEqual(
+        expect.objectContaining({ role: 'user', content: '结束后的消息' }),
+      ),
+    );
+
+    await act(async () => {
+      await result.current.cancel();
+    });
+    expect(cancelAgent).toHaveBeenCalledWith(sessionId, 2);
+  });
+
+  it('插话开新一轮后，turnStarted 到达前取消仍能停住新轮次', async () => {
+    let sessionId = '';
+    let steerEmit: ((event: AgentEventDto) => void) | undefined;
+    startAgent.mockImplementation(
+      (request) =>
+        new Promise<void>(() => {
+          sessionId = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(async (_request, onEvent) => {
+      steerEmit = onEvent;
+      await new Promise<void>(() => {
+        /* 卡住新一轮，方便在 turnStarted 前取消 */
+      });
+    });
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    act(() => {
+      void result.current.send('结束后的消息');
+    });
+    await waitFor(() => expect(steerAgent).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await result.current.cancel();
+    });
+    expect(cancelAgent).toHaveBeenCalledWith(sessionId, 1);
+
+    act(() => {
+      steerEmit?.({
+        kind: 'turnStarted',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 2,
+      });
+    });
+    await waitFor(() => {
+      expect(cancelAgent).toHaveBeenCalledWith(sessionId, 2);
+    });
+  });
+
+  it('插话开新一轮后后续插话失败不中断当前回复', async () => {
+    let steerEmit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    startAgent.mockImplementation(
+      (request) =>
+        new Promise<void>(() => {
+          session = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(async (request, onEvent) => {
+      if (request.input === '结束后的消息') {
+        steerEmit = onEvent;
+        onEvent({
+          kind: 'turnStarted',
+          sessionId: request.sessionId,
+          agentId: 'main',
+          parentAgentId: null,
+          turnId: 2,
+        });
+        onEvent({
+          kind: 'textDelta',
+          sessionId: request.sessionId,
+          agentId: 'main',
+          parentAgentId: null,
+          text: '新一轮',
+        });
+        return 'started';
+      }
+      throw new Error('插话失败');
+    });
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    await act(async () => {
+      await result.current.send('结束后的消息');
+    });
+    expect(result.current.running).toBe(true);
+
+    await act(async () => {
+      await result.current.send('新一轮补充');
+    });
+
+    expect(await screen.findByText('插话失败')).toBeInTheDocument();
+    expect(result.current.running).toBe(true);
+    expect(result.current.messages.find((item) => item.role === 'system')).toMatchObject({
+      content: '新一轮补充',
+      status: 'discarded',
+    });
+
+    act(() => {
+      steerEmit?.({
+        kind: 'textDelta',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '仍在答',
+      });
+    });
+    const assistant = [...result.current.messages]
+      .reverse()
+      .find((item) => item.role === 'assistant');
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.parts.map((part) => part.text)).toEqual(['新一轮仍在答']);
+      expect(assistant.streaming).toBe(true);
+    }
+  });
+
+  it('补发取消后再次发送，不会把新一轮一起停掉', async () => {
+    let sessionId = '';
+    let firstSteerEmit: ((event: AgentEventDto) => void) | undefined;
+    let secondSteerEmit: ((event: AgentEventDto) => void) | undefined;
+    startAgent.mockImplementation(
+      (request) =>
+        new Promise<void>(() => {
+          sessionId = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(async (request, onEvent) => {
+      if (request.input === '结束后的消息') {
+        firstSteerEmit = onEvent;
+        await new Promise<void>(() => {
+          /* 卡住首条开新一轮的插话，方便在 turnStarted 前取消 */
+        });
+      }
+      secondSteerEmit = onEvent;
+      onEvent({
+        kind: 'turnStarted',
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 3,
+      });
+      return 'started';
+    });
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    act(() => {
+      void result.current.send('结束后的消息');
+    });
+    await waitFor(() => expect(steerAgent).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await result.current.cancel();
+    });
+    act(() => {
+      firstSteerEmit?.({
+        kind: 'turnStarted',
+        sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 2,
+      });
+    });
+    await waitFor(() => {
+      expect(cancelAgent).toHaveBeenCalledWith(sessionId, 2);
+    });
+    cancelAgent.mockClear();
+
+    await act(async () => {
+      await result.current.send('取消后的新问题');
+    });
+    expect(secondSteerEmit).toBeDefined();
+    expect(cancelAgent).not.toHaveBeenCalled();
+    expect(result.current.running).toBe(true);
+  });
+
+  it('上一轮迟到的插话注入不会结束新一轮输出', async () => {
+    let startEmit: ((event: AgentEventDto) => void) | undefined;
+    let steerEmit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    startAgent.mockImplementation(
+      (request, onEvent) =>
+        new Promise<void>(() => {
+          startEmit = onEvent;
+          session = request.sessionId;
+        }),
+    );
+    steerAgent.mockImplementation(async (_request, onEvent) => {
+      steerEmit = onEvent;
+      onEvent({
+        kind: 'textDelta',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '新一轮',
+      });
+      return 'started';
+    });
+    const { result } = renderChat();
+    act(() => {
+      void result.current.send('问');
+    });
+    await waitFor(() => expect(result.current.running).toBe(true));
+    await act(async () => {
+      await result.current.send('结束后的消息');
+    });
+    const converted = result.current.messages.find(
+      (item) => item.role === 'user' && item.content === '结束后的消息',
+    );
+    expect(converted).toBeDefined();
+    const steerId = converted?.id ?? '';
+
+    act(() => {
+      startEmit?.({
+        kind: 'steerInjected',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        steerIds: [steerId],
+      });
+      steerEmit?.({
+        kind: 'textDelta',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        text: '继续写',
+      });
+    });
+    const last = result.current.messages.at(-1);
+    expect(last?.role).toBe('assistant');
+    if (last?.role === 'assistant') {
+      expect(last.parts.map((part) => part.text)).toEqual(['新一轮继续写']);
+      expect(last.streaming).toBe(true);
+      expect(last.endedAt).toBeNull();
+    }
+    expect(result.current.running).toBe(true);
+  });
+
+  it.each(['', '   \n'])('空消息和仅含空白的消息不发送：「%s」', async (input) => {
+    const { result } = renderChat();
+    await act(async () => {
+      await result.current.send(input);
+    });
+    expect(startAgent).not.toHaveBeenCalled();
+    expect(result.current.messages).toEqual([]);
+
+    startAgent.mockImplementation(() => new Promise(() => undefined));
+    await act(async () => {
+      void result.current.send('开始');
+    });
+    await act(async () => {
+      await result.current.send(input);
+    });
+    expect(steerAgent).not.toHaveBeenCalled();
+    expect(result.current.messages.some((item) => item.role === 'system')).toBe(false);
+  });
+
+  it('未选择工作区时不发送并提示', async () => {
+    const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    await act(async () => {
+      await result.current.send('问一句');
+    });
+    expect(startAgent).not.toHaveBeenCalled();
+    expect(await screen.findByText('请先选择工作区')).toBeInTheDocument();
   });
 });

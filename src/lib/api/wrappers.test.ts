@@ -14,7 +14,6 @@ vi.mock('@tauri-apps/api/window', () => ({
 }));
 
 import { dbStatus } from './health';
-import { createItem, deleteItem, listItems } from './items';
 import { getSyncData, getSyncPreview, pullSync, pushSync, setSyncConfig } from './sync';
 import { applyColorPickerPrefs, startColorPick } from './color-picker';
 import {
@@ -29,20 +28,6 @@ import { setTitleBarColor, setWindowTheme } from './window';
 describe('类型化 api 封装', () => {
   beforeEach(() => {
     invokeMock.mockReset();
-  });
-
-  it('items 调用对应命令与参数', async () => {
-    invokeMock.mockResolvedValue([]);
-    await listItems();
-    expect(invokeMock).toHaveBeenLastCalledWith('list_items', undefined);
-
-    invokeMock.mockResolvedValue({ id: '1' });
-    await createItem({ name: 'n', note: 'x' });
-    expect(invokeMock).toHaveBeenLastCalledWith('create_item', { input: { name: 'n', note: 'x' } });
-
-    invokeMock.mockResolvedValue(1);
-    await deleteItem('1');
-    expect(invokeMock).toHaveBeenLastCalledWith('delete_item', { id: '1' });
   });
 
   it('sync 调用对应命令与参数', async () => {

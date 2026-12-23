@@ -120,6 +120,8 @@ mod tests {
             data_dir: data_dir.clone(),
             target: DbTarget::File(data_dir.join(DB_FILE_NAME)),
             sync_path: app_dir.join(SYNC_FILE_NAME),
+            agent_db_path: app_dir.join("agent.db"),
+            default_workspace_dir: app_dir.join("workspaces").join("default"),
         }
     }
 

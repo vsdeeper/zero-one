@@ -24,6 +24,49 @@ pub struct AgentStartRequestDto {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub max_output_tokens: Option<u64>,
+    /// 本轮使用的工作区；会话绑定该工作区
+    pub workspace_id: String,
+}
+
+/// 执行中插话的入参。本轮已结束时，用其中的模型与工作区参数开始新的一轮
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(
+    export,
+    export_to = "../../src/lib/api/bindings/AgentSteerRequestDto.ts"
+)]
+pub struct AgentSteerRequestDto {
+    pub session_id: String,
+    /// 前端生成的插话标识，事件用它对应界面上的插话
+    pub steer_id: String,
+    /// 前端发送插话时认为正在运行的轮次；本轮已结束而开始新一轮时，实际轮次以 TurnStarted 为准
+    pub turn_id: u32,
+    /// 前端发送时本轮是否仍在运行；运行中的插话若早于启动登记到达，先暂存
+    #[serde(default)]
+    pub expect_running: bool,
+    pub input: String,
+    pub provider_id: String,
+    pub model: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    pub reasoning_enabled: bool,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub max_output_tokens: Option<u64>,
+    pub workspace_id: String,
+}
+
+/// 插话的处理结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/AgentSteerOutcome.ts")]
+pub enum AgentSteerOutcome {
+    /// 已进入当前循环的插话队列
+    Queued,
+    /// 本轮已经结束，作为普通用户消息开始了新的一轮
+    Started,
 }
 
 /// 经 Channel 推给前端的运行事件；M1 不会发工具相关变体，但先占好字段
@@ -53,6 +96,8 @@ pub enum AgentEventDto {
         call_id: String,
         name: String,
         arguments: String,
+        /// 这次工具调用执行时使用的工作区根路径
+        workspace_root: String,
     },
     #[serde(rename_all = "camelCase")]
     ToolFinished {
@@ -89,6 +134,42 @@ pub enum AgentEventDto {
         parent_agent_id: Option<String>,
         cancelled: bool,
     },
+    /// 插话开出的新一轮已登记；前端用这个轮次取消和继续插话
+    #[serde(rename_all = "camelCase")]
+    TurnStarted {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: Option<String>,
+        turn_id: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    SteerQueued {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: Option<String>,
+        steer_id: String,
+        text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SteerInjected {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: Option<String>,
+        steer_ids: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SteerDiscarded {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: Option<String>,
+        steer_ids: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    LimitReached {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: Option<String>,
+    },
     #[serde(rename_all = "camelCase")]
     Error {
         session_id: String,
@@ -114,6 +195,7 @@ mod tests {
             reasoning_enabled: true,
             reasoning_effort: Some("high".into()),
             max_output_tokens: Some(8192),
+            workspace_id: "w".into(),
         };
         let event = AgentEventDto::TextDelta {
             session_id: "s".into(),

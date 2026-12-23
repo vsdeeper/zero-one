@@ -1,13 +1,7 @@
 import { FolderOutlined, QuestionCircleOutlined } from '@ant-design/icons';
 import { Flex, Tooltip, Typography } from 'antd';
 import styles from './ModalTitle.module.css';
-
-type Props = {
-  title: string;
-  /** 操作影响说明，悬停问号查看 */
-  hint: string;
-  remoteDir?: string;
-};
+import type { Props } from './types';
 
 /** 弹窗标题：标题 + 问号（操作影响说明），下方一行云盘目录副信息 */
 export default function ModalTitle({ title, hint, remoteDir }: Props) {

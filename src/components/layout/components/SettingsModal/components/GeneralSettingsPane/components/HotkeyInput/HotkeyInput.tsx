@@ -1,11 +1,6 @@
 import { Input } from 'antd';
 import { eventToAccelerator, formatAcceleratorForDisplay } from '@/components/color-picker/hotkey';
-
-type HotkeyInputProps = {
-  value: string;
-  disabled?: boolean;
-  onChange: (accelerator: string) => void;
-};
+import type { HotkeyInputProps } from './types';
 
 /** 聚焦后按下组合键录制全局快捷键 */
 export default function HotkeyInput({ value, disabled, onChange }: HotkeyInputProps) {

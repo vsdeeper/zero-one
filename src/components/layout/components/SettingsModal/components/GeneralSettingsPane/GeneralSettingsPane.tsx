@@ -64,7 +64,7 @@ export default function GeneralSettingsPane() {
       key: 'colorPicker',
       label: '屏幕取色',
       tooltip:
-        '从屏幕任意位置吸取颜色并复制为十六进制色值到剪贴板。仅支持 Windows。开启后可在托盘右键使用，并注册「快捷键」中的对应项。',
+        '从屏幕任意位置吸取颜色并复制为十六进制色值到剪贴板。仅支持 Windows。开启后可在托盘右键使用，并注册 快捷键 中的对应项。',
       control: (
         <Switch
           checked={tools.colorPicker}

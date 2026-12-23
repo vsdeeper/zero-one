@@ -6,9 +6,6 @@ export type { ErrorCode };
 /** 集中管理 IPC 命令名，组件中不再出现硬编码字符串。新增命令时在此登记 */
 export const Command = {
   DbStatus: 'db_status',
-  ListItems: 'list_items',
-  CreateItem: 'create_item',
-  DeleteItem: 'delete_item',
   GetSyncData: 'get_sync_data',
   SetSyncConfig: 'set_sync_config',
   SyncPush: 'sync_push',
@@ -24,6 +21,12 @@ export const Command = {
   ListProviderModels: 'list_provider_models',
   AgentStart: 'agent_start',
   AgentCancel: 'agent_cancel',
+  AgentSteer: 'agent_steer',
+  WorkspaceList: 'workspace_list',
+  WorkspaceAdd: 'workspace_add',
+  WorkspaceRemove: 'workspace_remove',
+  WorkspaceRelocate: 'workspace_relocate',
+  OpenPath: 'open_path',
 } as const;
 
 /** 命令名联合类型，写错命令名在编译期就会报错 */

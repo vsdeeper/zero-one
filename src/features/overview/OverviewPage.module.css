@@ -1,5 +1,5 @@
 .page {
-  padding: 20px 24px;
+  padding: var(--app-padding-md) var(--app-padding-lg);
 }
 
 .welcome {

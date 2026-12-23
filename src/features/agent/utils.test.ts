@@ -5,8 +5,6 @@ import {
   appendAssistantPart,
   closeAssistantParts,
   findProviderModel,
-  formatThinkTitle,
-  formatTurnTitle,
   listChatCascaderOptions,
   listChatModelOptions,
   listChatReasoningOptions,
@@ -113,7 +111,7 @@ describe('agent utils', () => {
     expect(appendAssistantPart(switched, 'text', '', 2100)).toBe(switched);
   });
 
-  it('结束时补上最后一段用时，并按秒数生成思考标题', () => {
+  it('结束时补上最后一段用时', () => {
     const open: ChatPart[] = [
       { id: 'r1', kind: 'reasoning', text: '想', startedAt: 0, endedAt: null },
     ];
@@ -121,12 +119,5 @@ describe('agent utils', () => {
     expect(closed[0]?.endedAt).toBe(2400);
     expect(closeAssistantParts(closed, 3000)).toBe(closed);
     expect(closeAssistantParts([], 1)).toEqual([]);
-    expect(formatThinkTitle(open[0]!, true)).toBe('思考中');
-    expect(formatThinkTitle(closed[0]!, false)).toBe('思考了 2秒');
-  });
-
-  it('本轮标题区分进行中与结束后的总用时', () => {
-    expect(formatTurnTitle(0, null, 8000)).toBe('工作中 用时 8秒');
-    expect(formatTurnTitle(0, 8000, 9000)).toBe('已完成 用时 8秒');
   });
 });

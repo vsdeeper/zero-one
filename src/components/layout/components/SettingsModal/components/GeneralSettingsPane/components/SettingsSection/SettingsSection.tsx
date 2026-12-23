@@ -1,12 +1,7 @@
 import { QuestionCircleOutlined } from '@ant-design/icons';
 import { Flex, Listy, Tooltip, Typography } from 'antd';
-import type { SettingsRow } from '../../../../types';
 import styles from './SettingsSection.module.css';
-
-type SettingsSectionProps = {
-  title: string;
-  rows: SettingsRow[];
-};
+import type { SettingsSectionProps } from './types';
 
 /** 设置分组：标题 + 描边卡片内的「标签 / 控件」列表 */
 export default function SettingsSection({ title, rows }: SettingsSectionProps) {

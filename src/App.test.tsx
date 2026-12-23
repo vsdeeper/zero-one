@@ -6,7 +6,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
   return {
     ...actual,
-    listItems: vi.fn(async () => []),
     getSyncData: vi.fn(async () => ({ remoteDataDir: '' })),
     getSyncPreview: vi.fn(async () => ({
       remoteDir: '',

@@ -1,7 +1,6 @@
+pub mod agent;
 pub mod inspect;
-pub mod items;
 pub mod manager;
-pub mod models;
 pub mod paths;
 pub mod pool;
 

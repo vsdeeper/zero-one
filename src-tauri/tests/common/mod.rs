@@ -6,8 +6,6 @@
 use tempfile::TempDir;
 use zero_one_lib::db::manager::DbManager;
 use zero_one_lib::db::paths::{resolve_paths, ResolvedPaths};
-use zero_one_lib::dto::item::NewItemDto;
-use zero_one_lib::services::item_service::ItemService;
 
 /// 一台模拟设备：临时应用数据根 + 已迁移的文件库
 pub struct Device {
@@ -30,26 +28,36 @@ impl Device {
         }
     }
 
-    /// 经条目服务创建条目（走校验与仓储，与命令层调用路径一致）
-    pub async fn add_item(&self, name: &str) {
-        ItemService::new(&self.db)
-            .create_item(NewItemDto {
-                name: name.to_string(),
-                note: String::new(),
-            })
+    /// 写入一条同步探针，用来确认库内容随快照往返
+    pub async fn add_marker(&self, name: &str) {
+        let pool = self.db.get_pool().await.expect("数据库未连接");
+        sqlx::query("CREATE TABLE IF NOT EXISTS sync_markers (name TEXT PRIMARY KEY NOT NULL)")
+            .execute(&pool)
             .await
-            .expect("创建条目失败");
+            .expect("创建同步探针表失败");
+        sqlx::query("INSERT INTO sync_markers (name) VALUES (?)")
+            .bind(name)
+            .execute(&pool)
+            .await
+            .expect("写入同步探针失败");
     }
 
-    /// 当前全部条目名称，已排序以免依赖返回顺序
-    pub async fn item_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = ItemService::new(&self.db)
-            .list_items()
+    /// 当前全部探针名称，已排序以免依赖返回顺序
+    pub async fn marker_names(&self) -> Vec<String> {
+        let pool = self.db.get_pool().await.expect("数据库未连接");
+        let exists: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_markers'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .expect("检查同步探针表失败");
+        if exists.is_none() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = sqlx::query_scalar("SELECT name FROM sync_markers")
+            .fetch_all(&pool)
             .await
-            .expect("读取条目失败")
-            .into_iter()
-            .map(|item| item.name)
-            .collect();
+            .expect("读取同步探针失败");
         names.sort();
         names
     }

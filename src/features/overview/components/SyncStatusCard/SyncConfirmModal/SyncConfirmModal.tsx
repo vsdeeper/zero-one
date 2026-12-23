@@ -1,5 +1,4 @@
 import { Button, Flex, Modal, Spin, Tooltip, Typography } from 'antd';
-import type { SyncPreview } from '@/lib/api';
 import {
   CANCEL_TEXT,
   DISABLED_NO_SOURCE,
@@ -17,19 +16,9 @@ import { parseSnapshotTime } from '../utils';
 import ModalTitle from './components/ModalTitle';
 import SnapshotPreviewList from './components/SnapshotPreviewList';
 import SyncCompare from './components/SyncCompare';
-import type { Direction } from './types';
+import type { Props } from './types';
 import { buildSnapshotRows, getConflictHint, getSyncChanges } from './utils';
 import styles from './SyncConfirmModal.module.css';
-
-type Props = {
-  open: boolean;
-  direction: Direction;
-  preview?: SyncPreview;
-  loading: boolean;
-  submitting: boolean;
-  onCancel: () => void;
-  onConfirm: () => void;
-};
 
 /** 同步确认弹窗：展示本机与云盘新旧、执行后的快照变化，确认后才真正执行 */
 export default function SyncConfirmModal({

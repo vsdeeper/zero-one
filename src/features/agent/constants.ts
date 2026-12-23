@@ -1,5 +1,11 @@
 import type { BubbleListProps } from '@ant-design/x';
 
+/** 主 agent 标识，消息流只展示该 agent 的过程 */
+export const MAIN_AGENT_ID = 'main';
+
+/** 插话分隔线文案；是否注入不改变界面用词 */
+export const STEER_LABEL = '插话';
+
 /** 默认优先选用的供应商与模型 */
 export const DEFAULT_PROVIDER_ID = 'deepseek';
 export const DEFAULT_MODEL_ID = 'deepseek-flash';
@@ -21,7 +27,11 @@ export const BUBBLE_ROLES: BubbleListProps['role'] = {
 
 /** 空会话快捷提示 */
 export const CHAT_PROMPTS = [
+  {
+    key: 'structure',
+    label: '这个项目的目录结构是怎样的',
+    description: '查看当前工作区的目录和主要文件',
+  },
   { key: 'explain', label: '解释这段代码', description: '贴一段代码，说明它在做什么' },
-  { key: 'draft', label: '帮我写一个函数', description: '按需求给出可直接改的草稿' },
-  { key: 'review', label: '看看这段实现有没有问题', description: '指出风险与可改进处' },
+  { key: 'find', label: '找出某个函数在哪里定义', description: '在当前工作区中搜索并说明实现' },
 ] as const;

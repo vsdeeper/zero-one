@@ -72,11 +72,10 @@ alwaysApply: false
 });
 
 describe('renderCursorRule', () => {
-  it('把 paths 拼成 globs，文件头不带 paths', () => {
+  it('路径规则只写 description，不写 globs 或 paths', () => {
     const rendered = renderCursorRule(parseRuleSource(scoped));
     expect(rendered).toBe(`---
 description: 页面表单用 antd Form
-globs: src/**/*.tsx,src/lib/theme/**
 alwaysApply: false
 ---
 
@@ -85,9 +84,10 @@ alwaysApply: false
 用 Form。
 `);
     expect(rendered).not.toContain('paths:');
+    expect(rendered).not.toContain('globs:');
   });
 
-  it('每次都加载时不写 globs', () => {
+  it('每次都加载时同样不写 globs', () => {
     const rendered = renderCursorRule(
       parseRuleSource(`---
 description: 总是生效
@@ -109,10 +109,11 @@ alwaysApply: true
 });
 
 describe('renderClaudeRule', () => {
-  it('只保留 paths，正文与源文件相同', () => {
+  it('写入 description 和 paths，正文与源文件相同', () => {
     const rule = parseRuleSource(scoped);
     const rendered = renderClaudeRule(rule);
     expect(rendered).toBe(`---
+description: 页面表单用 antd Form
 paths:
   - "src/**/*.tsx"
   - "src/lib/theme/**"
@@ -122,12 +123,11 @@ paths:
 
 用 Form。
 `);
-    expect(rendered).not.toContain('description:');
     expect(rendered).not.toContain('alwaysApply:');
     expect(rendered).toContain(rule.body);
   });
 
-  it('每次都加载时不写文件头', () => {
+  it('每次都加载时只写 description，不写 paths', () => {
     const rendered = renderClaudeRule(
       parseRuleSource(`---
 description: 总是生效
@@ -137,7 +137,13 @@ alwaysApply: true
 # 标题
 `),
     );
-    expect(rendered).toBe('# 标题\n');
+    expect(rendered).toBe(`---
+description: 总是生效
+---
+
+# 标题
+`);
+    expect(rendered).not.toContain('paths:');
   });
 });
 

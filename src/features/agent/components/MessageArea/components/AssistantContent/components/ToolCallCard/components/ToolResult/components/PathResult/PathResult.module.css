@@ -1,0 +1,8 @@
+.item {
+  white-space: pre-wrap;
+}
+
+/* 虚拟列表的末行不一定是当前可视区最后一项，按数据末项去掉底部分割线 */
+.list :global(.ant-listy-item):has(.last) {
+  border-bottom: none;
+}

@@ -39,7 +39,7 @@ body {
   box-sizing: border-box;
 }
 
-/* Firefox 等 */
+/* Firefox 等：无 webkit 伪元素时用标准属性（勿与 ::-webkit-scrollbar 同用，否则 Chromium 会忽略伪元素） */
 @supports not selector(::-webkit-scrollbar) {
   * {
     scrollbar-width: thin;
@@ -47,22 +47,52 @@ body {
   }
 }
 
-/* Chromium / Safari */
+/* Chromium / Safari：精确宽度与圆角 thumb。先清掉标准滚动条属性，否则伪元素样式会被忽略 */
 @supports selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: unset !important;
+    scrollbar-color: unset !important;
+  }
+
   *::-webkit-scrollbar {
-    width: var(--scrollbar-size);
-    height: var(--scrollbar-size);
+    width: var(--scrollbar-size) !important;
+    height: var(--scrollbar-size) !important;
   }
-  *::-webkit-scrollbar-track {
-    background: transparent;
+
+  *::-webkit-scrollbar-track,
+  *::-webkit-scrollbar-corner {
+    background: transparent !important;
   }
+
   *::-webkit-scrollbar-thumb {
-    background: var(--scrollbar-color);
-    border-radius: 999px;
+    background: var(--scrollbar-color) !important;
+    border-radius: 999px !important;
   }
+
   *::-webkit-scrollbar-thumb:hover {
-    background: var(--scrollbar-hover-color);
+    background: var(--scrollbar-hover-color) !important;
   }
+
+  /* Windows 在自定义滚动条后会改用经典样式，两端默认带箭头 */
+  *::-webkit-scrollbar-button {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
+  }
+}
+
+/* Listy 虚拟滚动条是自绘节点，吃不到上面的伪元素规则；宽度跟全局对齐，轨道不铺底色 */
+.ant-listy-scrollbar,
+.ant-listy-scrollbar:hover {
+  background: transparent !important;
+}
+
+.ant-listy-scrollbar-vertical {
+  width: var(--scrollbar-size) !important;
+}
+
+.ant-listy-scrollbar-horizontal {
+  height: var(--scrollbar-size) !important;
 }
 
 /* ===== 页面骨架由各页面 CSS Modules 维护，这里只保留全局 reset 与变量 ===== */

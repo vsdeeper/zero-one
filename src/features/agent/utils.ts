@@ -158,19 +158,3 @@ export function closeAssistantParts(parts: ChatPart[], now: number): ChatPart[] 
     index === parts.length - 1 ? { ...part, endedAt: now } : part,
   );
 }
-
-function durationSeconds(ms: number): number {
-  return Math.max(1, Math.round(ms / 1000));
-}
-
-/** 思考段标题：进行中显示「思考中」，结束后显示用时 */
-export function formatThinkTitle(part: ChatPart, loading: boolean): string {
-  if (loading || part.endedAt == null) return '思考中';
-  return `思考了 ${durationSeconds(part.endedAt - part.startedAt)}秒`;
-}
-
-/** 本轮外层折叠标题：进行中累计用时，结束后固定总用时 */
-export function formatTurnTitle(startedAt: number, endedAt: number | null, now: number): string {
-  const seconds = durationSeconds((endedAt ?? now) - startedAt);
-  return endedAt == null ? `工作中 用时 ${seconds}秒` : `已完成 用时 ${seconds}秒`;
-}

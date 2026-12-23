@@ -25,7 +25,7 @@ docs/                     非全平台能力说明（应用平台差异说明.md
 src/
   features/               功能页：一个页面模块一个目录
     overview/             工作台（含数据同步卡片）
-    items/                条目示例页（可替换为真实业务）
+    agent/                对话页
   components/             跨功能共享组件（Providers、theme、color-picker、layout）
   lib/
     api/                  类型化 IPC 封装；bindings/ 由 ts-rs 生成，禁止手改
@@ -98,7 +98,6 @@ push/pull 串行执行，同步中退出会等待完成。细则见 [AGENTS.md](
 
 以下仍为演示链路，落地真实业务时可整块替换或删除：
 
-- `src/features/items` 与后端 `commands/items`、`services/item_service`、`db/items`、`dto/item`
 - `src-tauri/src/http/` 与 `AppState.http`：reqwest 客户端示例，当前没有业务调用点
 - `src/components/layout/components/PlaceholderPage/`：未建设页面的占位组件
 - 工作台 `StatsRow` 的统计数字是静态演示值

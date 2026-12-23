@@ -1,103 +1,50 @@
-import { PlusOutlined } from '@ant-design/icons';
-import { Bubble, Prompts, Sender, Welcome } from '@ant-design/x';
-import { Button, Flex } from 'antd';
-import AssistantContent from './components/AssistantContent';
-import ModelCascader from './components/ModelCascader';
-import { BUBBLE_ROLES, CHAT_PROMPTS } from './constants';
-import type { AgentChatController } from './hooks/use-agent-chat';
+import { Flex } from 'antd';
+import MessageArea from './components/MessageArea';
+import SenderArea from './components/SenderArea';
+import WorkspaceBar from './components/WorkspaceBar';
+import { useWorkspaces } from './hooks/use-workspaces';
+import type { AgentPageProps } from './types';
 import styles from './AgentPage.module.css';
 
-type AgentPageProps = {
-  chat: AgentChatController;
-};
-
-/** 无工具的流式聊天页：消息、模型选择与输入 */
+/** 聊天页：消息、工具调用、插话、工作区与模型选择 */
 export default function AgentPage({ chat }: AgentPageProps) {
-  const empty = chat.messages.length === 0;
+  const workspaces = useWorkspaces(chat.selectWorkspace);
+  const unavailable = workspaces.selected ? !workspaces.selected.available : true;
+  const hasModels = chat.modelOptions.length > 0;
+  const inputDisabled = !hasModels || unavailable;
 
   return (
     <Flex vertical className={styles.page}>
-      <div className={styles.thread}>
-        {empty ? (
-          <Flex vertical gap={16} className={styles.empty}>
-            <Welcome
-              title="开始一段对话"
-              description="当前还不能改文件或跑命令，可以先提问、解释代码或起草片段。"
-            />
-            <Prompts
-              title="你可以这样问"
-              items={CHAT_PROMPTS.map((item) => ({
-                key: item.key,
-                label: item.label,
-                description: item.description,
-              }))}
-              onItemClick={({ data }) => {
-                void chat.send(typeof data.label === 'string' ? data.label : '');
-              }}
-            />
-          </Flex>
-        ) : (
-          <Bubble.List
-            autoScroll
-            role={BUBBLE_ROLES}
-            items={chat.messages.map((item) => ({
-              key: item.id,
-              role: item.role,
-              content:
-                item.role === 'assistant' ? (
-                  <AssistantContent
-                    parts={item.parts}
-                    streaming={item.streaming}
-                    startedAt={item.startedAt}
-                    endedAt={item.endedAt}
-                  />
-                ) : (
-                  item.content
-                ),
-            }))}
-          />
-        )}
-      </div>
-      <div className={styles.composer}>
-        <Sender
-          value={chat.draft}
-          loading={chat.running}
-          disabled={chat.modelOptions.length === 0}
-          placeholder={
-            chat.modelOptions.length === 0 ? '请先在设置中添加模型供应商和可用模型。' : '请输入'
-          }
-          suffix={false}
-          onChange={chat.setDraft}
-          onSubmit={(value) => {
-            void chat.send(value);
-          }}
-          onCancel={() => {
-            void chat.cancel();
-          }}
-          footer={(actions) => (
-            <Flex align="center" justify="space-between" gap={8} style={{ width: '100%' }}>
-              <Button
-                color="default"
-                variant="filled"
-                shape="circle"
-                icon={<PlusOutlined />}
-                aria-label="更多操作"
-                disabled={chat.modelOptions.length === 0}
-              />
-              <Flex align="center" gap={8}>
-                <ModelCascader
-                  options={chat.cascaderOptions}
-                  value={chat.cascaderValue}
-                  disabled={chat.running || chat.modelOptions.length === 0}
-                  empty={chat.modelOptions.length === 0}
-                  onChange={chat.setCascaderValue}
-                />
-                {actions}
-              </Flex>
-            </Flex>
-          )}
-        />
-      </div>
+      <WorkspaceBar
+        workspaces={workspaces.workspaces}
+        selectedId={workspaces.selectedId}
+        disabled={chat.running}
+        onSelect={workspaces.choose}
+        onAdd={() => {
+          void workspaces.add();
+        }}
+        onRelocate={(id) => {
+          void workspaces.relocate(id);
+        }}
+        onRemove={(id) => {
+          void workspaces.remove(id);
+        }}
+        onRefresh={() => {
+          void workspaces.reload();
+        }}
+      />
+      <MessageArea messages={chat.messages} onSend={chat.send} />
+      <SenderArea
+        running={chat.running}
+        inputDisabled={inputDisabled}
+        unavailable={unavailable}
+        hasModels={hasModels}
+        cascaderOptions={chat.cascaderOptions}
+        cascaderValue={chat.cascaderValue}
+        onCascaderChange={chat.setCascaderValue}
+        onSend={chat.send}
+        onCancel={chat.cancel}
+      />
     </Flex>
   );
 }

@@ -4,13 +4,8 @@ import { useState } from 'react';
 import { SETTINGS_MODAL_WIDTH, SETTINGS_NAV_WIDTH } from '../../constants';
 import GeneralSettingsPane from './components/GeneralSettingsPane';
 import ModelsSettingsPane from './components/ModelsSettingsPane';
-import type { SettingsNavKey } from './types';
+import type { SettingsModalProps, SettingsNavKey } from './types';
 import styles from './SettingsModal.module.css';
-
-type SettingsModalProps = {
-  open: boolean;
-  onClose: () => void;
-};
 
 const NAV_ITEMS = [
   { key: 'general' as const, icon: <SettingOutlined />, label: '通用设置' },

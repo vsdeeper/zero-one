@@ -1,19 +1,71 @@
 //! 可重入 agent 循环：主 agent 与后续子 agent 走同一入口，差异全部由参数传入。
 
-use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use futures_util::future::join_all;
+use futures_util::FutureExt;
 use futures_util::StreamExt;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::config::AgentConfig;
+use super::context::{build_workspace_context, WORKSPACE_CONTEXT_PREFIX};
 use super::events::EventSink;
+pub use super::steer::{SteerEntry, SteerQueue, SteerSource};
+use super::tools::{ToolContext, ToolOutput};
 use crate::error::AppError;
 use crate::services::llm::{Item, ModelAdapter, ModelRequest, StopReason, StreamEvent};
 
-/// 纠偏队列：M1 没有生产者，结构先挂上，避免以后改 runner 签名
-pub type SteerQueue = Arc<Mutex<VecDeque<String>>>;
+/// 循环运行时需要的共享资源：工作区根目录、生成阶段标记与生成中断通知
+#[derive(Debug, Clone)]
+pub struct RunContext {
+    pub workspace_root: PathBuf,
+    /// 工具开始执行前收到插话时，用来中断当前模型请求
+    pub generation_interrupt: Arc<tokio::sync::Notify>,
+    generating: Arc<AtomicBool>,
+    /// 当前生成结束后还能再发起模型请求时，插话才允许打断本轮生成
+    steer_interruptible: Arc<AtomicBool>,
+}
+
+impl RunContext {
+    pub fn new(workspace_root: PathBuf) -> Self {
+        Self {
+            workspace_root,
+            generation_interrupt: Arc::new(tokio::sync::Notify::new()),
+            generating: Arc::new(AtomicBool::new(false)),
+            steer_interruptible: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 当前是否处于可被插话打断的生成阶段（含请求已发出、工具尚未开始）
+    pub fn is_generating(&self) -> bool {
+        self.generating.load(Ordering::SeqCst)
+    }
+
+    /// 生成中且本轮之后还能继续时，插话才中断当前模型请求
+    pub fn allows_steer_interrupt(&self) -> bool {
+        self.is_generating() && self.steer_interruptible.load(Ordering::SeqCst)
+    }
+
+    fn set_generating(&self, value: bool) {
+        self.generating.store(value, Ordering::SeqCst);
+    }
+
+    fn set_steer_interruptible(&self, value: bool) {
+        self.steer_interruptible.store(value, Ordering::SeqCst);
+    }
+}
+
+/// 清掉上一阶段残留的中断通知，避免下一次生成被立刻掐掉
+fn clear_generation_interrupt(notify: &tokio::sync::Notify) {
+    let _ = notify.notified().now_or_never();
+}
+
+/// 队列里还有未写入当前请求的插话时，才接受这次生成中断
+async fn pending_steer_interrupt(steer: &SteerQueue, cancel: &CancellationToken) -> bool {
+    !cancel.is_cancelled() && !steer.lock().await.is_empty()
+}
 
 /// 一轮 run 的结果，含更新后的内部条目
 #[derive(Debug, Clone)]
@@ -30,7 +82,7 @@ pub struct RunFailure {
     pub items: Vec<Item>,
 }
 
-/// 可重入循环。input 若非空则先追加为 User 条目。
+/// 可重入循环。调用方负责把用户输入追加为 User 条目。
 pub async fn run(
     config: AgentConfig,
     mut items: Vec<Item>,
@@ -38,85 +90,199 @@ pub async fn run(
     cancel: CancellationToken,
     events: EventSink,
     steer: SteerQueue,
+    runtime: RunContext,
 ) -> Result<RunOutcome, RunFailure> {
-    if !items.iter().any(|item| matches!(item, Item::System { .. })) {
-        items.insert(
-            0,
-            Item::System {
-                text: config.system_prompt.clone(),
-            },
-        );
-    }
+    steer.lock().await.open();
+    refresh_system_prompt(&mut items, &config.system_prompt);
 
-    let mut cancelled = false;
+    let tool_context = ToolContext {
+        workspace_root: runtime.workspace_root.clone(),
+        extra_read_roots: Vec::new(),
+        cancel: cancel.clone(),
+    };
+    let definitions = config.tool_definitions();
     let mut hit_max_turns = false;
+    let mut cancelled = false;
+    let mut turn = 0u32;
 
-    for turn in 0..config.max_turns {
+    'turns: loop {
         if cancel.is_cancelled() {
             cancelled = true;
             break;
         }
+        if turn >= config.max_turns {
+            hit_max_turns = true;
+            break;
+        }
+        turn += 1;
+        // 先进入可被插话打断的生成阶段，再把已入队插话写入本次请求
+        clear_generation_interrupt(&runtime.generation_interrupt);
+        runtime.set_steer_interruptible(turn < config.max_turns);
+        runtime.set_generating(true);
+        if cancel.is_cancelled() {
+            runtime.set_generating(false);
+            runtime.set_steer_interruptible(false);
+            cancelled = true;
+            break;
+        }
+        let pending = steer.lock().await.drain();
+        if cancel.is_cancelled() {
+            runtime.set_generating(false);
+            runtime.set_steer_interruptible(false);
+            if !pending.is_empty() {
+                events.steer_discarded(pending.into_iter().map(|entry| entry.id).collect());
+            }
+            cancelled = true;
+            break;
+        }
+        if !pending.is_empty() {
+            push_steer(&mut items, pending, &events);
+        }
+        refresh_workspace_context(&mut items, &runtime.workspace_root);
 
         let request = ModelRequest {
             items: items.clone(),
-            tools: config.tools.clone(),
+            tools: definitions.clone(),
             model: config.model.clone(),
             reasoning_enabled: config.reasoning_enabled,
             reasoning_effort: config.reasoning_effort.clone(),
             max_output_tokens: config.max_output_tokens,
         };
-
-        let mut stream = match adapter.stream(request, cancel.clone()).await {
-            Ok(stream) => stream,
-            Err(error) => return Err(RunFailure { error, items }),
-        };
+        let generation = cancel.child_token();
         let mut assistant_text = String::new();
         let mut reasoning_text = String::new();
         let mut tool_calls = Vec::new();
         let mut stop_reason = StopReason::Stop;
+        let mut interrupted = false;
 
-        while let Some(event) = stream.next().await {
-            match event {
-                Ok(StreamEvent::TextDelta(text)) => {
-                    assistant_text.push_str(&text);
-                    events.text_delta(text);
+        let stream_fut = adapter.stream(request, generation.clone());
+        tokio::pin!(stream_fut);
+        let stream_started = loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    runtime.set_generating(false);
+                    runtime.set_steer_interruptible(false);
+                    cancelled = true;
+                    break 'turns;
                 }
-                Ok(StreamEvent::ReasoningDelta(text)) => {
-                    reasoning_text.push_str(&text);
-                    events.reasoning_delta(text);
+                // 先接住已经返回的流，避免与中断同时就绪时丢掉整段响应
+                result = &mut stream_fut => break Some(result),
+                _ = runtime.generation_interrupt.notified(), if runtime.allows_steer_interrupt() => {
+                    if pending_steer_interrupt(&steer, &cancel).await {
+                        interrupted = true;
+                        generation.cancel();
+                        break None;
+                    }
                 }
-                Ok(StreamEvent::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                }) => {
-                    tool_calls.push(Item::ToolCall {
+            }
+        };
+
+        if let Some(result) = stream_started {
+            let mut stream = match result {
+                Ok(stream) => stream,
+                Err(error) => {
+                    runtime.set_generating(false);
+                    runtime.set_steer_interruptible(false);
+                    discard_steer(&steer, &events).await;
+                    return Err(RunFailure { error, items });
+                }
+            };
+
+            loop {
+                // 已取出的增量先收下；中断放到流暂时读不到数据之后，避免同时就绪时丢内容
+                let next = if cancel.is_cancelled() {
+                    None
+                } else {
+                    match stream.next().now_or_never() {
+                        Some(event) => event,
+                        None => {
+                            if runtime.allows_steer_interrupt()
+                                && runtime
+                                    .generation_interrupt
+                                    .notified()
+                                    .now_or_never()
+                                    .is_some()
+                            {
+                                if pending_steer_interrupt(&steer, &cancel).await {
+                                    interrupted = true;
+                                    generation.cancel();
+                                    None
+                                } else {
+                                    continue;
+                                }
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => None,
+                                    event = stream.next() => event,
+                                    _ = runtime.generation_interrupt.notified(), if runtime.allows_steer_interrupt() => {
+                                        if pending_steer_interrupt(&steer, &cancel).await {
+                                            interrupted = true;
+                                            generation.cancel();
+                                            None
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                let Some(event) = next else {
+                    break;
+                };
+                match event {
+                    Ok(StreamEvent::TextDelta(text)) => {
+                        assistant_text.push_str(&text);
+                        events.text_delta(text);
+                    }
+                    Ok(StreamEvent::ReasoningDelta(text)) => {
+                        reasoning_text.push_str(&text);
+                        events.reasoning_delta(text);
+                    }
+                    Ok(StreamEvent::ToolCall {
                         id,
                         name,
                         arguments,
-                    });
-                }
-                Ok(StreamEvent::Usage {
-                    input_tokens,
-                    output_tokens,
-                }) => events.usage(input_tokens, output_tokens),
-                Ok(StreamEvent::Done {
-                    stop_reason: reason,
-                }) => {
-                    stop_reason = reason;
-                    break;
-                }
-                Err(error) => {
-                    append_assistant_turn(
-                        &mut items,
-                        reasoning_text,
-                        assistant_text,
-                        tool_calls.clone(),
-                    );
-                    pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
-                    return Err(RunFailure { error, items });
+                    }) => {
+                        tool_calls.push(Item::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        });
+                    }
+                    Ok(StreamEvent::Usage {
+                        input_tokens,
+                        output_tokens,
+                    }) => events.usage(input_tokens, output_tokens),
+                    Ok(StreamEvent::Done {
+                        stop_reason: reason,
+                    }) => {
+                        stop_reason = reason;
+                        break;
+                    }
+                    Err(error) => {
+                        runtime.set_generating(false);
+                        runtime.set_steer_interruptible(false);
+                        append_assistant_turn(
+                            &mut items,
+                            reasoning_text,
+                            assistant_text,
+                            tool_calls.clone(),
+                        );
+                        pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
+                        discard_steer(&steer, &events).await;
+                        return Err(RunFailure { error, items });
+                    }
                 }
             }
+        }
+        // 流已结束但工具尚未开始：生成标记保持到确认执行本批工具，期间插话仍按生成中处理
+        if cancel.is_cancelled() {
+            interrupted = false;
+            stop_reason = StopReason::Cancelled;
         }
 
         append_assistant_turn(
@@ -126,35 +292,87 @@ pub async fn run(
             tool_calls.clone(),
         );
 
-        if stop_reason == StopReason::Cancelled || cancel.is_cancelled() {
+        if cancel.is_cancelled() || (stop_reason == StopReason::Cancelled && !interrupted) {
+            runtime.set_generating(false);
+            runtime.set_steer_interruptible(false);
             pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
             cancelled = true;
             break;
         }
 
+        if interrupted {
+            runtime.set_generating(false);
+            runtime.set_steer_interruptible(false);
+            // 中断前的思考与正文保留；尚未执行的工具调用补齐结果，再注入插话发起新请求
+            if inject_steer_after_interrupt(
+                &mut items,
+                &tool_calls,
+                &steer,
+                &events,
+                &runtime.workspace_root,
+                turn < config.max_turns,
+                &cancel,
+            )
+            .await
+            {
+                continue;
+            }
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            hit_max_turns = true;
+            break;
+        }
+
         if let Some(error) = incomplete_stop_error(stop_reason) {
+            runtime.set_generating(false);
+            runtime.set_steer_interruptible(false);
             pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
+            discard_steer(&steer, &events).await;
             return Err(RunFailure { error, items });
         }
 
         if tool_calls.is_empty() {
-            // 最终答复时若还有纠偏，不结束本轮，注入后再继续
-            if steer.lock().await.is_empty() {
-                events.turn_finished(false);
+            runtime.set_generating(false);
+            runtime.set_steer_interruptible(false);
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            // 最终答复时若还有插话，不结束本轮，注入后再继续
+            let pending = {
+                let mut queue = steer.lock().await;
+                queue.take_or_close(turn < config.max_turns)
+            };
+            if cancel.is_cancelled() {
+                if !pending.is_empty() {
+                    events.steer_discarded(pending.into_iter().map(|entry| entry.id).collect());
+                }
+                cancelled = true;
+                break;
+            }
+            if pending.is_empty() {
+                if turn >= config.max_turns && !steer.lock().await.is_empty() {
+                    hit_max_turns = true;
+                    break 'turns;
+                }
                 return Ok(RunOutcome {
                     items,
                     cancelled: false,
                     hit_max_turns: false,
                 });
             }
-            inject_steer(&mut items, &steer).await;
+            push_steer(&mut items, pending, &events);
             continue;
         }
 
-        // M1 无工具实现：写入错误结果后结束，避免空转，并保证下一轮请求协议合法
-        if config.tools.is_empty() {
+        if config.tool_set.is_empty() {
+            runtime.set_generating(false);
+            runtime.set_steer_interruptible(false);
             pair_tool_results(&mut items, &tool_calls, "当前没有可用工具");
-            events.turn_finished(false);
+            let pending = steer.lock().await.close_and_discard();
+            events.steer_discarded(pending.iter().map(|entry| entry.id.clone()).collect());
             return Ok(RunOutcome {
                 items,
                 cancelled: false,
@@ -162,23 +380,194 @@ pub async fn run(
             });
         }
 
-        // 当前这批工具（M2 起）跑完后再注入纠偏
-        inject_steer(&mut items, &steer).await;
-
-        if turn + 1 == config.max_turns {
+        if turn >= config.max_turns {
+            runtime.set_generating(false);
+            runtime.set_steer_interruptible(false);
+            pair_and_report(
+                &mut items,
+                &tool_calls,
+                "已达轮数上限，未执行该工具",
+                &events,
+                &runtime.workspace_root,
+            );
             hit_max_turns = true;
+            break;
         }
+
+        // 流已结束但工具尚未开始时若已有插话，不执行本批工具
+        if skip_tools_for_steer(&steer).await {
+            runtime.set_generating(false);
+            runtime.set_steer_interruptible(false);
+            if cancel.is_cancelled() {
+                pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
+                cancelled = true;
+                break;
+            }
+            if inject_steer_after_interrupt(
+                &mut items,
+                &tool_calls,
+                &steer,
+                &events,
+                &runtime.workspace_root,
+                turn < config.max_turns,
+                &cancel,
+            )
+            .await
+            {
+                continue;
+            }
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            hit_max_turns = true;
+            break;
+        }
+
+        // 先结束生成阶段，再确认队列仍空；窗口内到达的插话仍视为工具尚未开始
+        runtime.set_generating(false);
+        runtime.set_steer_interruptible(false);
+        if skip_tools_for_steer(&steer).await {
+            if cancel.is_cancelled() {
+                pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
+                cancelled = true;
+                break;
+            }
+            if inject_steer_after_interrupt(
+                &mut items,
+                &tool_calls,
+                &steer,
+                &events,
+                &runtime.workspace_root,
+                turn < config.max_turns,
+                &cancel,
+            )
+            .await
+            {
+                continue;
+            }
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            hit_max_turns = true;
+            break;
+        }
+
+        let outputs = execute_batch(&config, &tool_context, &tool_calls, &events).await;
+        for (call, output) in tool_calls.iter().zip(outputs) {
+            if let Item::ToolCall { id, .. } = call {
+                items.push(Item::ToolResult {
+                    call_id: id.clone(),
+                    output: output.output,
+                    is_error: output.is_error,
+                });
+            }
+        }
+
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+
+        // 当前这批工具跑完并写回结果后，再注入插话
+        let pending = steer.lock().await.drain();
+        if cancel.is_cancelled() {
+            if !pending.is_empty() {
+                events.steer_discarded(pending.into_iter().map(|entry| entry.id).collect());
+            }
+            cancelled = true;
+            break;
+        }
+        push_steer(&mut items, pending, &events);
     }
 
-    if !cancelled && !hit_max_turns && cancel.is_cancelled() {
-        cancelled = true;
+    runtime.set_generating(false);
+    runtime.set_steer_interruptible(false);
+    if hit_max_turns {
+        events.limit_reached();
     }
-    events.turn_finished(cancelled);
+    discard_steer(&steer, &events).await;
     Ok(RunOutcome {
         items,
         cancelled,
         hit_max_turns,
     })
+}
+
+/// 工具尚未开始时队列里已有插话，则本批不执行
+async fn skip_tools_for_steer(steer: &SteerQueue) -> bool {
+    !steer.lock().await.is_empty()
+}
+
+/// 同一批只读工具并发执行，结果按调用顺序返回
+async fn execute_batch(
+    config: &AgentConfig,
+    ctx: &ToolContext,
+    tool_calls: &[Item],
+    events: &EventSink,
+) -> Vec<ToolOutput> {
+    let mut tasks = Vec::new();
+    for call in tool_calls {
+        if let Item::ToolCall {
+            id,
+            name,
+            arguments,
+        } = call
+        {
+            events.tool_started(
+                id.clone(),
+                name.clone(),
+                arguments.clone(),
+                ctx.workspace_root.to_string_lossy().into_owned(),
+            );
+            let tools = config.tool_set.clone();
+            let ctx = ctx.clone();
+            let name = name.clone();
+            let arguments = arguments.clone();
+            let id = id.clone();
+            let events = events.clone();
+            tasks.push(async move {
+                let output = tools.execute(&ctx, &name, &arguments).await;
+                events.tool_finished(id, output.output.clone(), output.is_error);
+                output
+            });
+        }
+    }
+    join_all(tasks).await
+}
+
+fn refresh_system_prompt(items: &mut Vec<Item>, prompt: &str) {
+    if let Some(Item::System { text }) = items
+        .iter_mut()
+        .find(|item| matches!(item, Item::System { .. }))
+    {
+        *text = prompt.to_string();
+        return;
+    }
+    items.insert(
+        0,
+        Item::System {
+            text: prompt.to_string(),
+        },
+    );
+}
+
+/// 把当前工作区说明放到最近一条用户消息之前；上一轮留下的说明先移除，避免旧路径残留
+fn refresh_workspace_context(items: &mut Vec<Item>, workspace_root: &std::path::Path) {
+    items.retain(
+        |item| !matches!(item, Item::System { text } if text.starts_with(WORKSPACE_CONTEXT_PREFIX)),
+    );
+    let index = items
+        .iter()
+        .rposition(|item| matches!(item, Item::User { .. }))
+        .unwrap_or(items.len());
+    items.insert(
+        index,
+        Item::System {
+            text: build_workspace_context(workspace_root),
+        },
+    );
 }
 
 fn append_assistant_turn(
@@ -214,6 +603,32 @@ fn pair_tool_results(items: &mut Vec<Item>, tool_calls: &[Item], output: &str) {
     }
 }
 
+fn pair_and_report(
+    items: &mut Vec<Item>,
+    tool_calls: &[Item],
+    output: &str,
+    events: &EventSink,
+    workspace_root: &std::path::Path,
+) {
+    for call in tool_calls {
+        if let Item::ToolCall {
+            id,
+            name,
+            arguments,
+        } = call
+        {
+            events.tool_started(
+                id.clone(),
+                name.clone(),
+                arguments.clone(),
+                workspace_root.to_string_lossy().into_owned(),
+            );
+            events.tool_finished(id.clone(), output.to_string(), true);
+        }
+    }
+    pair_tool_results(items, tool_calls, output);
+}
+
 fn incomplete_stop_error(stop_reason: StopReason) -> Option<AppError> {
     match stop_reason {
         StopReason::Length => Some(AppError::Config("回复达到长度上限，内容可能被截断".into())),
@@ -222,11 +637,59 @@ fn incomplete_stop_error(stop_reason: StopReason) -> Option<AppError> {
     }
 }
 
-async fn inject_steer(items: &mut Vec<Item>, steer: &SteerQueue) {
-    let mut queue = steer.lock().await;
-    while let Some(text) = queue.pop_front() {
-        items.push(Item::User { text });
+/// 工具尚未执行时注入插话；若已到轮数上限且无法继续则返回 false
+async fn inject_steer_after_interrupt(
+    items: &mut Vec<Item>,
+    tool_calls: &[Item],
+    steer: &SteerQueue,
+    events: &EventSink,
+    workspace_root: &std::path::Path,
+    can_continue: bool,
+    cancel: &CancellationToken,
+) -> bool {
+    pair_and_report(
+        items,
+        tool_calls,
+        "因插话中断，未执行该工具",
+        events,
+        workspace_root,
+    );
+    if cancel.is_cancelled() {
+        discard_steer(steer, events).await;
+        return false;
     }
+    let pending = {
+        let mut queue = steer.lock().await;
+        queue.take_or_close(can_continue)
+    };
+    if cancel.is_cancelled() {
+        if !pending.is_empty() {
+            events.steer_discarded(pending.into_iter().map(|entry| entry.id).collect());
+        }
+        discard_steer(steer, events).await;
+        return false;
+    }
+    if pending.is_empty() && !can_continue {
+        return false;
+    }
+    push_steer(items, pending, events);
+    true
+}
+
+fn push_steer(items: &mut Vec<Item>, pending: Vec<SteerEntry>, events: &EventSink) {
+    if pending.is_empty() {
+        return;
+    }
+    let ids = pending.iter().map(|entry| entry.id.clone()).collect();
+    for entry in pending {
+        items.push(Item::User { text: entry.text });
+    }
+    events.steer_injected(ids);
+}
+
+async fn discard_steer(steer: &SteerQueue, events: &EventSink) {
+    let pending = steer.lock().await.close_and_discard();
+    events.steer_discarded(pending.iter().map(|entry| entry.id.clone()).collect());
 }
 
 #[cfg(test)]
@@ -236,6 +699,7 @@ mod tests {
     use crate::services::llm::{ModelAdapter, ModelRequest, StreamEvent};
     use async_trait::async_trait;
     use futures_util::stream::{self, BoxStream};
+    use futures_util::StreamExt;
     use std::sync::Mutex as StdMutex;
 
     struct ScriptedAdapter {
@@ -302,12 +766,19 @@ mod tests {
         });
         let (events, log) = sink();
         let outcome = run(
-            AgentConfig::main_chat("deepseek", "deepseek-flash", true, None),
+            AgentConfig::main_agent(
+                "deepseek",
+                "deepseek-flash",
+                true,
+                None,
+                std::path::Path::new("."),
+            ),
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
             events,
-            Arc::new(Mutex::new(VecDeque::new())),
+            super::super::steer::new_queue(),
+            RunContext::new(std::path::PathBuf::from(".")),
         )
         .await
         .unwrap();
@@ -320,30 +791,35 @@ mod tests {
         let log = log.lock().unwrap().clone();
         assert!(log.iter().any(|line| line == "reason:想"));
         assert!(log.iter().any(|line| line == "text:main:答"));
-        assert!(log.iter().any(|line| line == "done:false"));
     }
 
     #[tokio::test]
-    async fn injects_steer_after_final_answer_when_queue_has_message() {
+    async fn queued_steer_is_included_in_first_model_request() {
         let adapter = Arc::new(ScriptedAdapter {
-            rounds: StdMutex::new(vec![
-                vec![
-                    StreamEvent::TextDelta("先答".into()),
-                    StreamEvent::Done {
-                        stop_reason: StopReason::Stop,
-                    },
-                ],
-                vec![
-                    StreamEvent::TextDelta("再答".into()),
-                    StreamEvent::Done {
-                        stop_reason: StopReason::Stop,
-                    },
-                ],
-            ]),
+            rounds: StdMutex::new(vec![vec![
+                StreamEvent::TextDelta("按新意图答".into()),
+                StreamEvent::Done {
+                    stop_reason: StopReason::Stop,
+                },
+            ]]),
             seen_users: StdMutex::new(Vec::new()),
         });
-        let steer = Arc::new(Mutex::new(VecDeque::from(["改方向".into()])));
-        let mut config = AgentConfig::main_chat("deepseek", "deepseek-flash", false, None);
+        let steer = {
+            let queue = super::super::steer::new_queue();
+            queue.try_lock().unwrap().push(SteerEntry {
+                id: "st1".into(),
+                text: "改方向".into(),
+                source: SteerSource::User,
+            });
+            queue
+        };
+        let mut config = AgentConfig::main_agent(
+            "deepseek",
+            "deepseek-flash",
+            false,
+            None,
+            std::path::Path::new("."),
+        );
         config.max_turns = 4;
         let (events, _) = sink();
         let outcome = run(
@@ -353,20 +829,18 @@ mod tests {
             CancellationToken::new(),
             events,
             steer,
+            RunContext::new(std::path::PathBuf::from(".")),
         )
         .await
         .unwrap();
 
         let seen = adapter.seen_users.lock().unwrap().clone();
-        assert_eq!(seen, vec!["问".to_string(), "问|改方向".to_string()]);
-        assert!(outcome
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::AssistantText { text } if text == "再答")));
+        assert_eq!(seen, vec!["问|改方向".to_string()]);
+        assert!(has_assistant_text(&outcome.items, "按新意图答"));
     }
 
     #[tokio::test]
-    async fn cancel_marks_turn_finished() {
+    async fn cancel_marks_run_cancelled() {
         let adapter = Arc::new(ScriptedAdapter {
             rounds: StdMutex::new(vec![vec![StreamEvent::Done {
                 stop_reason: StopReason::Cancelled,
@@ -375,19 +849,25 @@ mod tests {
         });
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let (events, log) = sink();
+        let (events, _) = sink();
         let outcome = run(
-            AgentConfig::main_chat("deepseek", "deepseek-flash", false, None),
+            AgentConfig::main_agent(
+                "deepseek",
+                "deepseek-flash",
+                false,
+                None,
+                std::path::Path::new("."),
+            ),
             vec![Item::User { text: "问".into() }],
             adapter,
             cancel,
             events,
-            Arc::new(Mutex::new(VecDeque::new())),
+            super::super::steer::new_queue(),
+            RunContext::new(std::path::PathBuf::from(".")),
         )
         .await
         .unwrap();
         assert!(outcome.cancelled);
-        assert!(log.lock().unwrap().iter().any(|line| line == "done:true"));
     }
 
     #[tokio::test]
@@ -405,14 +885,23 @@ mod tests {
             ]]),
             seen_users: StdMutex::new(Vec::new()),
         });
-        let (events, log) = sink();
+        let (events, _) = sink();
+        let mut config = AgentConfig::main_agent(
+            "deepseek",
+            "deepseek-flash",
+            false,
+            None,
+            std::path::Path::new("."),
+        );
+        config.tool_set = Default::default();
         let outcome = run(
-            AgentConfig::main_chat("deepseek", "deepseek-flash", false, None),
+            config,
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
             events,
-            Arc::new(Mutex::new(VecDeque::new())),
+            super::super::steer::new_queue(),
+            RunContext::new(std::path::PathBuf::from(".")),
         )
         .await
         .unwrap();
@@ -455,7 +944,6 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("当前没有可用工具"));
-        assert!(log.lock().unwrap().iter().any(|line| line == "done:false"));
     }
 
     fn has_assistant_text(items: &[Item], expected: &str) -> bool {
@@ -477,12 +965,19 @@ mod tests {
         });
         let (events, _) = sink();
         let failure = run(
-            AgentConfig::main_chat("deepseek", "deepseek-flash", false, None),
+            AgentConfig::main_agent(
+                "deepseek",
+                "deepseek-flash",
+                false,
+                None,
+                std::path::Path::new("."),
+            ),
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
             events,
-            Arc::new(Mutex::new(VecDeque::new())),
+            super::super::steer::new_queue(),
+            RunContext::new(std::path::PathBuf::from(".")),
         )
         .await
         .unwrap_err();
@@ -504,12 +999,19 @@ mod tests {
         });
         let (events, _) = sink();
         let failure = run(
-            AgentConfig::main_chat("deepseek", "deepseek-flash", false, None),
+            AgentConfig::main_agent(
+                "deepseek",
+                "deepseek-flash",
+                false,
+                None,
+                std::path::Path::new("."),
+            ),
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
             events,
-            Arc::new(Mutex::new(VecDeque::new())),
+            super::super::steer::new_queue(),
+            RunContext::new(std::path::PathBuf::from(".")),
         )
         .await
         .unwrap_err();
@@ -539,12 +1041,19 @@ mod tests {
     async fn stream_error_keeps_partial_assistant_text() {
         let (events, _) = sink();
         let failure = run(
-            AgentConfig::main_chat("deepseek", "deepseek-flash", false, None),
+            AgentConfig::main_agent(
+                "deepseek",
+                "deepseek-flash",
+                false,
+                None,
+                std::path::Path::new("."),
+            ),
             vec![Item::User { text: "问".into() }],
             Arc::new(MidFailAdapter),
             CancellationToken::new(),
             events,
-            Arc::new(Mutex::new(VecDeque::new())),
+            super::super::steer::new_queue(),
+            RunContext::new(std::path::PathBuf::from(".")),
         )
         .await
         .unwrap_err();
@@ -607,12 +1116,19 @@ mod tests {
         });
         let (events, _) = sink();
         let failure = run(
-            AgentConfig::main_chat("deepseek", "deepseek-flash", false, None),
+            AgentConfig::main_agent(
+                "deepseek",
+                "deepseek-flash",
+                false,
+                None,
+                std::path::Path::new("."),
+            ),
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
             events,
-            Arc::new(Mutex::new(VecDeque::new())),
+            super::super::steer::new_queue(),
+            RunContext::new(std::path::PathBuf::from(".")),
         )
         .await
         .unwrap_err();
@@ -632,14 +1148,21 @@ mod tests {
             ]]),
             seen_users: StdMutex::new(Vec::new()),
         });
-        let (events, log) = sink();
+        let (events, _) = sink();
         let outcome = run(
-            AgentConfig::main_chat("deepseek", "deepseek-flash", false, None),
+            AgentConfig::main_agent(
+                "deepseek",
+                "deepseek-flash",
+                false,
+                None,
+                std::path::Path::new("."),
+            ),
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
             events,
-            Arc::new(Mutex::new(VecDeque::new())),
+            super::super::steer::new_queue(),
+            RunContext::new(std::path::PathBuf::from(".")),
         )
         .await
         .unwrap();
@@ -647,7 +1170,6 @@ mod tests {
         assert!(outcome.cancelled);
         assert_eq!(interrupted_result_ids(&outcome.items), vec!["c1"]);
         assert_messages_pair_tool_call(&outcome.items);
-        assert!(log.lock().unwrap().iter().any(|line| line == "done:true"));
     }
 
     struct ToolThenFailAdapter;
@@ -671,17 +1193,1023 @@ mod tests {
     async fn stream_error_pairs_tool_calls() {
         let (events, _) = sink();
         let failure = run(
-            AgentConfig::main_chat("deepseek", "deepseek-flash", false, None),
+            AgentConfig::main_agent(
+                "deepseek",
+                "deepseek-flash",
+                false,
+                None,
+                std::path::Path::new("."),
+            ),
             vec![Item::User { text: "问".into() }],
             Arc::new(ToolThenFailAdapter),
             CancellationToken::new(),
             events,
-            Arc::new(Mutex::new(VecDeque::new())),
+            super::super::steer::new_queue(),
+            RunContext::new(std::path::PathBuf::from(".")),
         )
         .await
         .unwrap_err();
 
         assert_eq!(interrupted_result_ids(&failure.items), vec!["c1"]);
         assert_messages_pair_tool_call(&failure.items);
+    }
+
+    struct HangAfterTextAdapter {
+        started: Arc<tokio::sync::Notify>,
+        rounds: StdMutex<u32>,
+        seen_users: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for HangAfterTextAdapter {
+        async fn stream(
+            &self,
+            req: ModelRequest,
+            cancel: CancellationToken,
+        ) -> AppResult<BoxStream<'static, AppResult<StreamEvent>>> {
+            let users = req
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::User { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            self.seen_users.lock().unwrap().push(users.join("|"));
+            let round = {
+                let mut current = self.rounds.lock().unwrap();
+                *current += 1;
+                *current
+            };
+            if round == 1 {
+                let started = self.started.clone();
+                Ok(stream::once(async move {
+                    started.notify_one();
+                    Ok(StreamEvent::TextDelta("先答".into()))
+                })
+                .chain(stream::once(async move {
+                    cancel.cancelled().await;
+                    Ok(StreamEvent::Done {
+                        stop_reason: StopReason::Cancelled,
+                    })
+                }))
+                .boxed())
+            } else {
+                Ok(stream::iter(vec![
+                    Ok(StreamEvent::TextDelta("再答".into())),
+                    Ok(StreamEvent::Done {
+                        stop_reason: StopReason::Stop,
+                    }),
+                ])
+                .boxed())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_during_generation_interrupts_and_keeps_partial_text() {
+        let adapter = Arc::new(HangAfterTextAdapter {
+            started: Arc::new(tokio::sync::Notify::new()),
+            rounds: StdMutex::new(0),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let steer = super::super::steer::new_queue();
+        let runtime = RunContext::new(std::path::PathBuf::from("."));
+        let (events, _) = sink();
+        let run_adapter = adapter.clone();
+        let run_steer = steer.clone();
+        let run_runtime = runtime.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                AgentConfig::main_agent(
+                    "deepseek",
+                    "deepseek-flash",
+                    false,
+                    None,
+                    std::path::Path::new("."),
+                ),
+                vec![Item::User { text: "问".into() }],
+                run_adapter,
+                CancellationToken::new(),
+                events,
+                run_steer,
+                run_runtime,
+            )
+            .await
+        });
+
+        adapter.started.notified().await;
+        {
+            let mut queue = steer.lock().await;
+            queue.push(SteerEntry {
+                id: "st1".into(),
+                text: "改方向".into(),
+                source: SteerSource::User,
+            });
+        }
+        runtime.generation_interrupt.notify_one();
+        let outcome = handle.await.unwrap().unwrap();
+
+        assert!(has_assistant_text(&outcome.items, "先答"));
+        assert!(has_assistant_text(&outcome.items, "再答"));
+        let seen = adapter.seen_users.lock().unwrap().clone();
+        assert_eq!(seen, vec!["问".to_string(), "问|改方向".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn steer_before_tools_start_skips_tool_batch() {
+        struct ToolThenHangAdapter {
+            started: Arc<tokio::sync::Notify>,
+            rounds: StdMutex<u32>,
+            seen_users: StdMutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl ModelAdapter for ToolThenHangAdapter {
+            async fn stream(
+                &self,
+                req: ModelRequest,
+                cancel: CancellationToken,
+            ) -> AppResult<BoxStream<'static, AppResult<StreamEvent>>> {
+                let users = req
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::User { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                self.seen_users.lock().unwrap().push(users.join("|"));
+                let round = {
+                    let mut current = self.rounds.lock().unwrap();
+                    *current += 1;
+                    *current
+                };
+                if round == 1 {
+                    let started = self.started.clone();
+                    Ok(stream::once(async move {
+                        started.notify_one();
+                        Ok(tool_call_event())
+                    })
+                    .chain(stream::once(async move {
+                        cancel.cancelled().await;
+                        Ok(StreamEvent::Done {
+                            stop_reason: StopReason::Cancelled,
+                        })
+                    }))
+                    .boxed())
+                } else {
+                    Ok(stream::iter(vec![
+                        Ok(StreamEvent::TextDelta("改完".into())),
+                        Ok(StreamEvent::Done {
+                            stop_reason: StopReason::Stop,
+                        }),
+                    ])
+                    .boxed())
+                }
+            }
+        }
+
+        let adapter = Arc::new(ToolThenHangAdapter {
+            started: Arc::new(tokio::sync::Notify::new()),
+            rounds: StdMutex::new(0),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let steer = super::super::steer::new_queue();
+        let runtime = RunContext::new(std::path::PathBuf::from("."));
+        let (events, log) = sink();
+        let run_adapter = adapter.clone();
+        let run_steer = steer.clone();
+        let run_runtime = runtime.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                AgentConfig::main_agent(
+                    "deepseek",
+                    "deepseek-flash",
+                    false,
+                    None,
+                    std::path::Path::new("."),
+                ),
+                vec![Item::User { text: "问".into() }],
+                run_adapter,
+                CancellationToken::new(),
+                events,
+                run_steer,
+                run_runtime,
+            )
+            .await
+        });
+
+        adapter.started.notified().await;
+        {
+            let mut queue = steer.lock().await;
+            queue.push(SteerEntry {
+                id: "st1".into(),
+                text: "先别读".into(),
+                source: SteerSource::User,
+            });
+        }
+        runtime.generation_interrupt.notify_one();
+        let outcome = handle.await.unwrap().unwrap();
+
+        assert!(outcome.items.iter().any(|item| matches!(
+            item,
+            Item::ToolResult { output, is_error, .. }
+                if output == "因插话中断，未执行该工具" && *is_error
+        )));
+        let seen = adapter.seen_users.lock().unwrap().clone();
+        assert_eq!(seen, vec!["问".to_string(), "问|先别读".to_string()]);
+        assert!(has_assistant_text(&outcome.items, "改完"));
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("因插话中断，未执行该工具")));
+    }
+
+    struct SlowTool {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl crate::services::agent::tools::Tool for SlowTool {
+        fn name(&self) -> &'static str {
+            "slow_tool"
+        }
+
+        fn description(&self) -> &'static str {
+            "测试用慢工具"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+
+        fn access(&self) -> crate::services::agent::tools::Access {
+            crate::services::agent::tools::Access::ReadOnly
+        }
+
+        async fn run(
+            &self,
+            ctx: &crate::services::agent::tools::ToolContext,
+            _args: serde_json::Value,
+        ) -> crate::services::agent::tools::ToolOutput {
+            self.started.notify_one();
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if ctx.cancel.is_cancelled() {
+                return crate::services::agent::tools::ToolOutput::error(
+                    "本轮已中断，工具执行已停止",
+                );
+            }
+            crate::services::agent::tools::ToolOutput::ok("slow-done")
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_during_tools_waits_for_batch() {
+        let adapter = Arc::new(ScriptedAdapter {
+            rounds: StdMutex::new(vec![
+                vec![
+                    StreamEvent::ToolCall {
+                        id: "c1".into(),
+                        name: "slow_tool".into(),
+                        arguments: "{}".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolCalls,
+                    },
+                ],
+                vec![
+                    StreamEvent::TextDelta("继续".into()),
+                    StreamEvent::Done {
+                        stop_reason: StopReason::Stop,
+                    },
+                ],
+            ]),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let started = Arc::new(tokio::sync::Notify::new());
+        let mut config = AgentConfig::main_agent(
+            "deepseek",
+            "deepseek-flash",
+            false,
+            None,
+            std::path::Path::new("."),
+        );
+        config.tool_set =
+            crate::services::agent::tools::ToolSet::from_tools(vec![Arc::new(SlowTool {
+                started: started.clone(),
+            })]);
+        let steer = super::super::steer::new_queue();
+        let (events, _) = sink();
+        let run_steer = steer.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                config,
+                vec![Item::User { text: "问".into() }],
+                adapter,
+                CancellationToken::new(),
+                events,
+                run_steer,
+                RunContext::new(std::path::PathBuf::from(".")),
+            )
+            .await
+        });
+
+        started.notified().await;
+        {
+            let mut queue = steer.lock().await;
+            queue.push(SteerEntry {
+                id: "st1".into(),
+                text: "补充".into(),
+                source: SteerSource::User,
+            });
+        }
+        let outcome = handle.await.unwrap().unwrap();
+        assert!(outcome.items.iter().any(|item| matches!(
+            item,
+            Item::ToolResult { output, is_error, .. } if output == "slow-done" && !*is_error
+        )));
+        assert!(has_assistant_text(&outcome.items, "继续"));
+        assert!(outcome
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::User { text } if text == "补充")));
+    }
+
+    #[tokio::test]
+    async fn cancel_discards_queued_steer() {
+        let adapter = Arc::new(HangAfterTextAdapter {
+            started: Arc::new(tokio::sync::Notify::new()),
+            rounds: StdMutex::new(0),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let steer = super::super::steer::new_queue();
+        let cancel = CancellationToken::new();
+        let runtime = RunContext::new(std::path::PathBuf::from("."));
+        let (events, log) = sink();
+        let run_adapter = adapter.clone();
+        let run_steer = steer.clone();
+        let run_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                AgentConfig::main_agent(
+                    "deepseek",
+                    "deepseek-flash",
+                    false,
+                    None,
+                    std::path::Path::new("."),
+                ),
+                vec![Item::User { text: "问".into() }],
+                run_adapter,
+                run_cancel,
+                events,
+                run_steer,
+                runtime,
+            )
+            .await
+        });
+
+        adapter.started.notified().await;
+        {
+            let mut queue = steer.lock().await;
+            queue.push(SteerEntry {
+                id: "st1".into(),
+                text: "不要带入".into(),
+                source: SteerSource::User,
+            });
+        }
+        cancel.cancel();
+        let outcome = handle.await.unwrap().unwrap();
+        assert!(outcome.cancelled);
+        assert!(!outcome
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::User { text } if text == "不要带入")));
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("SteerDiscarded")));
+    }
+
+    #[tokio::test]
+    async fn cancel_after_tool_batch_discards_queued_steer() {
+        let adapter = Arc::new(ScriptedAdapter {
+            rounds: StdMutex::new(vec![vec![
+                StreamEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "slow_tool".into(),
+                    arguments: "{}".into(),
+                },
+                StreamEvent::Done {
+                    stop_reason: StopReason::ToolCalls,
+                },
+            ]]),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let started = Arc::new(tokio::sync::Notify::new());
+        let mut config = AgentConfig::main_agent(
+            "deepseek",
+            "deepseek-flash",
+            false,
+            None,
+            std::path::Path::new("."),
+        );
+        config.tool_set =
+            crate::services::agent::tools::ToolSet::from_tools(vec![Arc::new(SlowTool {
+                started: started.clone(),
+            })]);
+        let steer = super::super::steer::new_queue();
+        let cancel = CancellationToken::new();
+        let (events, log) = sink();
+        let run_steer = steer.clone();
+        let run_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                config,
+                vec![Item::User { text: "问".into() }],
+                adapter,
+                run_cancel,
+                events,
+                run_steer,
+                RunContext::new(std::path::PathBuf::from(".")),
+            )
+            .await
+        });
+
+        started.notified().await;
+        {
+            let mut queue = steer.lock().await;
+            queue.push(SteerEntry {
+                id: "st1".into(),
+                text: "不要带入".into(),
+                source: SteerSource::User,
+            });
+        }
+        cancel.cancel();
+        let outcome = handle.await.unwrap().unwrap();
+        assert!(outcome.cancelled);
+        assert!(!outcome
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::User { text } if text == "不要带入")));
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("SteerDiscarded")));
+    }
+
+    #[tokio::test]
+    async fn cancel_before_final_inject_discards_queued_steer() {
+        struct GateAfterStartAdapter {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl ModelAdapter for GateAfterStartAdapter {
+            async fn stream(
+                &self,
+                _req: ModelRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<BoxStream<'static, AppResult<StreamEvent>>> {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(stream::iter(vec![
+                    Ok(StreamEvent::TextDelta("先答".into())),
+                    Ok(StreamEvent::Done {
+                        stop_reason: StopReason::Stop,
+                    }),
+                ])
+                .boxed())
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let adapter = Arc::new(GateAfterStartAdapter {
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let steer = super::super::steer::new_queue();
+        let cancel = CancellationToken::new();
+        let (events, log) = sink();
+        let run_steer = steer.clone();
+        let run_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                AgentConfig::main_agent(
+                    "deepseek",
+                    "deepseek-flash",
+                    false,
+                    None,
+                    std::path::Path::new("."),
+                ),
+                vec![Item::User { text: "问".into() }],
+                adapter,
+                run_cancel,
+                events,
+                run_steer,
+                RunContext::new(std::path::PathBuf::from(".")),
+            )
+            .await
+        });
+
+        started.notified().await;
+        let mut held = steer.clone().lock_owned().await;
+        release.notify_one();
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        held.push(SteerEntry {
+            id: "st1".into(),
+            text: "不要带入".into(),
+            source: SteerSource::User,
+        });
+        drop(held);
+        let outcome = handle.await.unwrap().unwrap();
+        assert!(outcome.cancelled);
+        assert!(!outcome
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::User { text } if text == "不要带入")));
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("SteerDiscarded")));
+    }
+
+    struct GateAfterStartAdapter {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        events: Vec<StreamEvent>,
+        rounds: StdMutex<u32>,
+        seen_users: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ModelAdapter for GateAfterStartAdapter {
+        async fn stream(
+            &self,
+            req: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> AppResult<BoxStream<'static, AppResult<StreamEvent>>> {
+            let users = req
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::User { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            self.seen_users.lock().unwrap().push(users.join("|"));
+            let round = {
+                let mut current = self.rounds.lock().unwrap();
+                *current += 1;
+                *current
+            };
+            if round == 1 {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(stream::iter(self.events.clone().into_iter().map(Ok)).boxed())
+            } else {
+                Ok(stream::iter(vec![
+                    Ok(StreamEvent::TextDelta("再答".into())),
+                    Ok(StreamEvent::Done {
+                        stop_reason: StopReason::Stop,
+                    }),
+                ])
+                .boxed())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn last_turn_steer_does_not_truncate_final_answer() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let adapter = Arc::new(GateAfterStartAdapter {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![
+                StreamEvent::TextDelta("完整答复".into()),
+                StreamEvent::Done {
+                    stop_reason: StopReason::Stop,
+                },
+            ],
+            rounds: StdMutex::new(0),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let mut config = AgentConfig::main_agent(
+            "deepseek",
+            "deepseek-flash",
+            false,
+            None,
+            std::path::Path::new("."),
+        );
+        config.max_turns = 1;
+        let steer = super::super::steer::new_queue();
+        let runtime = RunContext::new(std::path::PathBuf::from("."));
+        let (events, log) = sink();
+        let run_adapter = adapter.clone();
+        let run_steer = steer.clone();
+        let run_runtime = runtime.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                config,
+                vec![Item::User { text: "问".into() }],
+                run_adapter,
+                CancellationToken::new(),
+                events,
+                run_steer,
+                run_runtime,
+            )
+            .await
+        });
+
+        started.notified().await;
+        {
+            let mut queue = steer.lock().await;
+            queue.push(SteerEntry {
+                id: "st-last".into(),
+                text: "不要截断".into(),
+                source: SteerSource::User,
+            });
+        }
+        runtime.generation_interrupt.notify_one();
+        release.notify_one();
+        let outcome = handle.await.unwrap().unwrap();
+
+        assert!(outcome.hit_max_turns);
+        assert!(has_assistant_text(&outcome.items, "完整答复"));
+        assert!(!outcome
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::User { text } if text == "不要截断")));
+        assert_eq!(adapter.seen_users.lock().unwrap().len(), 1);
+        let log = log.lock().unwrap().clone();
+        assert!(log.iter().any(|line| line.contains("LimitReached")));
+        assert!(log.iter().any(|line| line.contains("SteerDiscarded")));
+    }
+
+    struct RecordingTool {
+        ran: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl crate::services::agent::tools::Tool for RecordingTool {
+        fn name(&self) -> &'static str {
+            "read_file"
+        }
+
+        fn description(&self) -> &'static str {
+            "测试用记录工具"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+
+        fn access(&self) -> crate::services::agent::tools::Access {
+            crate::services::agent::tools::Access::ReadOnly
+        }
+
+        async fn run(
+            &self,
+            _ctx: &crate::services::agent::tools::ToolContext,
+            _args: serde_json::Value,
+        ) -> crate::services::agent::tools::ToolOutput {
+            self.ran.store(true, Ordering::SeqCst);
+            crate::services::agent::tools::ToolOutput::ok("should-not-run")
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_after_stream_before_tools_skips_batch() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let adapter = Arc::new(GateAfterStartAdapter {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![
+                tool_call_event(),
+                StreamEvent::Done {
+                    stop_reason: StopReason::ToolCalls,
+                },
+            ],
+            rounds: StdMutex::new(0),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut config = AgentConfig::main_agent(
+            "deepseek",
+            "deepseek-flash",
+            false,
+            None,
+            std::path::Path::new("."),
+        );
+        config.tool_set =
+            crate::services::agent::tools::ToolSet::from_tools(vec![Arc::new(RecordingTool {
+                ran: ran.clone(),
+            })]);
+        let steer = super::super::steer::new_queue();
+        let (events, log) = sink();
+        let run_steer = steer.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                config,
+                vec![Item::User { text: "问".into() }],
+                adapter.clone(),
+                CancellationToken::new(),
+                events,
+                run_steer,
+                RunContext::new(std::path::PathBuf::from(".")),
+            )
+            .await
+        });
+
+        started.notified().await;
+        let mut held = steer.clone().lock_owned().await;
+        release.notify_one();
+        // 流已返回后循环会卡在队列检查上；此时入队的插话仍算工具尚未开始
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        held.push(SteerEntry {
+            id: "st-gap".into(),
+            text: "先别读".into(),
+            source: SteerSource::User,
+        });
+        drop(held);
+        let outcome = handle.await.unwrap().unwrap();
+
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(outcome.items.iter().any(|item| matches!(
+            item,
+            Item::ToolResult { output, is_error, .. }
+                if output == "因插话中断，未执行该工具" && *is_error
+        )));
+        assert!(has_assistant_text(&outcome.items, "再答"));
+        assert!(outcome
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::User { text } if text == "先别读")));
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("因插话中断，未执行该工具")));
+    }
+
+    #[tokio::test]
+    async fn steer_interrupt_keeps_delta_ready_together_with_interrupt() {
+        struct BothReadyAdapter {
+            started: Arc<tokio::sync::Notify>,
+            armed: Arc<AtomicBool>,
+            waker: Arc<StdMutex<Option<std::task::Waker>>>,
+            rounds: StdMutex<u32>,
+            seen_users: StdMutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl ModelAdapter for BothReadyAdapter {
+            async fn stream(
+                &self,
+                req: ModelRequest,
+                cancel: CancellationToken,
+            ) -> AppResult<BoxStream<'static, AppResult<StreamEvent>>> {
+                let users = req
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::User { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                self.seen_users.lock().unwrap().push(users.join("|"));
+                let round = {
+                    let mut current = self.rounds.lock().unwrap();
+                    *current += 1;
+                    *current
+                };
+                if round == 1 {
+                    let started = self.started.clone();
+                    let armed = self.armed.clone();
+                    let waker = self.waker.clone();
+                    let mut emitted = false;
+                    Ok(stream::poll_fn(move |cx| {
+                        if emitted {
+                            return std::task::Poll::Ready(None);
+                        }
+                        if !armed.load(Ordering::SeqCst) {
+                            *waker.lock().unwrap() = Some(cx.waker().clone());
+                            started.notify_one();
+                            return std::task::Poll::Pending;
+                        }
+                        emitted = true;
+                        std::task::Poll::Ready(Some(Ok(StreamEvent::TextDelta("先答".into()))))
+                    })
+                    .chain(stream::once(async move {
+                        cancel.cancelled().await;
+                        Ok(StreamEvent::Done {
+                            stop_reason: StopReason::Cancelled,
+                        })
+                    }))
+                    .boxed())
+                } else {
+                    Ok(stream::iter(vec![
+                        Ok(StreamEvent::TextDelta("再答".into())),
+                        Ok(StreamEvent::Done {
+                            stop_reason: StopReason::Stop,
+                        }),
+                    ])
+                    .boxed())
+                }
+            }
+        }
+
+        let adapter = Arc::new(BothReadyAdapter {
+            started: Arc::new(tokio::sync::Notify::new()),
+            armed: Arc::new(AtomicBool::new(false)),
+            waker: Arc::new(StdMutex::new(None)),
+            rounds: StdMutex::new(0),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let steer = super::super::steer::new_queue();
+        let runtime = RunContext::new(std::path::PathBuf::from("."));
+        let (events, _) = sink();
+        let run_adapter = adapter.clone();
+        let run_steer = steer.clone();
+        let run_runtime = runtime.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                AgentConfig::main_agent(
+                    "deepseek",
+                    "deepseek-flash",
+                    false,
+                    None,
+                    std::path::Path::new("."),
+                ),
+                vec![Item::User { text: "问".into() }],
+                run_adapter,
+                CancellationToken::new(),
+                events,
+                run_steer,
+                run_runtime,
+            )
+            .await
+        });
+
+        adapter.started.notified().await;
+        {
+            let mut queue = steer.lock().await;
+            queue.push(SteerEntry {
+                id: "st1".into(),
+                text: "改方向".into(),
+                source: SteerSource::User,
+            });
+        }
+        runtime.generation_interrupt.notify_one();
+        adapter.armed.store(true, Ordering::SeqCst);
+        if let Some(waker) = adapter.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+        let outcome = handle.await.unwrap().unwrap();
+
+        assert!(has_assistant_text(&outcome.items, "先答"));
+        assert!(has_assistant_text(&outcome.items, "再答"));
+        let seen = adapter.seen_users.lock().unwrap().clone();
+        assert_eq!(seen, vec!["问".to_string(), "问|改方向".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn late_interrupt_after_steer_already_in_request_does_not_restart() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let adapter = Arc::new(GateAfterStartAdapter {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![
+                StreamEvent::TextDelta("已带上插话".into()),
+                StreamEvent::Done {
+                    stop_reason: StopReason::Stop,
+                },
+            ],
+            rounds: StdMutex::new(0),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let steer = super::super::steer::new_queue();
+        let held = steer.clone().lock_owned().await;
+        let runtime = RunContext::new(std::path::PathBuf::from("."));
+        let (events, _) = sink();
+        let run_adapter = adapter.clone();
+        let run_steer = steer.clone();
+        let run_runtime = runtime.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                AgentConfig::main_agent(
+                    "deepseek",
+                    "deepseek-flash",
+                    false,
+                    None,
+                    std::path::Path::new("."),
+                ),
+                vec![Item::User { text: "问".into() }],
+                run_adapter,
+                CancellationToken::new(),
+                events,
+                run_steer,
+                run_runtime,
+            )
+            .await
+        });
+
+        // 卡住 open/drain 之前入队，保证第一条请求已经带上插话
+        let mut held = held;
+        held.push(SteerEntry {
+            id: "st1".into(),
+            text: "改方向".into(),
+            source: SteerSource::User,
+        });
+        drop(held);
+        started.notified().await;
+        runtime.generation_interrupt.notify_one();
+        release.notify_one();
+        let outcome = handle.await.unwrap().unwrap();
+
+        let seen = adapter.seen_users.lock().unwrap().clone();
+        assert_eq!(seen, vec!["问|改方向".to_string()]);
+        assert!(has_assistant_text(&outcome.items, "已带上插话"));
+        assert!(!outcome.hit_max_turns);
+    }
+
+    #[tokio::test]
+    async fn steer_arriving_after_drain_still_interrupts_generation() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let adapter = Arc::new(GateAfterStartAdapter {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![
+                StreamEvent::TextDelta("先答".into()),
+                StreamEvent::Done {
+                    stop_reason: StopReason::Stop,
+                },
+            ],
+            rounds: StdMutex::new(0),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let steer = super::super::steer::new_queue();
+        let held = steer.clone().lock_owned().await;
+        let runtime = RunContext::new(std::path::PathBuf::from("."));
+        let (events, _) = sink();
+        let run_adapter = adapter.clone();
+        let run_steer = steer.clone();
+        let run_runtime = runtime.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                AgentConfig::main_agent(
+                    "deepseek",
+                    "deepseek-flash",
+                    false,
+                    None,
+                    std::path::Path::new("."),
+                ),
+                vec![Item::User { text: "问".into() }],
+                run_adapter,
+                CancellationToken::new(),
+                events,
+                run_steer,
+                run_runtime,
+            )
+            .await
+        });
+
+        let mut held = held;
+        held.push(SteerEntry {
+            id: "st1".into(),
+            text: "先补充".into(),
+            source: SteerSource::User,
+        });
+        drop(held);
+        started.notified().await;
+        {
+            let mut queue = steer.lock().await;
+            queue.push(SteerEntry {
+                id: "st2".into(),
+                text: "再纠正".into(),
+                source: SteerSource::User,
+            });
+        }
+        runtime.generation_interrupt.notify_one();
+        release.notify_one();
+        let outcome = handle.await.unwrap().unwrap();
+
+        let seen = adapter.seen_users.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec!["问|先补充".to_string(), "问|先补充|再纠正".to_string()]
+        );
+        assert!(has_assistant_text(&outcome.items, "再答"));
     }
 }

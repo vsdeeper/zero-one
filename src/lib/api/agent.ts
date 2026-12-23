@@ -1,9 +1,11 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type { AgentEventDto } from './bindings/AgentEventDto';
 import type { AgentStartRequestDto } from './bindings/AgentStartRequestDto';
+import type { AgentSteerOutcome } from './bindings/AgentSteerOutcome';
+import type { AgentSteerRequestDto } from './bindings/AgentSteerRequestDto';
 import { call, Command, IpcError, toErrorMessage } from './ipc';
 
-export type { AgentEventDto, AgentStartRequestDto };
+export type { AgentEventDto, AgentStartRequestDto, AgentSteerOutcome, AgentSteerRequestDto };
 
 function toIpcError(error: unknown): IpcError {
   if (error && typeof error === 'object' && 'code' in error) {
@@ -24,6 +26,19 @@ export async function startAgent(
   const channel = new Channel<AgentEventDto>(onEvent);
   try {
     await invoke(Command.AgentStart, { request, channel });
+  } catch (error) {
+    throw toIpcError(error);
+  }
+}
+
+/** 执行中插话；本轮已结束时开始新的一轮，事件经 Channel 回调 */
+export async function steerAgent(
+  request: AgentSteerRequestDto,
+  onEvent: (event: AgentEventDto) => void,
+): Promise<AgentSteerOutcome> {
+  const channel = new Channel<AgentEventDto>(onEvent);
+  try {
+    return await invoke<AgentSteerOutcome>(Command.AgentSteer, { request, channel });
   } catch (error) {
     throw toIpcError(error);
   }

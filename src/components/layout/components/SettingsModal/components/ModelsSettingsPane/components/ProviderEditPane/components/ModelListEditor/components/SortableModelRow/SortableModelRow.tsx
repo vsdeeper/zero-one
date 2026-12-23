@@ -14,7 +14,6 @@ import {
   Switch,
   Typography,
 } from 'antd';
-import type { FormListFieldData } from 'antd/es/form/FormList';
 import type { CSSProperties } from 'react';
 import {
   createDefaultReasoningLevels,
@@ -26,15 +25,7 @@ import {
 import type { ProviderModel } from '@/types/provider';
 import ReasoningLevelsField from './components/ReasoningLevelsField';
 import styles from './SortableModelRow.module.css';
-
-export type SortableModelRowProps = {
-  listName: string;
-  providerId?: string;
-  field: FormListFieldData;
-  expanded: boolean;
-  onToggle: () => void;
-  onRemove: () => void;
-};
+import type { SortableModelRowProps } from './types';
 
 /** 可拖拽的单模型卡片：折叠标题 + 字段表单 */
 export default function SortableModelRow({

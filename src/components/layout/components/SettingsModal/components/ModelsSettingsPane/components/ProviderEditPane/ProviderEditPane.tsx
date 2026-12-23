@@ -5,12 +5,7 @@ import type { ModelListExpandSignal } from './components/ModelListEditor';
 import SelectModelsModal from './components/SelectModelsModal';
 import { useProviderEditPane } from './hooks/useProviderEditPane';
 import styles from './ProviderEditPane.module.css';
-
-type ProviderEditPaneProps = {
-  /** null = 添加模式 */
-  editingId: string | null;
-  onClose: () => void;
-};
+import type { FinishFailedInfo, ProviderEditPaneProps } from './types';
 
 /** 供应商内联编辑：密钥进凭据库，模型元数据进 settings */
 export default function ProviderEditPane({ editingId, onClose }: ProviderEditPaneProps) {
@@ -33,11 +28,7 @@ export default function ProviderEditPane({ editingId, onClose }: ProviderEditPan
   } = useProviderEditPane({ editingId, onClose });
   const [expandSignal, setExpandSignal] = useState<ModelListExpandSignal | null>(null);
 
-  const handleFinishFailed = ({
-    errorFields,
-  }: {
-    errorFields: { name: (string | number)[] }[];
-  }) => {
+  const handleFinishFailed = ({ errorFields }: FinishFailedInfo) => {
     const fieldIndexes = [
       ...new Set(
         errorFields

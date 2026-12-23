@@ -15,7 +15,8 @@ vi.mock('@tauri-apps/api/core', () => ({
   Channel: ChannelMock,
 }));
 
-import { cancelAgent, startAgent } from './agent';
+import { cancelAgent, startAgent, steerAgent } from './agent';
+import { addWorkspace, listWorkspaces, relocateWorkspace, removeWorkspace } from './workspace';
 import { IpcError } from './ipc';
 
 describe('agent api', () => {
@@ -47,6 +48,7 @@ describe('agent api', () => {
         reasoningEnabled: true,
         reasoningEffort: 'high',
         maxOutputTokens: 8192,
+        workspaceId: 'w1',
       },
       onEvent,
     );
@@ -74,6 +76,7 @@ describe('agent api', () => {
         reasoningEnabled: false,
         reasoningEffort: null,
         maxOutputTokens: null,
+        workspaceId: 'w1',
       },
       vi.fn(),
     ).catch((item: unknown) => item);
@@ -94,6 +97,7 @@ describe('agent api', () => {
         reasoningEnabled: false,
         reasoningEffort: null,
         maxOutputTokens: null,
+        workspaceId: 'w1',
       },
       vi.fn(),
     ).catch((item: unknown) => item);
@@ -105,5 +109,95 @@ describe('agent api', () => {
     invokeMock.mockResolvedValue(undefined);
     await cancelAgent('s1', 1);
     expect(invokeMock).toHaveBeenCalledWith('agent_cancel', { sessionId: 's1', turnId: 1 });
+  });
+
+  it('插话带上 request 与 Channel，并返回处理结果', async () => {
+    invokeMock.mockImplementation(
+      async (_command: string, args: { channel: InstanceType<typeof ChannelMock> }) => {
+        args.channel.onmessage({
+          kind: 'steerQueued',
+          sessionId: 's1',
+          agentId: 'main',
+          parentAgentId: null,
+          steerId: 'st1',
+          text: '补充',
+        });
+        return 'queued';
+      },
+    );
+    const onEvent = vi.fn();
+    const outcome = await steerAgent(
+      {
+        sessionId: 's1',
+        steerId: 'st1',
+        turnId: 1,
+        expectRunning: true,
+        input: '补充',
+        providerId: 'deepseek',
+        model: 'deepseek-flash',
+        baseUrl: null,
+        reasoningEnabled: false,
+        reasoningEffort: null,
+        maxOutputTokens: null,
+        workspaceId: 'w1',
+      },
+      onEvent,
+    );
+    expect(outcome).toBe('queued');
+    expect(invokeMock).toHaveBeenCalledWith(
+      'agent_steer',
+      expect.objectContaining({
+        request: expect.objectContaining({ steerId: 'st1', input: '补充' }),
+        channel: expect.any(ChannelMock),
+      }),
+    );
+    expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ kind: 'steerQueued' }));
+  });
+
+  it('插话失败时归一为 IpcError', async () => {
+    invokeMock.mockRejectedValue({ code: 'invalid_argument', message: '工作区不可用' });
+    const error = await steerAgent(
+      {
+        sessionId: 's1',
+        steerId: 'st1',
+        turnId: 2,
+        expectRunning: false,
+        input: '补充',
+        providerId: 'deepseek',
+        model: 'deepseek-flash',
+        baseUrl: null,
+        reasoningEnabled: false,
+        reasoningEffort: null,
+        maxOutputTokens: null,
+        workspaceId: 'w1',
+      },
+      vi.fn(),
+    ).catch((item: unknown) => item);
+    expect(error).toBeInstanceOf(IpcError);
+    expect(error).toMatchObject({ code: 'invalid_argument', message: '工作区不可用' });
+  });
+});
+
+describe('workspace api', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValue(undefined);
+  });
+
+  it('调用工作区的列出、添加、移除和重新指定路径命令', async () => {
+    await listWorkspaces();
+    expect(invokeMock).toHaveBeenCalledWith('workspace_list', undefined);
+
+    await addWorkspace('D:\\work\\project');
+    expect(invokeMock).toHaveBeenCalledWith('workspace_add', { rootPath: 'D:\\work\\project' });
+
+    await removeWorkspace('w1');
+    expect(invokeMock).toHaveBeenCalledWith('workspace_remove', { id: 'w1' });
+
+    await relocateWorkspace('w1', 'D:\\work\\moved');
+    expect(invokeMock).toHaveBeenCalledWith('workspace_relocate', {
+      id: 'w1',
+      rootPath: 'D:\\work\\moved',
+    });
   });
 });

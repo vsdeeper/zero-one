@@ -1,10 +1,6 @@
 import { Flex, Listy, Tag, Tooltip, Typography } from 'antd';
-import type { SnapshotRow } from '../../types';
 import { STATUS_TAG } from './constants';
-
-type Props = {
-  rows: SnapshotRow[];
-};
+import type { Props } from './types';
 
 /** 执行后的云盘快照预览：新增、将清理、将恢复分别标记 */
 export default function SnapshotPreviewList({ rows }: Props) {

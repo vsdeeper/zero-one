@@ -357,6 +357,8 @@ mod tests {
             data_dir: data_dir.clone(),
             target: DbTarget::File(data_dir.join(DB_FILE_NAME)),
             sync_path,
+            agent_db_path: app_dir.join("agent.db"),
+            default_workspace_dir: app_dir.join("workspaces").join("default"),
         }
     }
 
@@ -530,10 +532,7 @@ mod tests {
         assert!(!gate.is_busy());
         assert!(manager.is_connected().await);
         let pool = manager.get_pool().await.unwrap();
-        sqlx::query("SELECT COUNT(*) FROM items")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        sqlx::query("SELECT 1").fetch_one(&pool).await.unwrap();
 
         cleanup(manager, base, remote).await;
     }

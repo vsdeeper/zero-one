@@ -1,0 +1,21 @@
+.chain {
+  width: 100%;
+}
+
+/* 节点横向排列，内容盒默认随内容收缩，这里让它占满节点剩余宽度 */
+.chain :global(.ant-thought-chain-node-box) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-margin-xs);
+  flex: 1;
+  min-width: 0;
+}
+
+.chain :global(.ant-thought-chain-node-description) {
+  margin-block-end: 0;
+}
+
+/* 工具标题用于点击展开，拖动时不选中其中的文字 */
+.chain :global(.ant-thought-chain-node-title) {
+  user-select: none;
+}

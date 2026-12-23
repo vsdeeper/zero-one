@@ -1,19 +1,5 @@
 .page {
   height: 100%;
   min-height: 0;
-  padding: 20px 24px;
-}
-
-.thread {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-}
-
-.empty {
-  max-width: var(--content-max-width);
-}
-
-.composer {
-  flex: none;
+  padding: var(--app-padding-md) var(--app-padding-lg);
 }

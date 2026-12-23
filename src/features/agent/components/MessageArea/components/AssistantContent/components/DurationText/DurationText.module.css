@@ -1,0 +1,7 @@
+.duration {
+  color: var(--app-color-text-tertiary);
+  font-size: inherit;
+  font-weight: normal;
+  white-space: nowrap;
+  line-height: 1;
+}

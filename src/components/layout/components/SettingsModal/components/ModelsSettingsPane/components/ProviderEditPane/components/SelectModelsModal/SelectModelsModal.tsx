@@ -1,22 +1,8 @@
 import { Button, Checkbox, Flex, Input, Modal, Typography } from 'antd';
 import { useMemo, useState } from 'react';
-import type { ListedProviderModel } from '@/types/provider';
 import styles from './SelectModelsModal.module.css';
-
-type SelectModelsModalProps = {
-  open: boolean;
-  models: ListedProviderModel[];
-  /** 当前已选模型 id；与可用列表无交集时默认全选 */
-  initialSelectedIds: string[];
-  onCancel: () => void;
-  onConfirm: (selectedIds: string[]) => void;
-};
-
-/** 已选与可用列表有交集则保留；否则默认全选 */
-function resolveInitialSelected(initialIds: string[], availableIds: string[]): string[] {
-  const matched = initialIds.filter((id) => availableIds.includes(id));
-  return matched.length > 0 ? matched : [...availableIds];
-}
+import type { SelectModelsModalProps } from './types';
+import { resolveInitialSelected } from './utils';
 
 /** 「获取可用模型」后的勾选弹窗 */
 export default function SelectModelsModal({

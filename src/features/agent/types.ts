@@ -1,9 +1,16 @@
 import type { ReasoningTier } from '@/types/provider';
+import type { AgentChatController } from './hooks/use-agent-chat';
 
-/** 聊天页一条气泡：用户或助手 */
-export type ChatRole = 'user' | 'assistant';
+export type AgentPageProps = {
+  chat: AgentChatController;
+};
 
-export type ChatPartKind = 'text' | 'reasoning';
+/** 聊天页一条气泡：用户、助手或插话系统提示 */
+export type ChatRole = 'user' | 'assistant' | 'system';
+
+export type ChatPartKind = 'text' | 'reasoning' | 'tool';
+
+export type ToolCallStatus = 'loading' | 'success' | 'error';
 
 /** 助手流式输出的一段；同类型连续增量留在本段，类型切换则新开一段 */
 export type ChatPart = {
@@ -12,12 +19,31 @@ export type ChatPart = {
   text: string;
   startedAt: number;
   endedAt: number | null;
+  callId?: string;
+  name?: string;
+  arguments?: string;
+  /** 这次工具调用执行时使用的工作区根路径 */
+  workspaceRoot?: string;
+  output?: string;
+  toolStatus?: ToolCallStatus;
 };
 
 export type UserChatMessage = {
   id: string;
   role: 'user';
   content: string;
+  streaming: false;
+};
+
+/** 插话状态：排队中、已注入、取消后丢弃；作为新一轮普通消息时转为 user */
+export type SteerStatus = 'queued' | 'injected' | 'discarded';
+
+export type SteerChatMessage = {
+  id: string;
+  role: 'system';
+  steerId: string;
+  content: string;
+  status: SteerStatus;
   streaming: false;
 };
 
@@ -28,9 +54,10 @@ export type AssistantChatMessage = {
   streaming: boolean;
   startedAt: number;
   endedAt: number | null;
+  limitReached?: boolean;
 };
 
-export type ChatMessage = UserChatMessage | AssistantChatMessage;
+export type ChatMessage = UserChatMessage | AssistantChatMessage | SteerChatMessage;
 
 /** 模型下拉的一项：供应商 + 模型 */
 export type ChatModelOption = {

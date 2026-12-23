@@ -96,6 +96,19 @@ describe('providers store', () => {
     expect(setSettingMock).toHaveBeenLastCalledWith('providers', { items: [] });
   });
 
+  it('模块被热更新重新执行后仍保留已读取的供应商', async () => {
+    getSettingMock.mockResolvedValue({
+      items: [{ id: 'deepseek', models: [] }],
+    });
+    await hydrateProvidersSettings();
+
+    vi.resetModules();
+    const reloaded = await import('./store');
+
+    expect(reloaded.getProvidersSettings().items).toEqual([{ id: 'deepseek', models: [] }]);
+    expect(reloaded.getProvidersHydrated()).toBe(true);
+  });
+
   it('setProvidersSettings 整组替换', async () => {
     await setProvidersSettings({
       items: [{ id: 'deepseek', models: [] }],

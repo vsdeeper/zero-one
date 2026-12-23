@@ -43,7 +43,7 @@ fn resolve_base_url(provider_id: &str, override_url: Option<&str>) -> AppResult<
     match provider_id {
         "deepseek" => Ok(DEEPSEEK_DEFAULT_BASE_URL.to_string()),
         _ => Err(AppError::InvalidArgument(format!(
-            "暂不支持列出供应商「{provider_id}」的模型"
+            "暂不支持列出供应商 {provider_id} 的模型"
         ))),
     }
 }
@@ -61,7 +61,7 @@ pub async fn list_provider_models(
     }
     if id != "deepseek" {
         return Err(AppError::InvalidArgument(format!(
-            "暂不支持列出供应商「{id}」的模型"
+            "暂不支持列出供应商 {id} 的模型"
         )));
     }
 

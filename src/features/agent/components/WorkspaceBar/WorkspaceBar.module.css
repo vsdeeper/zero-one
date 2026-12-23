@@ -1,0 +1,12 @@
+.bar {
+  padding-block-end: var(--app-padding-sm);
+}
+
+.select {
+  min-width: 180px;
+}
+
+.path {
+  min-width: 0;
+  max-width: 420px;
+}

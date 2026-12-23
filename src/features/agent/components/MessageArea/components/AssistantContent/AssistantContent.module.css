@@ -1,0 +1,9 @@
+/* 思考标题前不显示状态图标，包括思考中的加载图标；隐藏整个图标容器，避免留下图标与文字之间的间距 */
+.think:global(.ant-think) :global(.ant-think-status-icon) {
+  display: none;
+}
+
+/* 思考标题用于点击展开，拖动时不选中其中的文字 */
+.think:global(.ant-think) :global(.ant-think-status-wrapper) {
+  user-select: none;
+}

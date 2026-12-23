@@ -18,7 +18,7 @@ Modal、Drawer 点击遮罩是否关闭，写在 `mask` 上。提交或生成过
 
 # 框内滚动
 
-内容可能高出视口、又要把标题和底部按钮留在视口里时，滚动放在 Modal 的 body 上。`max-height` 统一用全局变量 `var(--modal-body-max-height)`（定义在 `src/styles/global.css`），`overflow-y: auto`。不要再手写 `calc(100vh - …)`。`min-height` 可按场景自定。滚动条和内容的 16px 间隔写在 body 里面的一层上。
+内容可能高出视口、又要把标题和底部按钮留在视口里时，滚动放在 Modal 的 body 上。`max-height` 统一用全局变量 `var(--modal-body-max-height)`，`overflow-y: auto`。不要再手写 `calc(100vh - …)`。`min-height` 可按场景自定。滚动条和内容的 16px 间隔写在 body 里面的一层上。
 
 ```tsx
 <Modal classNames={{ body: styles.body }}>

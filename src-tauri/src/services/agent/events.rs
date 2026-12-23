@@ -64,6 +64,83 @@ impl EventSink {
         });
     }
 
+    pub fn turn_started(&self, turn_id: u32) {
+        (self.emit)(AgentEventDto::TurnStarted {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            turn_id,
+        });
+    }
+
+    pub fn tool_started(
+        &self,
+        call_id: String,
+        name: String,
+        arguments: String,
+        workspace_root: String,
+    ) {
+        (self.emit)(AgentEventDto::ToolStarted {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            call_id,
+            name,
+            arguments,
+            workspace_root,
+        });
+    }
+
+    pub fn tool_finished(&self, call_id: String, output: String, is_error: bool) {
+        (self.emit)(AgentEventDto::ToolFinished {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            call_id,
+            output,
+            is_error,
+        });
+    }
+
+    pub fn steer_queued(&self, steer_id: String, text: String) {
+        (self.emit)(AgentEventDto::SteerQueued {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            steer_id,
+            text,
+        });
+    }
+
+    pub fn steer_injected(&self, steer_ids: Vec<String>) {
+        (self.emit)(AgentEventDto::SteerInjected {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            steer_ids,
+        });
+    }
+
+    pub fn steer_discarded(&self, steer_ids: Vec<String>) {
+        if steer_ids.is_empty() {
+            return;
+        }
+        (self.emit)(AgentEventDto::SteerDiscarded {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            steer_ids,
+        });
+    }
+
+    pub fn limit_reached(&self) {
+        (self.emit)(AgentEventDto::LimitReached {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+        });
+    }
+
     pub fn error(&self, message: String) {
         (self.emit)(AgentEventDto::Error {
             session_id: self.session_id.clone(),

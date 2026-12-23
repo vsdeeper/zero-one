@@ -4,6 +4,7 @@ use crate::db::manager::DbManager;
 use crate::db::paths::ResolvedPaths;
 use crate::services::agent::AgentHub;
 use crate::services::sync::SyncGate;
+use crate::services::workspace::WorkspaceService;
 
 /// 应用托管状态：数据库、HTTP 客户端与数据路径。
 /// 后续新增的有状态资源（设备句柄、任务句柄等）都挂到这里，由 Tauri 统一管理。
@@ -17,10 +18,13 @@ pub struct AppState {
     pub sync_guard: SyncGate,
     /// 内存中的 agent 会话与运行句柄
     pub agent: AgentHub,
+    /// 工作区登记，存放在独立的 agent.db
+    pub workspaces: WorkspaceService,
 }
 
 impl AppState {
     pub fn new(db: DbManager, http: Client, llm_http: Client, resolved: ResolvedPaths) -> Self {
+        let workspaces = WorkspaceService::new(resolved.clone());
         Self {
             db,
             http,
@@ -28,6 +32,7 @@ impl AppState {
             resolved,
             sync_guard: SyncGate::new(),
             agent: AgentHub::new(),
+            workspaces,
         }
     }
 }

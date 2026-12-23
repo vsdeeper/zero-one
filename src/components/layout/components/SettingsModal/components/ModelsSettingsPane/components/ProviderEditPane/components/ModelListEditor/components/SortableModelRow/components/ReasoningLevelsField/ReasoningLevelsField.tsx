@@ -5,16 +5,9 @@ import {
   resolveReasoningApiValue,
   REASONING_TIERS,
 } from '@/components/model-providers';
-import type { ProviderModel, ReasoningTier } from '@/types/provider';
+import type { ReasoningTier } from '@/types/provider';
 import styles from './ReasoningLevelsField.module.css';
-
-type ReasoningLevelsFieldProps = {
-  listName: string;
-  fieldName: number;
-  providerId?: string;
-  reasoningLevels: ProviderModel['reasoningLevels'] | undefined;
-  effortSupportedLevels?: ProviderModel['effortSupportedLevels'];
-};
+import type { ReasoningLevelsFieldProps } from './types';
 
 /** 单个模型下的推理档位 Form.List */
 export default function ReasoningLevelsField({

@@ -11,3 +11,8 @@ export type SettingsRow = {
 
 /** 设置弹窗左侧导航 */
 export type SettingsNavKey = 'general' | 'models';
+
+export type SettingsModalProps = {
+  open: boolean;
+  onClose: () => void;
+};

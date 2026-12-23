@@ -1,6 +1,6 @@
 /**
- * 从 agent-rules/*.md 生成本机 Cursor 与 Claude Code 的按路径规则（不进版本库）。
- * 源文件头只认 description、alwaysApply、paths。Cursor 的 globs 由 paths 用逗号拼出。
+ * 从 agent-rules/*.md 生成本机 Cursor 与 Claude Code 规则（不进版本库）。
+ * 源文件头只认 description、alwaysApply、paths。Cursor 路径规则只写 description，由智能体按描述决定是否载入；Claude 写入 description 供查看，加载仍只看 paths。
  *
  * 用法：node scripts/render-agent-rules.mjs [--check]
  */
@@ -47,28 +47,24 @@ export function parseRuleSource(text, filename = 'rule') {
 }
 
 /**
- * 生成 Cursor 规则。alwaysApply 为 true 时不写 globs，避免和「每次都加载」互相打架。
+ * 生成 Cursor 规则。路径规则不写 globs，避免匹配文件时把全部候选规则整份附加进上下文。
  * @param {{ description: string, alwaysApply: boolean, paths: string[], body: string }} rule
  */
 export function renderCursorRule(rule) {
-  const lines = ['---', `description: ${formatScalar(rule.description)}`];
-  if (!rule.alwaysApply) {
-    lines.push(`globs: ${rule.paths.join(',')}`);
-  }
-  lines.push(`alwaysApply: ${rule.alwaysApply}`, '---', '');
-  return `${lines.join('\n')}\n${withTrailingNewline(rule.body)}`;
+  return `---\ndescription: ${formatScalar(rule.description)}\nalwaysApply: ${rule.alwaysApply}\n---\n\n${withTrailingNewline(rule.body)}`;
 }
 
 /**
- * 生成 Claude Code 规则。alwaysApply 为 true 时不写文件头，每次会话都加载。
+ * 生成 Claude Code 规则。description 只给查看，Claude 加载时忽略；alwaysApply 为 true 时不写 paths，每次会话都加载。
  * @param {{ description: string, alwaysApply: boolean, paths: string[], body: string }} rule
  */
 export function renderClaudeRule(rule) {
+  const description = `description: ${formatScalar(rule.description)}`;
   if (rule.alwaysApply) {
-    return withTrailingNewline(rule.body);
+    return `---\n${description}\n---\n\n${withTrailingNewline(rule.body)}`;
   }
   const paths = rule.paths.map((pattern) => `  - ${JSON.stringify(pattern)}`).join('\n');
-  return `---\npaths:\n${paths}\n---\n\n${withTrailingNewline(rule.body)}`;
+  return `---\n${description}\npaths:\n${paths}\n---\n\n${withTrailingNewline(rule.body)}`;
 }
 
 /**
@@ -193,7 +189,7 @@ function unquote(value, filename) {
   return value;
 }
 
-/** 逗号拼接的 globs 不能再含空格、井号或冒号，否则 Cursor 读到的模式会变。 */
+/** 路径会写进 Claude 规则；空格、井号或冒号容易让匹配模式被截断。 */
 function assertGlobSafe(pattern, filename) {
   if (/[\s#:]/.test(pattern)) {
     throw new Error(`${filename}: 路径不能含空格、# 或冒号: ${pattern}`);

@@ -53,3 +53,17 @@ async fn fresh_file_db_is_migrated_to_supported_version() {
     );
     device.shutdown().await;
 }
+
+/// 关池后重新连接：数据在文件库里持久化，迁移重复执行不影响数据
+#[tokio::test]
+async fn data_survives_reconnect() {
+    let device = Device::new().await;
+    device.add_marker("持久化").await;
+
+    device.db.close().await.unwrap();
+    assert!(!device.db.is_connected().await);
+    device.db.connect().await.unwrap();
+
+    assert_eq!(device.marker_names().await, vec!["持久化"]);
+    device.shutdown().await;
+}

@@ -3,7 +3,9 @@ use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::dto::agent::{AgentEventDto, AgentStartRequestDto};
+use crate::dto::agent::{
+    AgentEventDto, AgentStartRequestDto, AgentSteerOutcome, AgentSteerRequestDto,
+};
 use crate::error::AppResult;
 use crate::state::AppState;
 
@@ -19,7 +21,23 @@ pub async fn agent_start(
     });
     state
         .agent
-        .start(&state.llm_http, request, None, emit)
+        .start(&state.llm_http, request, None, &state.workspaces, emit)
+        .await
+}
+
+/// 执行中插话；本轮已经结束时作为下一条普通用户消息开始新的一轮，事件经 Channel 推送
+#[tauri::command]
+pub async fn agent_steer(
+    state: State<'_, AppState>,
+    request: AgentSteerRequestDto,
+    channel: Channel<AgentEventDto>,
+) -> AppResult<AgentSteerOutcome> {
+    let emit = Arc::new(move |event| {
+        let _ = channel.send(event);
+    });
+    state
+        .agent
+        .steer(&state.llm_http, request, None, &state.workspaces, emit)
         .await
 }
 

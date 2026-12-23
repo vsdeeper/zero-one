@@ -11,4 +11,8 @@ turnId: number, input: string, providerId: string, model: string, baseUrl: strin
 /**
  * 当前模型配置的最大输出 token；空则不向上游发送
  */
-maxOutputTokens: number | null, };
+maxOutputTokens: number | null, 
+/**
+ * 本轮使用的工作区；会话绑定该工作区
+ */
+workspaceId: string, };

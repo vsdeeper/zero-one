@@ -25,9 +25,8 @@ import {
 } from './constants';
 import SyncConfirmModal from './SyncConfirmModal';
 import styles from './SyncStatusCard.module.css';
+import type { ModalDirection } from './types';
 import { formatSnapshotTime } from './utils';
-
-type ModalDirection = 'push' | 'pull';
 
 /** 工作台数据同步卡片：云盘目录配置 + 最近同步状态 + 推送/拉取，卡片内闭环 */
 export default function SyncStatusCard() {
