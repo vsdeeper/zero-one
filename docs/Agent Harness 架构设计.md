@@ -1,4 +1,4 @@
-# Agent Harness 开发文档
+# Agent Harness 架构设计
 
 本文档记录在本应用内实现**编码 agent harness** 的目标、关键决策、模块设计与里程碑。文中 Rust / TS 代码均为接口示意，落地时以实际实现为准。
 
