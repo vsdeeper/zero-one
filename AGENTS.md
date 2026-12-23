@@ -4,7 +4,7 @@
 
 ## 项目简介
 
-Zero One（zero-one）：Tauri v2 桌面应用，Rust 负责后端能力（IPC、HTTP、数据库），React 负责界面，SQLite 嵌入式存储。
+Tauri v2 桌面应用，Rust 负责后端能力（IPC、HTTP、数据库），React 负责界面，SQLite 嵌入式存储。
 
 ## 技术栈
 
