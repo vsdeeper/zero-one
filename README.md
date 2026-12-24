@@ -108,3 +108,7 @@ push/pull 串行执行，同步中退出会等待完成。细则见 [AGENTS.md](
 - 未明确要求不主动 commit / push。
 - 提交走 Conventional Commits，格式 `<type>[scope]: <中文描述>`，只写一行标题。
 - 跨 IPC 的类型只在 Rust 侧定义，TS 侧一律用 ts-rs 生成结果，避免手写漂移。
+
+## 许可证
+
+专有软件，保留所有权利。详见 [LICENSE](./LICENSE)。未经版权所有者书面许可，不得复制、修改或分发。

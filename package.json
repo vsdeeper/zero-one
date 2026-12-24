@@ -2,7 +2,7 @@
   "name": "zero-one",
   "version": "0.1.0",
   "private": true,
-  "license": "MIT",
+  "license": "UNLICENSED",
   "type": "module",
   "devEngines": {
     "packageManager": {
