@@ -1,5 +1,5 @@
 ---
-description: 优先用 antd 组件属性，勿用 Modules 硬盖已声明样式或重复表达 size/type 等；间距写自有内容层
+description: 给 antd 组件写样式、覆盖内部外观或调整间距时读取
 paths:
   - 'src/**/*.tsx'
   - 'src/**/*.module.css'

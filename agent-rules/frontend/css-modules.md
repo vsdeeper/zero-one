@@ -1,5 +1,5 @@
 ---
-description: 组件样式用 CSS Modules，仅覆盖 antd 内部样式时才用 global 选择器；组件样式由组件自己定义，不由调用方从外部控制
+description: 写组件私有样式、CSS Modules，或从外部调整组件外观时读取
 paths:
   - 'src/**/*.module.css'
   - 'src/**/*.{ts,tsx}'

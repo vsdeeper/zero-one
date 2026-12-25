@@ -1,5 +1,5 @@
 ---
-description: antd 已弃用 API 与控制台警告索引；写 antd 代码时避免旧写法，开发/测试中出现 antd Warning 须当场修掉并补进本表
+description: 写 antd 代码，或开发、测试中出现 antd 控制台警告时读取
 paths:
   - 'src/**/*.tsx'
 ---
