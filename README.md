@@ -2,6 +2,16 @@
 
 Tauri v2 + React 19 + 嵌入式 SQLite 的桌面应用。Rust 负责 IPC、HTTP 与数据库，React 负责界面。
 
+- [技术栈](#技术栈)
+- [快速开始](#快速开始)
+- [目录结构](#目录结构)
+- [应用标识](#应用标识)
+- [常用命令](#常用命令)
+- [数据同步](#数据同步)
+- [当前示例代码](#当前示例代码)
+- [约定](#约定)
+- [许可证](#许可证)
+
 ## 技术栈
 
 - **桌面框架**：Tauri v2
@@ -48,21 +58,21 @@ src-tauri/src/            Rust 后端源码
   migrations/             SQL 迁移，按序号追加
 ```
 
-分层与依赖规则见 [AGENTS.md](./AGENTS.md)。
+平台差异见 [docs/应用平台差异说明.md](docs/应用平台差异说明.md)。前端目录与分层见 [agent-rules/frontend/directory.md](agent-rules/frontend/directory.md)、[agent-rules/frontend/layering.md](agent-rules/frontend/layering.md)；后端目录与分层见 [agent-rules/project/directory.md](agent-rules/project/directory.md)、[agent-rules/project/layering.md](agent-rules/project/layering.md)。总约定见 [AGENTS.md](AGENTS.md)。
 
 ## 应用标识
 
-| 项                | 位置                                         | 当前值         |
-| ----------------- | -------------------------------------------- | -------------- |
-| 显示名            | `src-tauri/src/app_info.rs` 的 `APP_NAME`    | `Zero One`     |
-| 安装包 / 产品名   | `src-tauri/tauri.conf.json` 的 `productName` | `Zero One`     |
-| Bundle ID         | 同上 `identifier`                            | `com.zeroone`  |
-| 包名 / 可执行文件 | `package.json`、`Cargo.toml`                 | `zero-one`     |
-| Rust lib          | `Cargo.toml` 的 `[lib] name`                 | `zero_one_lib` |
+| 项                | 位置                                                                       | 当前值         |
+| ----------------- | -------------------------------------------------------------------------- | -------------- |
+| 显示名            | [src-tauri/src/app_info.rs](src-tauri/src/app_info.rs) 的 `APP_NAME`       | `Zero One`     |
+| 安装包 / 产品名   | [src-tauri/tauri.conf.json](src-tauri/tauri.conf.json) 的 `productName`    | `Zero One`     |
+| Bundle ID         | 同上 `identifier`                                                          | `com.zeroone`  |
+| 包名 / 可执行文件 | [package.json](package.json)、[src-tauri/Cargo.toml](src-tauri/Cargo.toml) | `zero-one`     |
+| Rust lib          | [src-tauri/Cargo.toml](src-tauri/Cargo.toml) 的 `[lib] name`               | `zero_one_lib` |
 
-改显示名后跑一次 `cargo test`（在 `src-tauri` 下），会重新生成 `src/constants/generated/appConstants.ts`。
+改显示名后跑一次 `cargo test`（在 `src-tauri` 下），会重新生成 [src/constants/generated/appConstants.ts](src/constants/generated/appConstants.ts)。
 
-更换图标：准备 1024×1024 透明正方形 PNG，在项目根执行 `pnpm exec tauri icon path/to/app-icon.png`，会覆盖 `src-tauri/icons/`。改完需重启 `pnpm dev`；若窗口仍是旧图标，在 `src-tauri` 下执行 `cargo clean -p zero-one` 后再启动。
+更换图标：准备 1024×1024 透明正方形 PNG，在项目根执行 `pnpm exec tauri icon path/to/app-icon.png`，会覆盖 [src-tauri/icons/](src-tauri/icons/)。改完需重启 `pnpm dev`；若窗口仍是旧图标，在 `src-tauri` 下执行 `cargo clean -p zero-one` 后再启动。
 
 ## 常用命令
 
@@ -86,21 +96,23 @@ cargo fmt --all -- --check
 cargo test               # 同时生成 ts-rs 绑定与 Rust 常量到前端
 ```
 
+覆盖率门槛见 [vitest.config.ts](vitest.config.ts)。更完整的命令见 [agent-rules/frontend/commands.md](agent-rules/frontend/commands.md)、[agent-rules/project/commands.md](agent-rules/project/commands.md)。
+
 ## 数据同步
 
 工作台「数据同步」卡片触发，经 IPC 调用 `services::sync`。只镜像本地 `data/` 与带 `.app-sync` 标记的云盘根；主库及其副档、同步管道临时文件、云盘快照与标记在镜像时跳过。`settings.json`、`sync.json`、`workspaces.json` 等本机文件不上云盘。
 
 云盘目录在卡片里选择并校验后写入 `sync.json`；空目录或已有本应用快照的目录会写入/补写 `.app-sync`，缺标记则拒绝同步。推送用 `VACUUM INTO` 导出含 WAL 已提交数据的一致快照，再镜像资源并上传为云盘 `app-YYYYMMDD-HHmmss.db`（保留最近 3 份）。拉取先把最新快照落到 `app.db.partial` 做完整性与 schema 校验，通过后备份本机为 `app.db.bak`、关池、镜像资源并替换本地库（覆盖不可撤销，需二次确认）。
 
-push/pull 串行执行，同步中退出会等待完成。细则见 [AGENTS.md](./AGENTS.md)。平台受限能力见 [docs/应用平台差异说明.md](./docs/应用平台差异说明.md)。
+push/pull 串行执行，同步中退出会等待完成。细则见 [agent-rules/project/data-sync.md](agent-rules/project/data-sync.md)。平台受限能力见 [docs/应用平台差异说明.md](docs/应用平台差异说明.md)。
 
 ## 当前示例代码
 
 以下仍为演示链路，落地真实业务时可整块替换或删除：
 
-- `src-tauri/src/http/` 与 `AppState.http`：reqwest 客户端示例，当前没有业务调用点
-- `src/components/layout/components/PlaceholderPage/`：未建设页面的占位组件
-- 工作台 `StatsRow` 的统计数字是静态演示值
+- [src-tauri/src/http/](src-tauri/src/http/) 与 `AppState.http`：reqwest 客户端示例，当前没有业务调用点
+- [src/components/layout/components/PlaceholderPage/](src/components/layout/components/PlaceholderPage/)：未建设页面的占位组件
+- 工作台 [StatsRow](src/features/overview/components/StatsRow/StatsRow.tsx) 的统计数字是静态演示值
 
 ## 约定
 
@@ -111,4 +123,4 @@ push/pull 串行执行，同步中退出会等待完成。细则见 [AGENTS.md](
 
 ## 许可证
 
-专有软件，保留所有权利。详见 [LICENSE](./LICENSE)。未经版权所有者书面许可，不得复制、修改或分发。
+专有软件，保留所有权利。详见 [LICENSE](LICENSE)。未经版权所有者书面许可，不得复制、修改或分发。
