@@ -1,5 +1,5 @@
 .body {
-  padding-block-start: 8px;
+  padding-block-start: var(--app-padding-xs);
 }
 
 .hint {
@@ -14,5 +14,5 @@
 .list {
   max-height: 360px;
   overflow-y: auto;
-  padding-inline-end: 8px;
+  padding-inline-end: var(--app-padding-xs);
 }

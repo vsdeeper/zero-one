@@ -36,7 +36,7 @@ function ToolCallCard({ part }: ToolCallCardProps) {
         {
           key: part.callId ?? part.id,
           title: (
-            <Flex component="span" align="center" gap={8}>
+            <Flex component="span" align="center" gap="var(--app-margin-xs)">
               {failed ? (
                 <Typography.Text type="danger">{name}</Typography.Text>
               ) : (

@@ -10,7 +10,7 @@
 .nav {
   flex: none;
   border-inline-end: none !important;
-  padding-block-start: 8px;
+  padding-block-start: var(--app-padding-xs);
   background: none !important;
 }
 
@@ -26,6 +26,6 @@
 }
 
 .inset {
-  padding: 16px;
-  padding-inline-end: 24px;
+  padding: var(--app-padding);
+  padding-inline-end: var(--app-padding-lg);
 }

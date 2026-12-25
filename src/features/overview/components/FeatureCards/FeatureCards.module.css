@@ -8,17 +8,17 @@
   justify-content: center;
   width: 40px;
   height: 40px;
-  margin-bottom: 12px;
-  font-size: 18px;
+  margin-bottom: var(--app-margin-sm);
+  font-size: var(--app-font-size-lg);
   color: var(--app-color-primary);
   background: var(--app-color-primary-bg);
   border-radius: 10px;
 }
 
 .title {
-  margin-bottom: 6px;
-  font-size: 15px;
-  font-weight: 600;
+  margin-bottom: var(--app-margin-xs);
+  font-size: var(--app-font-size-lg);
+  font-weight: var(--app-font-weight-strong);
   color: var(--app-color-text-base);
 }
 

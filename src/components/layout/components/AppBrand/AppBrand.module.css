@@ -1,6 +1,6 @@
 .brand {
   height: 64px;
-  padding: 16px;
+  padding: var(--app-padding);
 }
 
 /* 与应用图标同源（src-tauri/icons/128x128.png），换图标时一并替换 */
@@ -12,7 +12,7 @@
 }
 
 .name {
-  font-size: 15px;
-  font-weight: 600;
+  font-size: var(--app-font-size-lg);
+  font-weight: var(--app-font-weight-strong);
   color: var(--app-color-text-base);
 }

@@ -108,7 +108,7 @@ export default function ProviderEditPane({ editingId, onClose }: ProviderEditPan
 
           <ModelListEditor providerId={providerId} expandSignal={expandSignal} />
 
-          <Flex justify="flex-end" gap={8} className={styles.actions}>
+          <Flex justify="flex-end" gap="var(--app-margin-xs)" className={styles.actions}>
             <Button onClick={onClose} disabled={saving}>
               取消
             </Button>

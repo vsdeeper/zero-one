@@ -75,7 +75,12 @@ function SenderArea({
           void onCancel();
         }}
         footer={(_actions, { components }) => (
-          <Flex align="center" justify="space-between" gap={8} style={{ width: '100%' }}>
+          <Flex
+            align="center"
+            justify="space-between"
+            gap="var(--app-margin-xs)"
+            style={{ width: '100%' }}
+          >
             <Button
               color="default"
               variant="filled"
@@ -86,7 +91,7 @@ function SenderArea({
               // 禁用时 antd 会给按钮加上边框色，这里保持无边框，底色仍由 filled 提供
               styles={{ root: { borderColor: 'transparent' } }}
             />
-            <Flex align="center" gap={8}>
+            <Flex align="center" gap="var(--app-margin-xs)">
               <ModelCascader
                 options={cascaderOptions}
                 value={cascaderValue}

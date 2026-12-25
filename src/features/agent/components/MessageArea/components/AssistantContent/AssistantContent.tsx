@@ -35,7 +35,7 @@ function AssistantContent({
       collapsible={collapsible}
     >
       {(expanded) => (
-        <Flex vertical gap={12} style={{ width: '100%' }}>
+        <Flex vertical gap="var(--app-margin-sm)" style={{ width: '100%' }}>
           {streaming && parts.length === 0 && (
             <div>
               <span className="ant-bubble-dot" role="status" aria-label="正在等待回复">
@@ -62,7 +62,7 @@ function AssistantContent({
                     content: { marginTop: 0, paddingInlineStart: 0, borderInlineStart: 0 },
                   }}
                   title={
-                    <Flex component="span" align="center" gap={8}>
+                    <Flex component="span" align="center" gap="var(--app-margin-xs)">
                       <span>思考了</span> <DurationText {...formatThinkDuration(part, now)} />
                     </Flex>
                   }

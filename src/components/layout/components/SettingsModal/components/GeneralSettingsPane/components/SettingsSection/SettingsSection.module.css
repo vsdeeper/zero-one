@@ -12,9 +12,9 @@
 .helpIcon {
   color: var(--app-color-text-tertiary);
   cursor: help;
-  font-size: 12px;
+  font-size: var(--app-font-size-sm);
 }
 
 .title {
-  margin-block: 0 4px !important;
+  margin-block: 0 var(--app-margin-xxs) !important;
 }

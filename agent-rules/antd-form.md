@@ -31,7 +31,7 @@ const [form] = Form.useForm<FormValues>();
 不要用 `div` / `Flex` 手写标签，再用受控 state 和自己画的错误提示拼一套：
 
 ```tsx
-<Flex vertical gap={8}>
+<Flex vertical gap="var(--app-margin-xs)">
   <span>标题</span>
   <Input value={title} onChange={(event) => setTitle(event.target.value)} />
   {titleError ? <span>{titleError}</span> : null}

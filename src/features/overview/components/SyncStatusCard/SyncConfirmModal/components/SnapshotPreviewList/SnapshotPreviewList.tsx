@@ -11,7 +11,7 @@ export default function SnapshotPreviewList({ rows }: Props) {
       itemRender={(row) => {
         const tag = STATUS_TAG[row.status];
         return (
-          <Flex align="center" justify="space-between" gap={8}>
+          <Flex align="center" justify="space-between" gap="var(--app-margin-xs)">
             <Tooltip title={row.fileName}>
               <Typography.Text
                 delete={row.status === 'prune'}

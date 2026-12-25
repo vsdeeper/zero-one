@@ -5,7 +5,7 @@ import styles from './FeatureCards.module.css';
 /** 工作台特性卡片组 */
 export default function FeatureCards() {
   return (
-    <Row gutter={[16, 16]}>
+    <Row gutter={['var(--app-margin)', 'var(--app-margin)']}>
       {FEATURE_CARDS.map(({ key, title, description, Icon }) => (
         <Col key={key} xs={24} sm={12} md={8}>
           <Card className={styles.card}>

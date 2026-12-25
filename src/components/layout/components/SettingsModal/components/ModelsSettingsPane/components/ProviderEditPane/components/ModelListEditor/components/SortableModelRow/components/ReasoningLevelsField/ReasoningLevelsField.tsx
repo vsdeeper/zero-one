@@ -24,9 +24,9 @@ export default function ReasoningLevelsField({
   return (
     <Form.List name={[fieldName, 'reasoningLevels']}>
       {(levelFields, levelOps) => (
-        <Flex vertical gap={8}>
+        <Flex vertical gap="var(--app-margin-xs)">
           {levelFields.length > 0 ? (
-            <Flex gap={8} align="center" className={styles.levelHeader}>
+            <Flex gap="var(--app-margin-xs)" align="center" className={styles.levelHeader}>
               <Typography.Text type="secondary" className={styles.levelTierCol}>
                 档位
               </Typography.Text>
@@ -44,7 +44,7 @@ export default function ReasoningLevelsField({
                 ? REASONING_TIERS.filter((item) => selectableTiers.includes(item) || item === tier)
                 : selectableTiers;
             return (
-              <Flex key={levelField.key} gap={8} align="center">
+              <Flex key={levelField.key} gap="var(--app-margin-xs)" align="center">
                 <div className={styles.levelTierCol}>
                   <Form.Item
                     name={[levelField.name, 'tier']}

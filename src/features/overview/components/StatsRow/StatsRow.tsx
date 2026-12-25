@@ -7,7 +7,7 @@ export default function StatsRow() {
   return (
     <section className={styles.section}>
       <h3 className={styles.heading}>{STATS_TITLE}</h3>
-      <Row gutter={[16, 16]}>
+      <Row gutter={['var(--app-margin)', 'var(--app-margin)']}>
         {STATS_ITEMS.map(({ key, label, value, Icon }) => (
           <Col key={key} xs={24} sm={8}>
             <Card>

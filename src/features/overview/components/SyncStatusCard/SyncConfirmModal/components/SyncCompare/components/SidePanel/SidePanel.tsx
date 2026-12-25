@@ -7,8 +7,12 @@ import type { Props } from './types';
 /** 对比的一侧：标签、时间与相对时间，有改动的一侧带标记，将被覆盖时转为警告态 */
 export default function SidePanel({ label, time, tag, warning }: Props) {
   return (
-    <Flex vertical gap={4} className={`${styles.panel} ${warning ? styles.panelWarning : ''}`}>
-      <Flex align="center" justify="space-between" gap={8}>
+    <Flex
+      vertical
+      gap="var(--app-margin-xxs)"
+      className={`${styles.panel} ${warning ? styles.panelWarning : ''}`}
+    >
+      <Flex align="center" justify="space-between" gap="var(--app-margin-xs)">
         <Typography.Text type="secondary" className={styles.small}>
           {label}
         </Typography.Text>

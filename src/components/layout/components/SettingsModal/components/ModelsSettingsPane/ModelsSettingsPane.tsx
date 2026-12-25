@@ -71,7 +71,7 @@ export default function ModelsSettingsPane() {
   };
 
   return (
-    <Flex vertical gap={8}>
+    <Flex vertical gap="var(--app-margin-xs)">
       <div>
         <Typography.Title level={5} className={styles.title}>
           模型
@@ -84,16 +84,16 @@ export default function ModelsSettingsPane() {
       {editingId !== undefined ? (
         <ProviderEditPane editingId={editingId} onClose={closeEdit} />
       ) : (
-        <Flex vertical gap={12}>
+        <Flex vertical gap="var(--app-margin-sm)">
           {settings.items.map((item) => {
             const catalog = getProviderCatalogItem(item.id);
             const configured = secretMap[item.id] === true;
             return (
               <Card key={item.id} size="small" className={styles.card}>
-                <Flex align="center" justify="space-between" gap={12}>
-                  <Flex align="center" gap={10}>
+                <Flex align="center" justify="space-between" gap="var(--app-margin-sm)">
+                  <Flex align="center" gap="var(--app-margin-xs)">
                     <Typography.Text>{catalog?.label ?? item.id}</Typography.Text>
-                    <Flex align="center" gap={6}>
+                    <Flex align="center" gap="var(--app-margin-xs)">
                       <span className={configured ? styles.dotOk : styles.dotWarn} aria-hidden />
                       <Typography.Text type="secondary">
                         {configured ? '已配置 API 密钥' : '未配置 API 密钥'}

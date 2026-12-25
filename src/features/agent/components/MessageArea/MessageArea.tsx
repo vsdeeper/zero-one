@@ -13,7 +13,7 @@ function MessageArea({ messages, onSend }: MessageAreaProps) {
   return (
     <div className={styles.messageArea}>
       {empty ? (
-        <Flex vertical gap={16} className={styles.empty}>
+        <Flex vertical gap="var(--app-margin)" className={styles.empty}>
           <Welcome
             title="开始一段对话"
             description="可以询问当前工作区代码库的相关问题，助手会读取、列出和搜索工作区中的文件来回答。"

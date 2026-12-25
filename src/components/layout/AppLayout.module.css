@@ -17,7 +17,7 @@
 }
 
 .settings {
-  padding: 12px;
+  padding: var(--app-padding-sm);
 }
 
 .main {

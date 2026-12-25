@@ -98,7 +98,7 @@ export default function GeneralSettingsPane() {
   ];
 
   return (
-    <Flex vertical gap={24}>
+    <Flex vertical gap="var(--app-margin-lg)">
       <SettingsSection title="外观" rows={appearanceRows} />
       <SettingsSection title="启动与关闭" rows={startupRows} />
       <SettingsSection title="实用工具" rows={toolsRows} />

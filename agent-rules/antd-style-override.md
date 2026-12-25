@@ -59,7 +59,7 @@ antd 组件已通过 props / token 表达的外观，**不要**再用 CSS Module
 
 ```css
 .content {
-  padding-block-start: 12px;
+  padding-block-start: var(--app-padding-sm);
 }
 ```
 
@@ -79,7 +79,7 @@ antd 组件已通过 props / token 表达的外观，**不要**再用 CSS Module
 ```css
 /* ❌ */
 .body {
-  padding-block-start: 12px;
+  padding-block-start: var(--app-padding-sm);
 }
 ```
 

@@ -100,8 +100,8 @@ export default function SortableModelRow({
   };
 
   return (
-    <Flex vertical gap={16} ref={setNodeRef} style={style} className={styles.row}>
-      <Flex align="center" gap={8} className={styles.header}>
+    <Flex vertical gap="var(--app-margin)" ref={setNodeRef} style={style} className={styles.row}>
+      <Flex align="center" gap="var(--app-margin-xs)" className={styles.header}>
         {!expanded ? (
           <Button
             type="text"
@@ -148,7 +148,7 @@ export default function SortableModelRow({
 
       {/* 折叠用样式隐藏，勿卸载 Form.Item，否则 store 丢字段、标题读不到 */}
       <div className={expanded ? styles.body : styles.bodyHidden} aria-hidden={!expanded}>
-        <Row gutter={12}>
+        <Row gutter="var(--app-margin-sm)">
           <Col span={12}>
             <Form.Item
               label="模型 ID"

@@ -59,7 +59,7 @@ export default function SyncConfirmModal({
       mask={{ closable: !submitting }}
       onCancel={onCancel}
       footer={
-        <Flex justify="end" gap={8}>
+        <Flex justify="end" gap="var(--app-margin-xs)">
           <Button onClick={onCancel} disabled={submitting}>
             {CANCEL_TEXT}
           </Button>
@@ -78,7 +78,7 @@ export default function SyncConfirmModal({
         </Flex>
       }
     >
-      <Flex vertical gap={20} className={styles.content}>
+      <Flex vertical gap="var(--app-margin-md)" className={styles.content}>
         <SyncCompare
           direction={direction}
           localTime={preview?.localDbModified}
@@ -94,7 +94,7 @@ export default function SyncConfirmModal({
         ) : null}
 
         {preview && preview.remoteDirExists ? (
-          <Flex vertical gap={8}>
+          <Flex vertical gap="var(--app-margin-xs)">
             <Typography.Text type="secondary" className={styles.blockTitle}>
               {SNAPSHOT_LIST_LABEL}
             </Typography.Text>

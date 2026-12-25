@@ -1,18 +1,18 @@
 .section {
-  margin-top: 24px;
+  margin-top: var(--app-margin-lg);
 }
 
 .heading {
-  margin: 0 0 12px;
-  font-size: 16px;
-  font-weight: 600;
+  margin: 0 0 var(--app-margin-sm);
+  font-size: var(--app-font-size-heading-5);
+  font-weight: var(--app-font-weight-strong);
   color: var(--app-color-text-base);
 }
 
 .inner {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--app-margin-sm);
 }
 
 .icon {
@@ -21,19 +21,19 @@
   justify-content: center;
   width: 40px;
   height: 40px;
-  font-size: 18px;
+  font-size: var(--app-font-size-lg);
   color: var(--app-color-primary);
   background: var(--app-color-primary-bg);
   border-radius: 10px;
 }
 
 .value {
-  font-size: 20px;
-  font-weight: 600;
+  font-size: var(--app-font-size-xl);
+  font-weight: var(--app-font-weight-strong);
   color: var(--app-color-text-base);
 }
 
 .label {
-  font-size: 13px;
+  font-size: var(--app-font-size-sm);
   color: var(--app-color-text-secondary);
 }

@@ -286,7 +286,7 @@ describe('AgentPage', () => {
     expect(thinkTitle).toHaveTextContent('思考了 1秒');
     expect(thinkTitle?.closest('.ant-think')).toHaveClass(assistantContentStyles.think);
     const thinkDuration = thinkTitle?.querySelector(`.${durationTextStyles.duration}`);
-    expect(thinkDuration).toHaveClass('ant-space');
+    expect(thinkDuration).toHaveClass('ant-flex');
     expect(thinkDuration).toHaveTextContent('1秒');
     expect(screen.getByText('答复')).toBeInTheDocument();
     expect(screen.getByText('你好').closest('.ant-bubble')).toHaveClass('ant-bubble-end');
@@ -928,7 +928,7 @@ describe('AgentPage', () => {
     expect(screen.queryByText(/执行失败/)).not.toBeInTheDocument();
     expect(screen.queryByText(/执行完成/)).not.toBeInTheDocument();
     expect(screen.getByText('1.5').closest(`.${durationTextStyles.duration}`)).toHaveClass(
-      'ant-space',
+      'ant-flex',
     );
     expect(screen.getByText('1.5').closest(`.${durationTextStyles.duration}`)).toHaveTextContent(
       '1.5秒',
@@ -937,7 +937,7 @@ describe('AgentPage', () => {
       screen.getByText('1.5').closest('[class*="thought-chain-node-title"]'),
     ).toHaveTextContent('读取文件');
     expect(screen.getByText('200').closest(`.${durationTextStyles.duration}`)).toHaveClass(
-      'ant-space',
+      'ant-flex',
     );
     expect(screen.getByText('200').closest(`.${durationTextStyles.duration}`)).toHaveTextContent(
       '200毫秒',

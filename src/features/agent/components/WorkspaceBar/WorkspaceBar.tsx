@@ -18,7 +18,7 @@ export default function WorkspaceBar({
   const isDefault = selected?.kind === 'default';
 
   return (
-    <Flex align="center" gap={8} wrap className={styles.bar}>
+    <Flex align="center" gap="var(--app-margin-xs)" wrap className={styles.bar}>
       <Typography.Text type="secondary">工作区</Typography.Text>
       <Select
         allowClear

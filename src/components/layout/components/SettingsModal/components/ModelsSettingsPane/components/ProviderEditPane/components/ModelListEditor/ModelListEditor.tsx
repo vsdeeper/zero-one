@@ -55,7 +55,7 @@ export default function ModelListEditor({
         };
 
         return (
-          <Flex vertical gap={12}>
+          <Flex vertical gap="var(--app-margin-sm)">
             <DndContext
               id="provider-model-list"
               sensors={sensors}

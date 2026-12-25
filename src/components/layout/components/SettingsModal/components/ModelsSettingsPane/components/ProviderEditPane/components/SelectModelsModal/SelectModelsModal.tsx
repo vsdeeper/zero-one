@@ -59,7 +59,7 @@ export default function SelectModelsModal({
       open={open}
       onCancel={onCancel}
       footer={
-        <Flex justify="flex-end" gap={8}>
+        <Flex justify="flex-end" gap="var(--app-margin-xs)">
           <Button onClick={onCancel}>取消</Button>
           <Button type="primary" onClick={() => onConfirm(selected)}>
             更新列表
@@ -68,11 +68,11 @@ export default function SelectModelsModal({
       }
       destroyOnHidden
     >
-      <Flex vertical gap={12} className={styles.body}>
+      <Flex vertical gap="var(--app-margin-sm)" className={styles.body}>
         <Typography.Paragraph type="secondary" className={styles.hint}>
           以下是模型供应商的可用模型，勾选的模型即为模型列表。
         </Typography.Paragraph>
-        <Flex align="center" gap={12}>
+        <Flex align="center" gap="var(--app-margin-sm)">
           <Input
             allowClear
             placeholder="搜索模型"
@@ -90,7 +90,7 @@ export default function SelectModelsModal({
             onChange={(values) => setSelected(values as string[])}
             style={{ width: '100%' }}
           >
-            <Flex vertical gap={8}>
+            <Flex vertical gap="var(--app-margin-xs)">
               {filtered.map((model) => (
                 <Checkbox key={model.id} value={model.id}>
                   {model.id}

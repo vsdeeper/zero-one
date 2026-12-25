@@ -5,8 +5,8 @@
 
 .delete {
   position: absolute;
-  inset-block-start: 12px;
-  inset-inline-end: 16px;
+  inset-block-start: var(--app-padding-sm);
+  inset-inline-end: var(--app-padding);
   z-index: 1;
   line-height: 1;
 }
@@ -16,9 +16,9 @@
 }
 
 .modelsHeader {
-  margin-block: 8px 12px;
+  margin-block: var(--app-margin-xs) var(--app-margin-sm);
 }
 
 .actions {
-  margin-block-start: 16px;
+  margin-block-start: var(--app-margin);
 }

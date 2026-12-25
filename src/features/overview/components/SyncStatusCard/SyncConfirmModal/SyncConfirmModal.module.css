@@ -1,6 +1,6 @@
-/* 叠加 antd 标题下 8px、底栏上 12px 后，上下都与区块间距一致为 20px */
+/* 叠加 antd 标题下、底栏上的间距后，上下都与区块间距 --app-padding-md 一致 */
 .content {
-  padding-block: 12px 8px;
+  padding-block: var(--app-padding-sm) var(--app-padding-xs);
 }
 
 .blockTitle {
@@ -8,7 +8,7 @@
 }
 
 .loading {
-  padding: 24px 0;
+  padding: var(--app-padding-lg) 0;
 }
 
 .confirmWrap {

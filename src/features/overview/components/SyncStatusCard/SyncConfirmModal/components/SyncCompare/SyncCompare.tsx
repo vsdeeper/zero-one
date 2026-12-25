@@ -24,7 +24,7 @@ export default function SyncCompare({
   const tag = changes.local && changes.remote ? CHANGED_TAG : NEWER_TAG;
 
   return (
-    <Flex gap={12}>
+    <Flex gap="var(--app-margin-sm)">
       <SidePanel
         label={LOCAL_DB_TIME_LABEL}
         time={localTime}

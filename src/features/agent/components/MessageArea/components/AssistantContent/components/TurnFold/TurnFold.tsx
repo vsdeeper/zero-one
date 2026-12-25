@@ -26,7 +26,7 @@ export default function TurnFold({
   );
 
   return (
-    <Flex vertical gap={12} className={styles.fold}>
+    <Flex vertical gap="var(--app-margin-sm)" className={styles.fold}>
       {collapsible ? (
         <button
           type="button"
@@ -37,7 +37,7 @@ export default function TurnFold({
             setExpanded((current) => !current);
           }}
         >
-          <Flex align="center" gap={4}>
+          <Flex align="center" gap="var(--app-margin-xxs)">
             <span>{label}</span>
             <DownOutlined aria-hidden rotate={expanded ? 0 : -90} />
           </Flex>

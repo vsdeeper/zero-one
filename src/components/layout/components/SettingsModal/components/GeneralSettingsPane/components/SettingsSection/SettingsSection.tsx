@@ -6,7 +6,7 @@ import type { SettingsSectionProps } from './types';
 /** 设置分组：标题 + 描边卡片内的「标签 / 控件」列表 */
 export default function SettingsSection({ title, rows }: SettingsSectionProps) {
   return (
-    <Flex vertical gap={12}>
+    <Flex vertical gap="var(--app-margin-sm)">
       <Typography.Title level={5} className={styles.title}>
         {title}
       </Typography.Title>
@@ -15,8 +15,8 @@ export default function SettingsSection({ title, rows }: SettingsSectionProps) {
         rowKey={(row) => row.key}
         rowHoverable={false}
         itemRender={(row) => (
-          <Flex align="center" justify="space-between" gap={12}>
-            <Flex align="center" gap={6}>
+          <Flex align="center" justify="space-between" gap="var(--app-margin-sm)">
+            <Flex align="center" gap="var(--app-margin-xs)">
               <Typography.Text>{row.label}</Typography.Text>
               {row.tooltip ? (
                 <Tooltip title={row.tooltip}>

@@ -11,7 +11,7 @@ paths:
 需要把子元素按行或列排列、控制对齐与间距时，优先复用 antd 布局组件。能做 flex 容器的地方用 `Flex`，能直接表达的用 `Space`、`Row` / `Col`、`Layout`，不要先在 CSS Modules 里手写一套 `display: flex`。
 
 ```tsx
-<Flex align="center" justify="space-between" gap={8}>
+<Flex align="center" justify="space-between" gap="var(--app-margin-xs)">
   <Typography.Text strong>标题</Typography.Text>
   <Button>操作</Button>
 </Flex>
@@ -30,6 +30,6 @@ paths:
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--app-margin-xs);
 }
 ```

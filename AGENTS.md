@@ -123,6 +123,7 @@ src-tauri/src/            Rust 后端源码
 | `antd-table.md`          | `src/**/*.tsx`                             | middle 尺寸、link 行操作                                                                                                                          |
 | `modal-actions.md`       | `src/**/*.tsx`                             | 弹窗按钮纯文字                                                                                                                                    |
 | `css-modules.md`         | `src/**/*.module.css`、`src/**/*.{ts,tsx}` | CSS Modules 引用方式、组件样式由组件自己定义且不由调用方从外部控制、按场景用已有变量不写死数值、`:global` 覆盖边界                                |
+| `design-tokens.md`       | `src/**/*.css`、`src/**/*.{ts,tsx}`        | 编码时颜色、间距、字号、字重、圆角等尽量用主题或全局变量，没有精确档就靠到最近已有档                                                              |
 | `scrollbar.md`           | `src/**/*.css`、`src/**/*.{ts,tsx}`        | 自定义滚动条集中写在全局样式；Chromium 须先 unset `scrollbar-width`/`scrollbar-color`，并去掉 Windows 箭头；Shadow DOM 内滚动要单独注入同一套规则 |
 
 - 上表之外的目录（`src-tauri/**`、`scripts/**` 等）没有路径规则，直接回落到本文件的通用约定。
