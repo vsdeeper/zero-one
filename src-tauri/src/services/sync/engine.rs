@@ -11,10 +11,14 @@ use crate::db::paths::{
 };
 use crate::dto::sync::{SyncDataDto, SyncDirection};
 use crate::error::{AppError, AppResult};
+use crate::services::agent::AgentHub;
+use crate::services::workspace::WorkspaceService;
 
 use super::config::has_marker;
 use super::data::SyncData;
 use super::{blocking, mirror, preview, snapshot};
+
+const AGENT_BUSY_PULL_MESSAGE: &str = "有对话正在运行，请等待结束后再拉取";
 
 /// 推送：本地数据 → 云盘新快照，返回更新后的同步数据
 pub async fn push(manager: &DbManager, paths: &ResolvedPaths) -> AppResult<SyncDataDto> {
@@ -31,30 +35,96 @@ pub async fn push(manager: &DbManager, paths: &ResolvedPaths) -> AppResult<SyncD
     }
 }
 
+/// 拉取换库标记：离开作用域时清掉，避免失败路径一直挡住重连
+struct SwapGuard<'a> {
+    manager: &'a DbManager,
+}
+
+impl Drop for SwapGuard<'_> {
+    fn drop(&mut self) {
+        self.manager.end_swap();
+    }
+}
+
+/// 有对话正在运行时拒绝拉取
+async fn reject_if_agent_busy(agent: &AgentHub) -> AppResult<()> {
+    if agent.is_busy().await {
+        return Err(AppError::InvalidArgument(AGENT_BUSY_PULL_MESSAGE.into()));
+    }
+    Ok(())
+}
+
 /// 拉取：云盘最新快照 → 本地库，返回更新后的同步数据
-pub async fn pull(manager: &DbManager, paths: &ResolvedPaths) -> AppResult<SyncDataDto> {
-    let result = run_pull(manager, paths).await;
-    // 连接池可能已被关闭，无论成败都确保重连
+pub async fn pull(
+    manager: &DbManager,
+    paths: &ResolvedPaths,
+    workspaces: &WorkspaceService,
+    agent: &AgentHub,
+) -> AppResult<SyncDataDto> {
+    manager.begin_swap();
+    let _swap = SwapGuard { manager };
+    reject_if_agent_busy(agent).await?;
+    // 等正在进行的工作区读写结束，再关池换库，避免写入落到即将被替换的旧库
+    let _workspace_lock = workspaces.lock_exclusive().await;
+    let result = run_pull(manager, paths, agent).await;
+    let backup = paths.data_dir.join(DB_BACKUP_FILE_NAME);
+    // 连接池可能已被关闭；换库窗口内只能走专用重连，普通 connect 会被拒绝
     if !manager.is_connected().await {
-        if let Err(err) = manager.connect().await {
+        if let Err(err) = manager.connect_during_swap().await {
+            if result.is_ok() {
+                // 主库已替换，就绪标记仍为 true 时后续 list 会跳过默认工作区补登记
+                workspaces.invalidate_default_ready().await;
+                return fail(
+                    paths,
+                    SyncDirection::Pull,
+                    pull_error(format!("拉取后数据库重连失败: {err}"), &backup),
+                );
+            }
             tracing::warn!("同步后数据库重连失败: {err}");
         }
     }
     match result {
         Ok((snapshot_name, schema_version)) => {
-            // 重连可能改写文件头，基准须在重连之后读取
-            let local_modified = settle_local_modified(manager, paths).await;
-            persist(paths, |data| {
-                data.record_success(
+            match finish_pull(manager, paths, workspaces, snapshot_name, schema_version).await {
+                Ok(dto) => Ok(dto),
+                Err(err) => fail(
+                    paths,
                     SyncDirection::Pull,
-                    snapshot_name,
-                    schema_version,
-                    local_modified,
-                )
-            })
+                    pull_error(format!("拉取后收尾失败: {err}"), &backup),
+                ),
+            }
+        }
+        Err(AppError::InvalidArgument(message)) if message == AGENT_BUSY_PULL_MESSAGE => {
+            Err(AppError::InvalidArgument(message))
         }
         Err(err) => fail(paths, SyncDirection::Pull, err),
     }
+}
+
+/// 换库成功后补齐默认工作区、合并 WAL 并写入成功状态
+async fn finish_pull(
+    manager: &DbManager,
+    paths: &ResolvedPaths,
+    workspaces: &WorkspaceService,
+    snapshot_name: String,
+    schema_version: Option<u32>,
+) -> AppResult<SyncDataDto> {
+    // 补登记可能改写主库，基准须在默认工作区就绪之后读取
+    workspaces.reset_after_pull().await?;
+    manager.checkpoint().await?;
+    let local_modified = paths
+        .target
+        .file_path()
+        .and_then(preview::local_data_mtime)
+        .map(DateTime::<Utc>::from);
+    persist(paths, |data| {
+        data.record_success(
+            SyncDirection::Pull,
+            snapshot_name,
+            schema_version,
+            local_modified,
+        )
+    })
 }
 
 /// 合并 WAL 后读取本地库修改时间，作为同步基准。
@@ -125,10 +195,14 @@ fn upload(data_dir: &Path, remote_dir: &Path, local_snapshot: &Path) -> AppResul
 }
 
 /// 拉取编排：失败时清理本地 `.partial`，本地库保持原样或可从备份回滚
-async fn run_pull(manager: &DbManager, paths: &ResolvedPaths) -> AppResult<(String, Option<u32>)> {
+async fn run_pull(
+    manager: &DbManager,
+    paths: &ResolvedPaths,
+    agent: &AgentHub,
+) -> AppResult<(String, Option<u32>)> {
     let local_db = local_db_path(paths)?.to_path_buf();
     let partial = partial_path(&local_db);
-    let result = replace_from_remote(manager, paths, &local_db, &partial).await;
+    let result = replace_from_remote(manager, paths, agent, &local_db, &partial).await;
     if result.is_err() {
         let _ = fs::remove_file(&partial);
     }
@@ -139,6 +213,7 @@ async fn run_pull(manager: &DbManager, paths: &ResolvedPaths) -> AppResult<(Stri
 async fn replace_from_remote(
     manager: &DbManager,
     paths: &ResolvedPaths,
+    agent: &AgentHub,
     local_db: &Path,
     partial: &Path,
 ) -> AppResult<(String, Option<u32>)> {
@@ -151,9 +226,15 @@ async fn replace_from_remote(
     // 校验在关池之前完成，不合格的快照不会动到本地库
     let schema_version = verify_snapshot(partial).await?;
 
+    // 下载期间可能新开了对话，关池前再拦一次，本地库保持不动
+    reject_if_agent_busy(agent).await?;
+
     // 换库不可逆，先留一份本机备份作为回滚点
     let backup = paths.data_dir.join(DB_BACKUP_FILE_NAME);
     backup_local(manager, local_db, &backup).await?;
+
+    // 备份期间仍可能启动对话
+    reject_if_agent_busy(agent).await?;
 
     // 释放本地库占用，后续镜像与替换才能在 Windows 上成功
     manager.close().await?;
@@ -331,7 +412,7 @@ mod tests {
     use sqlx::{ConnectOptions, Connection};
 
     use super::*;
-    use crate::db::paths::{DbTarget, DB_FILE_NAME};
+    use crate::db::paths::{resolve_paths, DB_FILE_NAME};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
@@ -341,31 +422,31 @@ mod tests {
         dir
     }
 
-    /// 构造应用数据根 + data/ 可同步工作区与带标记的云盘目录，并把云盘目录写进 sync.json
-    fn build_paths(app_dir: &Path, remote: &Path) -> ResolvedPaths {
-        let data_dir = app_dir.join(crate::db::paths::SYNCABLE_DIR_NAME);
-        fs::create_dir_all(&data_dir).unwrap();
-        let sync_path = app_dir.join("sync.json");
+    /// 构造应用数据根 + 用户数据根下的 data/ 与带标记的云盘目录，并把云盘目录写进 sync.json
+    fn build_paths(root: &Path, remote: &Path) -> ResolvedPaths {
+        let app_dir = root.join("app");
+        let user_dir = root.join("user");
+        fs::create_dir_all(&app_dir).unwrap();
+        let paths = resolve_paths(&app_dir, &user_dir).unwrap();
         SyncData::new(remote.to_string_lossy().to_string())
-            .save(&sync_path)
+            .save(&paths.sync_path)
             .unwrap();
         if remote.is_dir() {
             fs::write(remote.join(SYNC_MARKER_FILE_NAME), b"").unwrap();
         }
-        ResolvedPaths {
-            app_dir: app_dir.to_path_buf(),
-            data_dir: data_dir.clone(),
-            target: DbTarget::File(data_dir.join(DB_FILE_NAME)),
-            sync_path,
-            agent_db_path: app_dir.join("agent.db"),
-            default_workspace_dir: app_dir.join("workspaces").join("default"),
-        }
+        paths
     }
 
     async fn connected(paths: &ResolvedPaths) -> DbManager {
         let manager = DbManager::new(paths.target.clone());
         manager.connect().await.unwrap();
         manager
+    }
+
+    async fn pull_idle(manager: &DbManager, paths: &ResolvedPaths) -> AppResult<SyncDataDto> {
+        let workspaces = WorkspaceService::new(manager.clone(), paths.clone());
+        let agent = AgentHub::new();
+        pull(manager, paths, &workspaces, &agent).await
     }
 
     async fn cleanup(manager: DbManager, base: PathBuf, remote: PathBuf) {
@@ -497,17 +578,100 @@ mod tests {
         // 本机在推送后继续改动，拉取应恢复成云盘版本
         fs::write(paths.data_dir.join("note.txt"), b"v2").unwrap();
 
-        let dto = pull(&manager, &paths).await.unwrap();
+        let dto = pull_idle(&manager, &paths).await.unwrap();
 
         let preview = preview::preview(&paths).unwrap();
         assert_eq!(preview.local_changed, Some(false));
         assert_eq!(preview.remote_changed, Some(false));
+        let workspaces = WorkspaceService::new(manager.clone(), paths.clone());
+        let list = workspaces.list().await.unwrap();
+        assert_eq!(list[0].id, "default");
+        let preview = preview::preview(&paths).unwrap();
+        assert_eq!(preview.local_changed, Some(false));
         let local_db = paths.data_dir.join(DB_FILE_NAME);
         assert_eq!(fs::read(paths.data_dir.join("note.txt")).unwrap(), b"v1");
         assert!(paths.data_dir.join(DB_BACKUP_FILE_NAME).exists());
         assert!(!partial_path(&local_db).exists());
         assert_eq!(dto.schema_version, Some(supported_schema_version()));
         assert!(manager.is_connected().await);
+
+        cleanup(manager, base, remote).await;
+    }
+
+    /// 主库已替换后补登记失败：须把失败写入 sync.json，并保留换库前备份
+    #[tokio::test]
+    async fn pull_persists_failure_when_reset_after_replace_fails() {
+        let base = temp_dir("pull-reset-fail");
+        let remote = temp_dir("pull-reset-fail-remote");
+        let paths = build_paths(&base, &remote);
+        let manager = connected(&paths).await;
+        push(&manager, &paths).await.unwrap();
+
+        if let Some(parent) = paths.default_workspace_dir.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let _ = fs::remove_dir_all(&paths.default_workspace_dir);
+        fs::write(&paths.default_workspace_dir, b"blocked").unwrap();
+
+        let err = pull_idle(&manager, &paths).await.unwrap_err();
+        assert!(
+            err.to_string().contains("备份") || err.to_string().contains("app.db.bak"),
+            "错误应带备份路径: {err}"
+        );
+        assert!(paths.data_dir.join(DB_BACKUP_FILE_NAME).exists());
+        let data = SyncData::load(&paths.sync_path);
+        assert_eq!(
+            data.last_status,
+            Some(crate::dto::sync::SyncResultKind::Failed)
+        );
+        assert_eq!(data.last_direction, Some(SyncDirection::Pull));
+        assert!(data.error_message.is_some());
+        assert!(manager.is_connected().await);
+
+        let _ = fs::remove_file(&paths.default_workspace_dir);
+        cleanup(manager, base, remote).await;
+    }
+
+    /// 主库已替换但重连失败：须清掉默认工作区就绪标记，后续列表才能补登记
+    #[tokio::test]
+    async fn pull_reconnect_failure_invalidates_default_ready() {
+        let base = temp_dir("pull-reconnect-fail");
+        let remote = temp_dir("pull-reconnect-fail-remote");
+        let paths = build_paths(&base, &remote);
+        let manager = connected(&paths).await;
+        let workspaces = WorkspaceService::new(manager.clone(), paths.clone());
+        workspaces.list().await.unwrap();
+
+        let pool = manager.get_pool().await.unwrap();
+        sqlx::query("DELETE FROM workspaces")
+            .execute(&pool)
+            .await
+            .unwrap();
+        push(&manager, &paths).await.unwrap();
+
+        manager.fail_next_connect_during_swap();
+        let agent = AgentHub::new();
+        let err = pull(&manager, &paths, &workspaces, &agent)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("重连失败"),
+            "应报告换库后重连失败: {err}"
+        );
+        assert!(
+            err.to_string().contains("备份") || err.to_string().contains("app.db.bak"),
+            "错误应带备份路径: {err}"
+        );
+        assert!(!manager.is_connected().await);
+        let data = SyncData::load(&paths.sync_path);
+        assert_eq!(
+            data.last_status,
+            Some(crate::dto::sync::SyncResultKind::Failed)
+        );
+
+        manager.connect().await.unwrap();
+        let list = workspaces.list().await.unwrap();
+        assert_eq!(list[0].id, "default");
 
         cleanup(manager, base, remote).await;
     }
@@ -524,7 +688,7 @@ mod tests {
         let gate = crate::services::sync::SyncGate::new();
         let (pushed, pulled) = tokio::join!(
             gate.run(push(&manager, &paths)),
-            gate.run(pull(&manager, &paths)),
+            gate.run(pull_idle(&manager, &paths)),
         );
 
         pushed.unwrap();
@@ -547,7 +711,7 @@ mod tests {
         let future = i64::from(supported_schema_version()) + 1;
         write_snapshot_with_version(&remote.join("app-20990101-0000.db"), future).await;
 
-        let err = pull(&manager, &paths).await.unwrap_err();
+        let err = pull_idle(&manager, &paths).await.unwrap_err();
         assert!(err.to_string().contains("更高版本"));
         assert!(!paths.data_dir.join(DB_BACKUP_FILE_NAME).exists());
         assert!(!partial_path(&paths.data_dir.join(DB_FILE_NAME)).exists());
@@ -564,7 +728,7 @@ mod tests {
         let manager = connected(&paths).await;
         fs::write(remote.join("app-20990101-0000.db"), b"not a database").unwrap();
 
-        let err = pull(&manager, &paths).await.unwrap_err();
+        let err = pull_idle(&manager, &paths).await.unwrap_err();
 
         assert!(err.to_string().contains("无法读取"));
         assert!(!paths.data_dir.join(DB_BACKUP_FILE_NAME).exists());
@@ -581,7 +745,7 @@ mod tests {
         let manager = connected(&paths).await;
         fs::write(remote.join(DB_FILE_NAME), b"fake").unwrap();
 
-        let err = pull(&manager, &paths).await.unwrap_err();
+        let err = pull_idle(&manager, &paths).await.unwrap_err();
         assert!(err.to_string().contains("没有任何快照"));
 
         cleanup(manager, base, remote).await;

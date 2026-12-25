@@ -87,7 +87,7 @@ describe('use-sync-actions', () => {
       expect(invalidate).toHaveBeenCalledWith();
     });
 
-    it('拉取失败时只重拉同步数据，不动其他查询', async () => {
+    it('拉取失败时失效全部查询（主库可能已被替换）', async () => {
       pullSync.mockRejectedValue(new Error('pull failed'));
       const { invalidate, result } = setup(usePullSync);
 
@@ -96,7 +96,7 @@ describe('use-sync-actions', () => {
       });
 
       expect(invalidate).toHaveBeenCalledTimes(1);
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: syncDataQueryKey });
+      expect(invalidate).toHaveBeenCalledWith();
     });
   });
 });

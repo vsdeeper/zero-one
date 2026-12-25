@@ -28,6 +28,8 @@ struct Session {
     steer: SteerQueue,
     /// 当前正在跑的轮次；空闲为 None
     active_turn: Option<u32>,
+    /// 已开始启动、尚未登记 active_turn；拉取据此视为忙碌
+    starting: bool,
     /// 已登记过的最大轮次；用于丢掉本轮结束后的迟到取消
     last_turn: u32,
     /// 最近一次被取消的轮次；该轮晚到的运行中插话不再开新一轮
@@ -49,6 +51,7 @@ fn empty_session() -> Session {
         cancel: None,
         steer: new_queue(),
         active_turn: None,
+        starting: false,
         last_turn: 0,
         last_cancelled_turn: 0,
         pending_cancel_turn: None,
@@ -155,6 +158,37 @@ impl AgentHub {
         }
     }
 
+    /// 是否有会话正在跑一轮；拉取换库前用来拒绝打断运行中的循环
+    pub async fn is_busy(&self) -> bool {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .values()
+            .any(|session| session.active_turn.is_some() || session.starting)
+    }
+
+    /// 启动登记前先标忙碌，避免与拉取关池抢窗口
+    async fn begin_starting(&self, session_id: &str) -> AppResult<()> {
+        let mut sessions = self.sessions.lock().await;
+        let session = sessions
+            .entry(session_id.to_string())
+            .or_insert_with(empty_session);
+        if session.cancel.is_some() || session.starting {
+            return Err(AppError::InvalidArgument("当前会话已有任务在运行".into()));
+        }
+        session.starting = true;
+        Ok(())
+    }
+
+    /// 启动尚未登记成功时清掉忙碌标记
+    async fn end_starting(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(session) = sessions.get_mut(session_id) {
+            if session.cancel.is_none() {
+                session.starting = false;
+            }
+        }
+    }
+
     /// 启动在登记前失败时，丢弃早于登记到达的插话并通知前端未生效
     async fn discard_pending_steers(
         &self,
@@ -196,6 +230,7 @@ impl AgentHub {
                 session.failed_start_turn = turn_id;
                 session.cancel = None;
                 session.active_turn = None;
+                session.starting = false;
                 session.runtime = None;
             }
             pending
@@ -388,10 +423,20 @@ impl AgentHub {
                 .await;
             return Err(AppError::InvalidArgument("模型不能为空".into()));
         }
+        self.begin_starting(&session_id).await?;
+        if workspaces.is_replacing() {
+            self.end_starting(&session_id).await;
+            self.discard_pending_steers(&session_id, turn_id, &emit)
+                .await;
+            return Err(AppError::Sync(
+                crate::db::manager::SWAP_IN_PROGRESS_MESSAGE.to_string(),
+            ));
+        }
         let workspace_root: PathBuf =
             match workspaces.require_available(&request.workspace_id).await {
                 Ok(root) => root,
                 Err(err) => {
+                    self.end_starting(&session_id).await;
                     self.remember_unstarted_user_message(&session_id, input)
                         .await;
                     self.discard_pending_steers(&session_id, turn_id, &emit)
@@ -409,6 +454,7 @@ impl AgentHub {
                 .entry(session_id.clone())
                 .or_insert_with(empty_session);
             if session.cancel.is_some() {
+                session.starting = false;
                 return Err(AppError::InvalidArgument("当前会话已有任务在运行".into()));
             }
             // 插话开新一轮时请求仍带着已结束的旧轮次，必须换成新轮次，迟到取消才不会误伤
@@ -416,6 +462,7 @@ impl AgentHub {
                 turn_id = session.last_turn + 1;
             }
             if turn_id < session.last_turn {
+                session.starting = false;
                 return Err(AppError::InvalidArgument("轮次已过期".into()));
             }
             // 目标轮次不是本轮的暂存插话不会进入本轮，标记为未生效
@@ -431,6 +478,7 @@ impl AgentHub {
             EventSink::main(session_id.clone(), emit.clone()).steer_discarded(stale);
             session.cancel = Some(cancel.clone());
             session.active_turn = Some(turn_id);
+            session.starting = false;
             session.last_turn = turn_id;
             if session.pending_cancel_turn == Some(turn_id) {
                 cancel.cancel();
@@ -517,6 +565,7 @@ impl AgentHub {
             if let Some(session) = sessions.get_mut(&session_id) {
                 session.cancel = None;
                 session.active_turn = None;
+                session.starting = false;
                 session.runtime = None;
                 match &result {
                     Ok(outcome) => {
@@ -581,21 +630,31 @@ mod tests {
 
     struct TestWorkspace {
         _dir: tempfile::TempDir,
+        user_dir: PathBuf,
         service: WorkspaceService,
         id: String,
+    }
+
+    fn open_test_workspaces(root: &std::path::Path) -> WorkspaceService {
+        let app_dir = root.join("app");
+        let user_dir = root.join("user");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let paths = crate::db::paths::resolve_paths(&app_dir, &user_dir).unwrap();
+        WorkspaceService::new(
+            crate::db::manager::DbManager::new(paths.target.clone()),
+            paths,
+        )
     }
 
     fn test_workspace() -> &'static TestWorkspace {
         static WORKSPACE: OnceLock<TestWorkspace> = OnceLock::new();
         WORKSPACE.get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
-            let service =
-                WorkspaceService::new(crate::db::paths::resolve_paths(dir.path()).unwrap());
+            let service = open_test_workspaces(dir.path());
             let id = std::thread::spawn({
                 let dir_path = dir.path().to_path_buf();
                 move || {
-                    let service =
-                        WorkspaceService::new(crate::db::paths::resolve_paths(&dir_path).unwrap());
+                    let service = open_test_workspaces(&dir_path);
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -606,6 +665,7 @@ mod tests {
             .join()
             .unwrap();
             TestWorkspace {
+                user_dir: dir.path().join("user"),
                 _dir: dir,
                 service,
                 id,
@@ -743,6 +803,48 @@ mod tests {
         assert!(
             matches!(err, AppError::InvalidArgument(ref msg) if msg.contains("已有任务在运行"))
         );
+        assert!(hub.is_busy().await);
+    }
+
+    #[tokio::test]
+    async fn idle_hub_is_not_busy() {
+        let hub = AgentHub::new();
+        assert!(!hub.is_busy().await);
+    }
+
+    #[tokio::test]
+    async fn rejects_start_while_pulling() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = open_test_workspaces(dir.path());
+        workspaces.list().await.unwrap();
+        let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
+        workspaces.db().begin_swap();
+
+        let hub = AgentHub::new();
+        let err = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    session_id: "s1".into(),
+                    turn_id: 1,
+                    input: "hi".into(),
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some("http://127.0.0.1:1".into()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                    workspace_id,
+                },
+                Some("sk-test"),
+                &workspaces,
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("正在拉取"));
+        assert!(!hub.is_busy().await);
+        workspaces.db().end_swap();
     }
 
     fn s1_id() -> String {
@@ -1370,11 +1472,7 @@ mod tests {
     }
 
     fn default_workspace_root() -> PathBuf {
-        test_workspace()
-            ._dir
-            .path()
-            .join("workspaces")
-            .join("default")
+        test_workspace().user_dir.join("workspaces").join("default")
     }
 
     #[tokio::test]
@@ -1385,8 +1483,7 @@ mod tests {
         let moved_dir = projects.path().join("moved-project");
         std::fs::create_dir(&first_dir).unwrap();
         std::fs::create_dir(&moved_dir).unwrap();
-        let workspaces =
-            WorkspaceService::new(crate::db::paths::resolve_paths(app.path()).unwrap());
+        let workspaces = open_test_workspaces(app.path());
         let default_id = workspaces.list().await.unwrap()[0].id.clone();
         let project = workspaces.add(first_dir.to_str().unwrap()).await.unwrap();
 

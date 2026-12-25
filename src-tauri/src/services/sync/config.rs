@@ -18,7 +18,7 @@ pub(super) fn get_data(paths: &ResolvedPaths) -> AppResult<SyncDataDto> {
 
 /// 更新云盘同步目录：校验通过并确保目录带同步标记后落盘
 pub(super) fn set_remote_dir(paths: &ResolvedPaths, raw: &str) -> AppResult<SyncDataDto> {
-    let dir = validate_remote_dir(raw, &paths.app_dir)?;
+    let dir = validate_remote_dir(raw, &paths.app_dir, &paths.user_dir)?;
     ensure_marker(&dir)?;
     let mut data = SyncData::load(&paths.sync_path);
     data.set_remote_dir(raw.trim().to_string());
@@ -31,9 +31,9 @@ pub(super) fn has_marker(dir: &Path) -> bool {
     fs::symlink_metadata(dir.join(SYNC_MARKER_FILE_NAME)).is_ok()
 }
 
-/// 校验云盘目录：必填、绝对路径、非磁盘根目录、与应用数据根互不包含、目录必须真实存在。
+/// 校验云盘目录：必填、绝对路径、非磁盘根目录、与应用数据根及用户数据根互不包含、目录必须真实存在。
 /// 镜像会删除目标侧多余条目，任一方向的包含关系都会误删数据。
-fn validate_remote_dir(raw: &str, app_dir: &Path) -> AppResult<PathBuf> {
+fn validate_remote_dir(raw: &str, app_dir: &Path, user_dir: &Path) -> AppResult<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidArgument("请选择云盘同步地址".to_string()));
@@ -49,22 +49,28 @@ fn validate_remote_dir(raw: &str, app_dir: &Path) -> AppResult<PathBuf> {
             "不能选择磁盘根目录，请在云盘中新建一个专用文件夹".to_string(),
         ));
     }
-    if is_within(&path, app_dir) {
-        return Err(AppError::InvalidArgument(
-            "同步地址不能放在应用数据目录内".to_string(),
-        ));
-    }
-    if is_within(app_dir, &path) {
-        return Err(AppError::InvalidArgument(
-            "同步地址不能是应用数据目录的上级目录".to_string(),
-        ));
-    }
+    reject_overlap(&path, app_dir, "应用数据目录")?;
+    reject_overlap(&path, user_dir, "用户数据目录")?;
     if !path.is_dir() {
         return Err(AppError::InvalidArgument(
             "云盘目录不存在，请重新选择".to_string(),
         ));
     }
     Ok(path)
+}
+
+fn reject_overlap(remote: &Path, data_root: &Path, label: &str) -> AppResult<()> {
+    if is_within(remote, data_root) {
+        return Err(AppError::InvalidArgument(format!(
+            "同步地址不能放在{label}内"
+        )));
+    }
+    if is_within(data_root, remote) {
+        return Err(AppError::InvalidArgument(format!(
+            "同步地址不能是{label}的上级目录"
+        )));
+    }
+    Ok(())
 }
 
 /// 已带标记的目录直接复用（换电脑后指向已有同步目录）；未带标记时，
@@ -102,7 +108,7 @@ fn is_within(child: &Path, parent: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::paths::{DbTarget, DB_FILE_NAME, SYNCABLE_DIR_NAME, SYNC_FILE_NAME};
+    use crate::db::paths::resolve_paths;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
@@ -112,58 +118,72 @@ mod tests {
         dir
     }
 
-    fn paths_for(app_dir: &Path) -> ResolvedPaths {
-        let data_dir = app_dir.join(SYNCABLE_DIR_NAME);
-        fs::create_dir_all(&data_dir).unwrap();
-        ResolvedPaths {
-            app_dir: app_dir.to_path_buf(),
-            data_dir: data_dir.clone(),
-            target: DbTarget::File(data_dir.join(DB_FILE_NAME)),
-            sync_path: app_dir.join(SYNC_FILE_NAME),
-            agent_db_path: app_dir.join("agent.db"),
-            default_workspace_dir: app_dir.join("workspaces").join("default"),
-        }
+    fn paths_for(root: &Path) -> ResolvedPaths {
+        let app_dir = root.join("app");
+        let user_dir = root.join("user");
+        fs::create_dir_all(&app_dir).unwrap();
+        resolve_paths(&app_dir, &user_dir).unwrap()
     }
 
     #[test]
     fn rejects_empty_remote_dir() {
         let dir = std::env::temp_dir();
-        let err = validate_remote_dir("   ", &dir).unwrap_err();
+        let user = dir.join("user-data-placeholder");
+        let err = validate_remote_dir("   ", &dir, &user).unwrap_err();
         assert!(matches!(err, AppError::InvalidArgument(_)));
     }
 
     #[test]
     fn rejects_relative_remote_dir() {
         let dir = std::env::temp_dir();
-        assert!(validate_remote_dir("remote", &dir).is_err());
+        let user = dir.join("user-data-placeholder");
+        assert!(validate_remote_dir("remote", &dir, &user).is_err());
     }
 
     #[test]
     fn rejects_root_dir() {
         let data = temp_dir("root-data");
+        let user = temp_dir("root-user");
         let root = data.ancestors().last().unwrap().to_path_buf();
-        let err = validate_remote_dir(&root.to_string_lossy(), &data).unwrap_err();
+        let err = validate_remote_dir(&root.to_string_lossy(), &data, &user).unwrap_err();
         assert!(err.to_string().contains("根目录"));
         fs::remove_dir_all(&data).unwrap();
+        fs::remove_dir_all(&user).unwrap();
     }
 
     #[test]
     fn rejects_remote_dir_inside_app_dir() {
         let base = temp_dir("inside");
+        let user = temp_dir("inside-user");
         let nested = base.join("remote");
         fs::create_dir_all(&nested).unwrap();
-        assert!(validate_remote_dir(&nested.to_string_lossy(), &base).is_err());
+        assert!(validate_remote_dir(&nested.to_string_lossy(), &base, &user).is_err());
         fs::remove_dir_all(&base).unwrap();
+        fs::remove_dir_all(&user).unwrap();
     }
 
     #[test]
     fn rejects_ancestor_of_app_dir() {
         let base = temp_dir("ancestor");
         let app = base.join("app");
+        let user = temp_dir("ancestor-user");
         fs::create_dir_all(&app).unwrap();
-        let err = validate_remote_dir(&base.to_string_lossy(), &app).unwrap_err();
+        let err = validate_remote_dir(&base.to_string_lossy(), &app, &user).unwrap_err();
         assert!(err.to_string().contains("上级目录"));
         fs::remove_dir_all(&base).unwrap();
+        fs::remove_dir_all(&user).unwrap();
+    }
+
+    #[test]
+    fn rejects_remote_dir_inside_user_dir() {
+        let app = temp_dir("user-inside-app");
+        let user = temp_dir("user-inside");
+        let nested = user.join("remote");
+        fs::create_dir_all(&nested).unwrap();
+        let err = validate_remote_dir(&nested.to_string_lossy(), &app, &user).unwrap_err();
+        assert!(err.to_string().contains("用户数据目录"));
+        fs::remove_dir_all(&app).unwrap();
+        fs::remove_dir_all(&user).unwrap();
     }
 
     #[test]

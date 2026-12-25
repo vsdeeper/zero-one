@@ -85,7 +85,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::db::paths::{DbTarget, DB_FILE_NAME, SYNCABLE_DIR_NAME};
+    use crate::db::paths::{resolve_paths, DB_FILE_NAME};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =
@@ -96,21 +96,15 @@ mod tests {
     }
 
     /// 写一份指向 remote 的 sync.json，并构造路径集合
-    fn build(app_dir: &Path, remote: &Path) -> ResolvedPaths {
-        let data_dir = app_dir.join(SYNCABLE_DIR_NAME);
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let sync_path = app_dir.join("sync.json");
+    fn build(root: &Path, remote: &Path) -> ResolvedPaths {
+        let app_dir = root.join("app");
+        let user_dir = root.join("user");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let paths = resolve_paths(&app_dir, &user_dir).unwrap();
         SyncData::new(remote.to_string_lossy().to_string())
-            .save(&sync_path)
+            .save(&paths.sync_path)
             .unwrap();
-        ResolvedPaths {
-            app_dir: app_dir.to_path_buf(),
-            data_dir: data_dir.clone(),
-            target: DbTarget::File(data_dir.join(DB_FILE_NAME)),
-            sync_path,
-            agent_db_path: app_dir.join("agent.db"),
-            default_workspace_dir: app_dir.join("workspaces").join("default"),
-        }
+        paths
     }
 
     #[test]

@@ -21,7 +21,7 @@ export function usePushSync() {
   });
 }
 
-/** 从云盘拉取覆盖本机：成功后同步数据更新，并刷新其他全部查询（数据库已整体替换） */
+/** 从云盘拉取覆盖本机：无论成败都刷新全部查询。失败时主库也可能已被替换 */
 export function usePullSync() {
   const client = useQueryClient();
   return useMutation({
@@ -30,6 +30,6 @@ export function usePullSync() {
       client.setQueryData(syncDataQueryKey, data);
       await client.invalidateQueries();
     },
-    onError: () => client.invalidateQueries({ queryKey: syncDataQueryKey }),
+    onError: () => client.invalidateQueries(),
   });
 }

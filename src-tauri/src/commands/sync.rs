@@ -34,7 +34,12 @@ pub async fn sync_push(state: State<'_, AppState>) -> AppResult<SyncDataDto> {
 pub async fn sync_pull(state: State<'_, AppState>) -> AppResult<SyncDataDto> {
     state
         .sync_guard
-        .run(sync::pull(&state.db, &state.resolved))
+        .run(sync::pull(
+            &state.db,
+            &state.resolved,
+            &state.workspaces,
+            &state.agent,
+        ))
         .await
 }
 

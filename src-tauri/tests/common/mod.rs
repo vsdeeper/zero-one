@@ -1,13 +1,15 @@
-//! 集成测试公共辅助：每台“设备”拥有独立的临时应用目录与文件库。
+//! 集成测试公共辅助：每台“设备”拥有独立的临时应用目录、用户数据目录与文件库。
 //! 集成测试只能看到库的公开 API，`DbTarget::Memory` 仅限单元测试，因此统一用文件库。
 // 每个测试文件是独立 crate，只会用到其中一部分辅助
 #![allow(dead_code)]
+
+use std::fs;
 
 use tempfile::TempDir;
 use zero_one_lib::db::manager::DbManager;
 use zero_one_lib::db::paths::{resolve_paths, ResolvedPaths};
 
-/// 一台模拟设备：临时应用数据根 + 已迁移的文件库
+/// 一台模拟设备：临时应用数据根 + 用户数据根 + 已迁移的文件库
 pub struct Device {
     // 持有目录所有权，Device 释放时才清理
     _root: TempDir,
@@ -18,7 +20,10 @@ pub struct Device {
 impl Device {
     pub async fn new() -> Self {
         let root = TempDir::new().expect("创建临时应用目录失败");
-        let paths = resolve_paths(root.path()).expect("解析应用路径失败");
+        let app_dir = root.path().join("app");
+        let user_dir = root.path().join("user");
+        fs::create_dir_all(&app_dir).expect("创建临时应用数据根失败");
+        let paths = resolve_paths(&app_dir, &user_dir).expect("解析应用路径失败");
         let db = DbManager::new(paths.target.clone());
         db.connect().await.expect("建库与迁移失败");
         Self {

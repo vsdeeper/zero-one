@@ -1,6 +1,6 @@
 import { act, renderHook, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createWrapper } from '@tests/render';
+import { createTestQueryClient, createWrapper } from '@tests/render';
 import type { WorkspaceDto } from '@/lib/api';
 
 const { listWorkspaces, removeWorkspace } = vi.hoisted(() => ({
@@ -68,5 +68,33 @@ describe('useWorkspaces', () => {
     expect(result.current.selectedId).toBe('project');
     expect(result.current.workspaces.map((item) => item.id)).toEqual(['default', 'project']);
     expect(await screen.findByText('列表失败')).toBeInTheDocument();
+  });
+
+  it('拉取失效查询后重新拉取工作区列表', async () => {
+    const client = createTestQueryClient();
+    const onSelect = vi.fn();
+    const { result } = renderHook(() => useWorkspaces(onSelect), {
+      wrapper: createWrapper(client),
+    });
+    await waitFor(() => {
+      expect(result.current.selectedId).toBe('default');
+    });
+    expect(listWorkspaces).toHaveBeenCalledTimes(1);
+
+    const pulled: WorkspaceDto = {
+      ...defaultWorkspace,
+      rootPath: 'C:\\Users\\me\\.zeroone\\workspaces\\default',
+    };
+    listWorkspaces.mockResolvedValue([pulled]);
+    await act(async () => {
+      await client.invalidateQueries();
+    });
+
+    await waitFor(() => {
+      expect(listWorkspaces).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(result.current.workspaces[0]?.rootPath).toBe(pulled.rootPath);
+    });
   });
 });

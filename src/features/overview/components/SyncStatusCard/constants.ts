@@ -35,11 +35,11 @@ export const PULL_TARGET_TAG = '将恢复';
 /** 弹窗标题问号：一句话说明操作影响 */
 export const PUSH_HINT = `同步本机数据到云盘并新增快照，云盘保留最近 ${SNAPSHOT_KEEP} 份；本机数据不会改动`;
 export const PULL_HINT =
-  '用云盘最新快照替换本机数据，本机多出的文件会被删除；替换前自动备份本机数据库';
+  '用云盘最新快照替换本机数据，本机多出的文件会被删除；工作区登记也在库中，会被一并覆盖；替换前自动备份本机数据库';
 
 /** 提示与警告 */
 export const PUSH_REMOTE_NEWER_HINT = '上次同步后其他设备推送过新快照，推送前请确认不需要先拉取';
-export const PULL_LOCAL_NEWER_HINT = '上次同步后本机数据有改动，拉取会覆盖这些改动';
+export const PULL_LOCAL_NEWER_HINT = '上次同步后本机数据有改动，拉取会覆盖这些改动（含工作区登记）';
 export const PUSH_DIVERGED_HINT =
   '上次同步后本机与云盘都有改动，推送会以本机为准，不会合并云盘的改动';
 export const PULL_DIVERGED_HINT = '上次同步后本机与云盘都有改动，拉取会以云盘为准，覆盖本机的改动';

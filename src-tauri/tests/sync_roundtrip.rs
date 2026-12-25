@@ -6,7 +6,10 @@ use common::Device;
 use tempfile::TempDir;
 use zero_one_lib::db::paths::{DB_BACKUP_FILE_NAME, SYNC_MARKER_FILE_NAME};
 use zero_one_lib::dto::sync::{SyncDirection, SyncResultKind};
+use zero_one_lib::dto::workspace::WorkspaceKind;
+use zero_one_lib::services::agent::AgentHub;
 use zero_one_lib::services::sync::{self, SyncGate};
+use zero_one_lib::services::workspace::WorkspaceService;
 
 /// 两台设备经同一个云盘目录往返同步：A 推送 → B 拉取 → B 推送 → A 拉取。
 /// 只走公开 API，覆盖路径解析、迁移建库与同步编排（含换库时关池与重连）。
@@ -40,8 +43,15 @@ async fn two_devices_sync_through_shared_remote() {
     sync::set_remote_dir(&device_b.paths, remote_str.clone())
         .await
         .unwrap();
+    let workspaces_b = WorkspaceService::new(device_b.db.clone(), device_b.paths.clone());
+    let agent_b = AgentHub::new();
     let pulled = gate
-        .run(sync::pull(&device_b.db, &device_b.paths))
+        .run(sync::pull(
+            &device_b.db,
+            &device_b.paths,
+            &workspaces_b,
+            &agent_b,
+        ))
         .await
         .unwrap();
     assert_eq!(pulled.last_direction, Some(SyncDirection::Pull));
@@ -49,6 +59,10 @@ async fn two_devices_sync_through_shared_remote() {
     assert_eq!(device_b.marker_names().await, vec!["alpha", "beta"]);
     assert!(device_b.paths.data_dir.join(DB_BACKUP_FILE_NAME).exists());
     assert!(device_b.db.is_connected().await, "拉取后应已重连");
+    let list = workspaces_b.list().await.unwrap();
+    assert_eq!(list[0].kind, WorkspaceKind::Default);
+    assert_eq!(list[0].id, "default");
+    assert!(list[0].available);
 
     // B：新增数据并推送，A 应能看到云盘出现了别的最新快照
     device_b.add_marker("gamma").await;
@@ -60,9 +74,18 @@ async fn two_devices_sync_through_shared_remote() {
     assert!(preview.snapshots.len() >= 2);
 
     // A：拉取后拿到 B 的新数据，且同步基准被刷新
-    gate.run(sync::pull(&device_a.db, &device_a.paths))
-        .await
-        .unwrap();
+    let workspaces_a = WorkspaceService::new(device_a.db.clone(), device_a.paths.clone());
+    let agent_a = AgentHub::new();
+    gate.run(sync::pull(
+        &device_a.db,
+        &device_a.paths,
+        &workspaces_a,
+        &agent_a,
+    ))
+    .await
+    .unwrap();
+    let preview = sync::preview(&device_a.paths).await.unwrap();
+    assert_eq!(preview.local_changed, Some(false));
     assert_eq!(
         device_a.marker_names().await,
         vec!["alpha", "beta", "gamma"]
@@ -88,7 +111,11 @@ async fn pull_without_snapshot_leaves_local_data_untouched() {
         .await
         .unwrap();
 
-    let err = sync::pull(&device.db, &device.paths).await.unwrap_err();
+    let workspaces = WorkspaceService::new(device.db.clone(), device.paths.clone());
+    let agent = AgentHub::new();
+    let err = sync::pull(&device.db, &device.paths, &workspaces, &agent)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("没有任何快照"));
 
     assert_eq!(device.marker_names().await, vec!["keep-me"]);
@@ -100,5 +127,18 @@ async fn pull_without_snapshot_leaves_local_data_untouched() {
 
     // 目录内容也不应被改动
     assert_eq!(fs::read_dir(remote.path()).unwrap().count(), 1);
+    device.shutdown().await;
+}
+
+/// 云盘目录不能落在用户数据根内
+#[tokio::test]
+async fn remote_dir_cannot_be_inside_user_data_root() {
+    let device = Device::new().await;
+    let nested = device.paths.user_dir.join("cloud");
+    fs::create_dir_all(&nested).unwrap();
+    let err = sync::set_remote_dir(&device.paths, nested.to_string_lossy().into_owned())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("用户数据目录"));
     device.shutdown().await;
 }

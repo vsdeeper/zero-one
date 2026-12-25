@@ -7,7 +7,7 @@ Tauri v2 + React 19 + 嵌入式 SQLite 的桌面应用。Rust 负责 IPC、HTTP 
 - **桌面框架**：Tauri v2
 - **前端**：React 19 + TypeScript + Vite 8 + Ant Design 6 + TanStack Query 5
 - **后端**：Rust 2021，sqlx（运行时查询）、reqwest（rustls）、tauri-plugin-store、ts-rs
-- **数据库**：嵌入式 SQLite（WAL），默认在应用数据目录，无需外部服务
+- **数据库**：嵌入式 SQLite（WAL），默认在用户数据根 `.zeroone` 下的 `data/`，无需外部服务
 - **工程质量**：Oxlint + Prettier + husky + lint-staged + commitlint + GitHub Actions
 
 ## 快速开始
@@ -77,7 +77,7 @@ pnpm test                # 前端测试
 pnpm test:coverage       # 覆盖率（门槛见 vitest.config.ts）
 
 # 数据库：嵌入式 SQLite，无需启动服务
-# 主库默认在应用数据根下的 data/app.db；sync.json 在应用数据根（与 settings.json 同级）
+# 主库默认在用户数据根 .zeroone/data/app.db；settings.json、sync.json、workspaces.json 在应用数据根
 
 # Rust（在 src-tauri 下）
 cargo check
@@ -88,7 +88,7 @@ cargo test               # 同时生成 ts-rs 绑定与 Rust 常量到前端
 
 ## 数据同步
 
-工作台「数据同步」卡片触发，经 IPC 调用 `services::sync`。只镜像本地 `data/` 与带 `.app-sync` 标记的云盘根；主库及其副档、同步管道临时文件、云盘快照与标记在镜像时跳过。`settings.json`、`sync.json` 等本机文件不上云盘。
+工作台「数据同步」卡片触发，经 IPC 调用 `services::sync`。只镜像本地 `data/` 与带 `.app-sync` 标记的云盘根；主库及其副档、同步管道临时文件、云盘快照与标记在镜像时跳过。`settings.json`、`sync.json`、`workspaces.json` 等本机文件不上云盘。
 
 云盘目录在卡片里选择并校验后写入 `sync.json`；空目录或已有本应用快照的目录会写入/补写 `.app-sync`，缺标记则拒绝同步。推送用 `VACUUM INTO` 导出含 WAL 已提交数据的一致快照，再镜像资源并上传为云盘 `app-YYYYMMDD-HHmmss.db`（保留最近 3 份）。拉取先把最新快照落到 `app.db.partial` 做完整性与 schema 校验，通过后备份本机为 `app.db.bak`、关池、镜像资源并替换本地库（覆盖不可撤销，需二次确认）。
 

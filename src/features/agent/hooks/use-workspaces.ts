@@ -1,20 +1,31 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { App } from 'antd';
 import { open } from '@tauri-apps/plugin-dialog';
+import { useQuery } from '@tanstack/react-query';
 import {
   addWorkspace,
   listWorkspaces,
   relocateWorkspace,
   removeWorkspace,
   toErrorMessage,
-  type WorkspaceDto,
 } from '@/lib/api';
+
+/** 工作区列表查询键；拉取替换数据库后由全局失效带上刷新 */
+export const workspacesQueryKey = ['workspaces'] as const;
 
 /** 聊天页的工作区列表与选择；默认选中默认工作区 */
 export function useWorkspaces(onSelect: (id: string | undefined) => void) {
   const { message } = App.useApp();
-  const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
   const [selectedId, setSelectedId] = useState<string>();
+  const query = useQuery({
+    queryKey: workspacesQueryKey,
+    queryFn: listWorkspaces,
+  });
+  const workspaces = query.data ?? [];
+  const shownError = useRef<unknown>(null);
+  const fallbackId = workspaces.find((item) => item.kind === 'default')?.id ?? workspaces[0]?.id;
+  const currentId =
+    selectedId && workspaces.some((item) => item.id === selectedId) ? selectedId : fallbackId;
 
   const choose = useCallback(
     (id: string | undefined) => {
@@ -24,33 +35,21 @@ export function useWorkspaces(onSelect: (id: string | undefined) => void) {
     [onSelect],
   );
 
-  const reload = useCallback(async () => {
-    try {
-      const list = await listWorkspaces();
-      setWorkspaces(list);
-      return list;
-    } catch (error) {
-      message.error(toErrorMessage(error));
-      return null;
-    }
-  }, [message]);
+  useEffect(() => {
+    if (!query.error || shownError.current === query.error) return;
+    shownError.current = query.error;
+    message.error(toErrorMessage(query.error));
+  }, [message, query.error]);
 
   useEffect(() => {
-    let active = true;
-    void listWorkspaces()
-      .then((list) => {
-        if (!active) return;
-        setWorkspaces(list);
-        const initial = list.find((item) => item.kind === 'default') ?? list[0];
-        choose(initial?.id);
-      })
-      .catch((error: unknown) => {
-        if (active) message.error(toErrorMessage(error));
-      });
-    return () => {
-      active = false;
-    };
-  }, [choose, message]);
+    onSelect(currentId);
+  }, [currentId, onSelect]);
+
+  const reload = useCallback(async () => {
+    const result = await query.refetch();
+    if (result.error) return null;
+    return result.data ?? null;
+  }, [query]);
 
   const pickDirectory = async (title: string): Promise<string | undefined> => {
     try {
@@ -92,7 +91,7 @@ export function useWorkspaces(onSelect: (id: string | undefined) => void) {
       await removeWorkspace(id);
       const list = await reload();
       if (!list) return;
-      if (selectedId === id) {
+      if (currentId === id) {
         const fallback = list.find((item) => item.kind === 'default') ?? list[0];
         choose(fallback?.id);
       }
@@ -101,7 +100,16 @@ export function useWorkspaces(onSelect: (id: string | undefined) => void) {
     }
   };
 
-  const selected = workspaces.find((item) => item.id === selectedId);
+  const selected = workspaces.find((item) => item.id === currentId);
 
-  return { workspaces, selectedId, selected, choose, add, relocate, remove, reload };
+  return {
+    workspaces,
+    selectedId: currentId,
+    selected,
+    choose,
+    add,
+    relocate,
+    remove,
+    reload,
+  };
 }

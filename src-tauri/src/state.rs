@@ -18,13 +18,13 @@ pub struct AppState {
     pub sync_guard: SyncGate,
     /// 内存中的 agent 会话与运行句柄
     pub agent: AgentHub,
-    /// 工作区登记，存放在独立的 agent.db
+    /// 工作区登记，存放在主库；本机路径在 workspaces.json
     pub workspaces: WorkspaceService,
 }
 
 impl AppState {
     pub fn new(db: DbManager, http: Client, llm_http: Client, resolved: ResolvedPaths) -> Self {
-        let workspaces = WorkspaceService::new(resolved.clone());
+        let workspaces = WorkspaceService::new(db.clone(), resolved.clone());
         Self {
             db,
             http,

@@ -1,37 +1,47 @@
 //! 工作区登记：路径规范化、去重、包含关系校验、可用性与默认工作区。
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::db::agent::{
-    delete_workspace, get_workspace, insert_workspace, list_workspaces, touch_workspace,
-    update_workspace_path, AgentDb, WorkspaceRow,
-};
+use crate::db::manager::DbManager;
 use crate::db::paths::ResolvedPaths;
+use crate::db::workspaces::{
+    delete_workspace, get_workspace, insert_workspace, list_workspaces, touch_workspace,
+    update_workspace_name, WorkspaceRow,
+};
 use crate::dto::workspace::{WorkspaceDto, WorkspaceKind};
 use crate::error::{AppError, AppResult};
 
 pub const DEFAULT_WORKSPACE_NAME: &str = "默认工作区";
+pub const DEFAULT_WORKSPACE_ID: &str = "default";
 const KIND_DEFAULT: &str = "default";
 const KIND_USER: &str = "user";
 
-/// 工作区服务：登记写入 agent.db，变更串行执行以免并发登记绕过包含关系校验
+/// 用户工作区 id 到本机路径的映射，只由本服务写入
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct WorkspacePathMap {
+    #[serde(default)]
+    paths: HashMap<String, String>,
+}
+
+/// 工作区服务：登记写入主库，本机路径写入 workspaces.json，变更串行执行以免并发登记绕过包含关系校验
 pub struct WorkspaceService {
-    db: AgentDb,
+    db: DbManager,
     paths: ResolvedPaths,
     guard: Mutex<()>,
     default_ready: Mutex<bool>,
 }
 
 impl WorkspaceService {
-    pub fn new(paths: ResolvedPaths) -> Self {
-        let target = crate::db::paths::DbTarget::File(paths.agent_db_path.clone());
+    pub fn new(db: DbManager, paths: ResolvedPaths) -> Self {
         Self {
-            db: AgentDb::new(target),
+            db,
             paths,
             guard: Mutex::new(()),
             default_ready: Mutex::new(false),
@@ -39,18 +49,51 @@ impl WorkspaceService {
     }
 
     #[cfg(test)]
-    pub fn db(&self) -> &AgentDb {
+    pub fn db(&self) -> &DbManager {
         &self.db
     }
 
     async fn pool(&self) -> AppResult<crate::db::DbPool> {
-        let pool = self.db.get_pool().await?;
+        let pool = self.db.get_pool_or_connect().await?;
         let mut ready = self.default_ready.lock().await;
         if !*ready {
             self.ensure_default(&pool).await?;
             *ready = true;
         }
         Ok(pool)
+    }
+
+    /// 拉取换库期间拒绝会碰库的工作区操作
+    fn reject_if_swapping(&self) -> AppResult<()> {
+        if self.db.is_swapping() {
+            return Err(AppError::Sync(
+                crate::db::manager::SWAP_IN_PROGRESS_MESSAGE.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 是否正在拉取换库；对话启动用来拒绝新的一轮
+    pub fn is_replacing(&self) -> bool {
+        self.db.is_swapping()
+    }
+
+    /// 拉取换库后重新确保默认工作区登记与目录。
+    /// 调用方须已持有工作区锁，避免与列表/登记交错
+    pub async fn reset_after_pull(&self) -> AppResult<()> {
+        self.invalidate_default_ready().await;
+        self.pool().await?;
+        Ok(())
+    }
+
+    /// 主库已替换但尚未补登记时清掉就绪标记，下次连库会重新确保默认工作区
+    pub async fn invalidate_default_ready(&self) {
+        *self.default_ready.lock().await = false;
+    }
+
+    /// 拉取换库期间独占工作区操作，等正在进行的列表与登记结束后再关池
+    pub async fn lock_exclusive(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.guard.lock().await
     }
 
     /// 默认工作区目录由应用托管；登记在而目录丢失时重建空目录
@@ -75,14 +118,12 @@ impl WorkspaceService {
             return Ok(());
         }
         self.restore_default_dir()?;
-        let root = normalize_existing_dir(&self.paths.default_workspace_dir)?;
         let now = now_string();
         insert_workspace(
             pool,
             &WorkspaceRow {
-                id: Uuid::new_v4().to_string(),
+                id: DEFAULT_WORKSPACE_ID.to_string(),
                 name: DEFAULT_WORKSPACE_NAME.to_string(),
-                root_path: path_to_string(&root),
                 kind: KIND_DEFAULT.to_string(),
                 settings: "{}".to_string(),
                 created_at: now.clone(),
@@ -93,39 +134,110 @@ impl WorkspaceService {
         Ok(())
     }
 
+    /// 读取本机路径映射。文件不存在视为空映射；读失败或 JSON 不合法返回错误，避免随后写回空文件
+    fn load_paths(&self) -> AppResult<WorkspacePathMap> {
+        let path = &self.paths.workspaces_path;
+        match fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|err| {
+                AppError::Config(format!("workspaces.json 解析失败，已保留原文件: {err}"))
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok(WorkspacePathMap::default())
+            }
+            Err(err) => Err(AppError::Config(format!(
+                "读取 {} 失败: {err}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn save_paths(&self, map: &WorkspacePathMap) -> AppResult<()> {
+        let raw = serde_json::to_string_pretty(map)
+            .map_err(|err| AppError::Config(format!("序列化 workspaces.json 失败: {err}")))?;
+        if let Some(parent) = self.paths.workspaces_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                AppError::Config(format!("创建应用数据目录 {} 失败: {err}", parent.display()))
+            })?;
+        }
+        let tmp = self.paths.workspaces_path.with_extension("json.tmp");
+        fs::write(&tmp, raw)
+            .map_err(|err| AppError::Config(format!("写入 workspaces.json 临时文件失败: {err}")))?;
+        if let Err(err) = fs::rename(&tmp, &self.paths.workspaces_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(AppError::Config(format!(
+                "写入 {} 失败: {err}",
+                self.paths.workspaces_path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn mapped_root(&self, row: &WorkspaceRow, map: &WorkspacePathMap) -> Option<PathBuf> {
+        if row.kind == KIND_DEFAULT {
+            return Some(self.paths.default_workspace_dir.clone());
+        }
+        map.paths.get(&row.id).map(PathBuf::from)
+    }
+
+    fn local_roots(
+        &self,
+        rows: &[WorkspaceRow],
+        map: &WorkspacePathMap,
+    ) -> Vec<(String, String, PathBuf)> {
+        rows.iter()
+            .filter_map(|row| {
+                self.mapped_root(row, map)
+                    .map(|root| (row.id.clone(), row.name.clone(), root))
+            })
+            .collect()
+    }
+
     /// 列出工作区，并按根目录当前是否存在标记可用性
     pub async fn list(&self) -> AppResult<Vec<WorkspaceDto>> {
+        self.reject_if_swapping()?;
         let _guard = self.guard.lock().await;
+        self.reject_if_swapping()?;
         let pool = self.pool().await?;
         self.restore_default_dir()?;
         let rows = list_workspaces(&pool).await?;
-        Ok(rows.iter().map(to_dto).collect())
+        let map = self.load_paths()?;
+        Ok(rows.iter().map(|row| self.to_dto(row, &map)).collect())
     }
 
     /// 登记项目目录
     pub async fn add(&self, root_path: &str) -> AppResult<WorkspaceDto> {
+        self.reject_if_swapping()?;
         let _guard = self.guard.lock().await;
+        self.reject_if_swapping()?;
         let pool = self.pool().await?;
         let root = self.validate_candidate(root_path)?;
         let rows = list_workspaces(&pool).await?;
-        check_conflicts(&root, &rows, None)?;
+        let mut map = self.load_paths()?;
+        self.check_conflicts(&root, &rows, &map, None)?;
         let now = now_string();
         let row = WorkspaceRow {
             id: Uuid::new_v4().to_string(),
             name: directory_name(&root),
-            root_path: path_to_string(&root),
             kind: KIND_USER.to_string(),
             settings: "{}".to_string(),
             created_at: now.clone(),
             last_opened_at: now,
         };
+        self.reject_if_swapping()?;
         insert_workspace(&pool, &row).await?;
-        Ok(to_dto(&row))
+        map.paths.insert(row.id.clone(), path_to_string(&root));
+        if let Err(err) = self.save_paths(&map) {
+            let _ = delete_workspace(&pool, &row.id).await;
+            return Err(err);
+        }
+        Ok(self.to_dto(&row, &map))
     }
 
     /// 移除登记，不删除项目文件夹
     pub async fn remove(&self, id: &str) -> AppResult<()> {
+        self.reject_if_swapping()?;
         let _guard = self.guard.lock().await;
+        self.reject_if_swapping()?;
         let pool = self.pool().await?;
         let row = get_workspace(&pool, id.trim())
             .await?
@@ -133,13 +245,23 @@ impl WorkspaceService {
         if row.kind == KIND_DEFAULT {
             return Err(AppError::InvalidArgument("默认工作区不可移除".into()));
         }
+        let mut map = self.load_paths()?;
+        self.reject_if_swapping()?;
         delete_workspace(&pool, &row.id).await?;
+        if map.paths.remove(&row.id).is_some() {
+            if let Err(err) = self.save_paths(&map) {
+                let _ = insert_workspace(&pool, &row).await;
+                return Err(err);
+            }
+        }
         Ok(())
     }
 
     /// 重新指定路径，登记 id 保留
     pub async fn relocate(&self, id: &str, root_path: &str) -> AppResult<WorkspaceDto> {
+        self.reject_if_swapping()?;
         let _guard = self.guard.lock().await;
+        self.reject_if_swapping()?;
         let pool = self.pool().await?;
         let row = get_workspace(&pool, id.trim())
             .await?
@@ -151,19 +273,29 @@ impl WorkspaceService {
         }
         let root = self.validate_candidate(root_path)?;
         let rows = list_workspaces(&pool).await?;
-        check_conflicts(&root, &rows, Some(&row.id))?;
+        let mut map = self.load_paths()?;
+        self.check_conflicts(&root, &rows, &map, Some(&row.id))?;
         let name = directory_name(&root);
-        let stored = path_to_string(&root);
-        update_workspace_path(&pool, &row.id, &name, &stored).await?;
+        self.reject_if_swapping()?;
+        update_workspace_name(&pool, &row.id, &name).await?;
+        map.paths.insert(row.id.clone(), path_to_string(&root));
+        if let Err(err) = self.save_paths(&map) {
+            let _ = update_workspace_name(&pool, &row.id, &row.name).await;
+            return Err(err);
+        }
         let updated = get_workspace(&pool, &row.id)
             .await?
             .ok_or_else(|| AppError::InvalidArgument("工作区不存在".into()))?;
-        Ok(to_dto(&updated))
+        Ok(self.to_dto(&updated, &map))
     }
 
     /// 启动 agent 前确认工作区存在且根目录可用，返回规范化根目录
     pub async fn require_available(&self, id: &str) -> AppResult<PathBuf> {
+        self.reject_if_swapping()?;
+        let _guard = self.guard.lock().await;
+        self.reject_if_swapping()?;
         let pool = self.pool().await?;
+        let map = self.load_paths()?;
         let id = id.trim();
         if id.is_empty() {
             return Err(AppError::InvalidArgument("工作区 id 不能为空".into()));
@@ -174,7 +306,12 @@ impl WorkspaceService {
         if row.kind == KIND_DEFAULT {
             self.restore_default_dir()?;
         }
-        let root = PathBuf::from(&row.root_path);
+        let Some(root) = self.mapped_root(&row, &map) else {
+            return Err(AppError::InvalidArgument(format!(
+                "工作区 {} 不可用，尚未指定本机路径，请重新指定路径",
+                row.name
+            )));
+        };
         if !root.is_dir() {
             return Err(AppError::InvalidArgument(format!(
                 "工作区 {} 不可用，目录已被移动或删除，请重新指定路径",
@@ -195,22 +332,27 @@ impl WorkspaceService {
         if !requested.is_absolute() {
             return Err(AppError::InvalidArgument("工作区路径必须是绝对路径".into()));
         }
+        self.reject_if_swapping()?;
+        let _guard = self.guard.lock().await;
+        self.reject_if_swapping()?;
         let pool = self.pool().await?;
         self.restore_default_dir()?;
         let rows = list_workspaces(&pool).await?;
+        let map = self.load_paths()?;
         let requested = normalize_for_compare(&requested);
         let Some(row) = rows.iter().find(|row| {
-            paths_equal(
-                &requested,
-                &normalize_for_compare(Path::new(&row.root_path)),
-            )
+            self.mapped_root(row, &map)
+                .map(|root| paths_equal(&requested, &normalize_for_compare(&root)))
+                .unwrap_or(false)
         }) else {
             return Err(AppError::InvalidArgument("工作区不存在".into()));
         };
         if row.kind == KIND_DEFAULT {
             self.restore_default_dir()?;
         }
-        let root = PathBuf::from(&row.root_path);
+        let root = self
+            .mapped_root(row, &map)
+            .ok_or_else(|| AppError::InvalidArgument("工作区不存在".into()))?;
         if !root.is_dir() {
             return Err(AppError::InvalidArgument(format!(
                 "工作区 {} 不可用，目录已被移动或删除，请重新指定路径",
@@ -247,7 +389,60 @@ impl WorkspaceService {
                 "不能登记应用数据目录本身或其子目录".into(),
             ));
         }
+        let user_dir = normalize_for_compare(&self.paths.user_dir);
+        if is_same_or_within(&root, &user_dir) {
+            return Err(AppError::InvalidArgument(
+                "不能登记用户数据目录本身或其子目录".into(),
+            ));
+        }
         Ok(root)
+    }
+
+    fn check_conflicts(
+        &self,
+        root: &Path,
+        rows: &[WorkspaceRow],
+        map: &WorkspacePathMap,
+        exclude_id: Option<&str>,
+    ) -> AppResult<()> {
+        for (id, name, existing_root) in self.local_roots(rows, map) {
+            if exclude_id == Some(id.as_str()) {
+                continue;
+            }
+            let existing = normalize_for_compare(&existing_root);
+            if paths_equal(root, &existing) {
+                return Err(AppError::InvalidArgument(format!(
+                    "该目录已登记为工作区 {name}"
+                )));
+            }
+            if is_same_or_within(root, &existing) || is_same_or_within(&existing, root) {
+                return Err(AppError::InvalidArgument(format!(
+                    "该目录与已登记工作区 {name} 存在包含关系"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn to_dto(&self, row: &WorkspaceRow, map: &WorkspacePathMap) -> WorkspaceDto {
+        let root = self.mapped_root(row, map);
+        let available = root.as_ref().is_some_and(|path| path.is_dir());
+        WorkspaceDto {
+            id: row.id.clone(),
+            name: row.name.clone(),
+            root_path: root
+                .as_ref()
+                .map(|path| path_to_string(path))
+                .unwrap_or_default(),
+            kind: if row.kind == KIND_DEFAULT {
+                WorkspaceKind::Default
+            } else {
+                WorkspaceKind::User
+            },
+            available,
+            created_at: row.created_at.clone(),
+            last_opened_at: row.last_opened_at.clone(),
+        }
     }
 }
 
@@ -260,44 +455,6 @@ fn directory_name(path: &Path) -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| path_to_string(path))
-}
-
-fn to_dto(row: &WorkspaceRow) -> WorkspaceDto {
-    WorkspaceDto {
-        id: row.id.clone(),
-        name: row.name.clone(),
-        root_path: row.root_path.clone(),
-        kind: if row.kind == KIND_DEFAULT {
-            WorkspaceKind::Default
-        } else {
-            WorkspaceKind::User
-        },
-        available: Path::new(&row.root_path).is_dir(),
-        created_at: row.created_at.clone(),
-        last_opened_at: row.last_opened_at.clone(),
-    }
-}
-
-fn check_conflicts(root: &Path, rows: &[WorkspaceRow], exclude_id: Option<&str>) -> AppResult<()> {
-    for row in rows {
-        if exclude_id == Some(row.id.as_str()) {
-            continue;
-        }
-        let existing = normalize_for_compare(Path::new(&row.root_path));
-        if paths_equal(root, &existing) {
-            return Err(AppError::InvalidArgument(format!(
-                "该目录已登记为工作区 {}",
-                row.name
-            )));
-        }
-        if is_same_or_within(root, &existing) || is_same_or_within(&existing, root) {
-            return Err(AppError::InvalidArgument(format!(
-                "该目录与已登记工作区 {} 存在包含关系",
-                row.name
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// 已存在路径的规范化：解析符号链接、去掉 Windows 扩展前缀、统一分隔符与盘符大小写
@@ -386,25 +543,34 @@ pub fn is_disk_root(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::manager::DbManager;
     use tempfile::TempDir;
 
     struct Fixture {
-        _app: TempDir,
+        _root: TempDir,
         _projects: TempDir,
         app_dir: PathBuf,
+        user_dir: PathBuf,
         projects: PathBuf,
+        paths: ResolvedPaths,
         service: WorkspaceService,
     }
 
     fn fixture() -> Fixture {
-        let app = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
         let projects = tempfile::tempdir().unwrap();
-        let paths = crate::db::paths::resolve_paths(app.path()).unwrap();
-        let service = WorkspaceService::new(paths);
+        let app_dir = root.path().join("app");
+        let user_dir = root.path().join("user");
+        fs::create_dir_all(&app_dir).unwrap();
+        let paths = crate::db::paths::resolve_paths(&app_dir, &user_dir).unwrap();
+        let db = DbManager::new(paths.target.clone());
+        let service = WorkspaceService::new(db, paths.clone());
         Fixture {
-            app_dir: app.path().to_path_buf(),
+            app_dir,
+            user_dir,
             projects: projects.path().to_path_buf(),
-            _app: app,
+            paths,
+            _root: root,
             _projects: projects,
             service,
         }
@@ -421,12 +587,23 @@ mod tests {
         let fx = fixture();
         let list = fx.service.list().await.unwrap();
         assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, DEFAULT_WORKSPACE_ID);
         assert_eq!(list[0].kind, WorkspaceKind::Default);
         assert_eq!(list[0].name, DEFAULT_WORKSPACE_NAME);
         assert!(list[0].available);
-        assert!(fx.app_dir.join("workspaces").join("default").is_dir());
-        assert!(fx.app_dir.join("agent.db").is_file());
-        assert!(!fx.app_dir.join("data").join("agent.db").exists());
+        assert!(fx.user_dir.join("workspaces").join("default").is_dir());
+        assert!(fx.user_dir.join("data").join("app.db").is_file());
+        assert!(fx.user_dir.join("data").join("assets").is_dir());
+        assert!(!fx.app_dir.join("app.db").exists());
+        assert!(!fx.app_dir.join("agent.db").exists());
+
+        let pool = fx.service.db().get_pool().await.unwrap();
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('workspaces')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(!columns.iter().any(|name| name == "root_path"));
 
         let err = fx.service.remove(&list[0].id).await.unwrap_err();
         assert!(err.to_string().contains("不可移除"));
@@ -445,7 +622,7 @@ mod tests {
         let fx = fixture();
         let list = fx.service.list().await.unwrap();
         let default_id = list[0].id.clone();
-        let dir = fx.app_dir.join("workspaces").join("default");
+        let dir = fx.user_dir.join("workspaces").join("default");
         fs::remove_dir_all(&dir).unwrap();
         assert!(!dir.is_dir());
 
@@ -460,7 +637,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_missing_file_disk_root_and_app_data_paths() {
+    async fn rejects_missing_file_disk_root_and_data_root_paths() {
         let fx = fixture();
         let missing = fx.projects.join("missing");
         let err = fx
@@ -494,6 +671,20 @@ mod tests {
         let inside = mkdir(&fx.app_dir, "data-child");
         let err = fx.service.add(&inside.to_string_lossy()).await.unwrap_err();
         assert!(err.to_string().contains("应用数据目录"));
+
+        let err = fx
+            .service
+            .add(&fx.user_dir.to_string_lossy())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("用户数据目录"));
+
+        let err = fx
+            .service
+            .add(&fx.paths.default_workspace_dir.to_string_lossy())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("用户数据目录"));
 
         let err = fx.service.add("relative/path").await.unwrap_err();
         assert!(err.to_string().contains("绝对路径"));
@@ -534,10 +725,14 @@ mod tests {
         // 默认工作区的上级目录包含默认工作区
         let err = fx
             .service
-            .add(&fx.app_dir.parent().unwrap().to_string_lossy())
+            .add(&fx.user_dir.to_string_lossy())
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("包含关系") || err.to_string().contains("磁盘根目录"));
+        assert!(
+            err.to_string().contains("用户数据目录")
+                || err.to_string().contains("包含关系")
+                || err.to_string().contains("磁盘根目录")
+        );
     }
 
     #[tokio::test]
@@ -585,13 +780,18 @@ mod tests {
         let fx = fixture();
         let project = mkdir(&fx.projects, "keep");
         let added = fx.service.add(&project.to_string_lossy()).await.unwrap();
+        assert!(fx.paths.workspaces_path.is_file());
 
-        fx.service.db().close().await;
-        let reopened = WorkspaceService::new(crate::db::paths::resolve_paths(&fx.app_dir).unwrap());
+        fx.service.db().close().await.unwrap();
+        let db = DbManager::new(fx.paths.target.clone());
+        db.connect().await.unwrap();
+        let reopened = WorkspaceService::new(db, fx.paths.clone());
         let list = reopened.list().await.unwrap();
-        assert!(list
+        let found = list
             .iter()
-            .any(|item| item.id == added.id && item.name == "keep"));
+            .find(|item| item.id == added.id && item.name == "keep")
+            .unwrap();
+        assert!(found.available);
         assert_eq!(
             list.iter()
                 .filter(|item| item.kind == WorkspaceKind::Default)
@@ -607,6 +807,168 @@ mod tests {
             .unwrap()
             .iter()
             .any(|item| item.id == added.id));
+    }
+
+    #[tokio::test]
+    async fn unmapped_user_workspace_is_unavailable_until_relocated() {
+        let fx = fixture();
+        let pool = fx.service.db().get_pool_or_connect().await.unwrap();
+        fx.service.list().await.unwrap();
+        insert_workspace(
+            &pool,
+            &WorkspaceRow {
+                id: "from-other-device".into(),
+                name: "remote-project".into(),
+                kind: KIND_USER.to_string(),
+                settings: "{}".into(),
+                created_at: now_string(),
+                last_opened_at: now_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let list = fx.service.list().await.unwrap();
+        let found = list
+            .iter()
+            .find(|item| item.id == "from-other-device")
+            .unwrap();
+        assert!(!found.available);
+        assert!(found.root_path.is_empty());
+        let err = fx
+            .service
+            .require_available("from-other-device")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("不可用"));
+
+        let replacement = mkdir(&fx.projects, "mapped");
+        let relocated = fx
+            .service
+            .relocate("from-other-device", &replacement.to_string_lossy())
+            .await
+            .unwrap();
+        assert!(relocated.available);
+        assert!(relocated.root_path.contains("mapped"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_workspaces_json_is_not_overwritten() {
+        let fx = fixture();
+        let project = mkdir(&fx.projects, "keep-map");
+        let added = fx.service.add(&project.to_string_lossy()).await.unwrap();
+        let original = "{not-json";
+        fs::write(&fx.paths.workspaces_path, original).unwrap();
+
+        let err = fx.service.list().await.unwrap_err();
+        assert!(err.to_string().contains("解析失败"));
+
+        let other = mkdir(&fx.projects, "another");
+        let err = fx.service.add(&other.to_string_lossy()).await.unwrap_err();
+        assert!(err.to_string().contains("解析失败"));
+        assert_eq!(
+            fs::read_to_string(&fx.paths.workspaces_path).unwrap(),
+            original
+        );
+
+        let err = fx
+            .service
+            .relocate(&added.id, &other.to_string_lossy())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("解析失败"));
+        assert_eq!(
+            fs::read_to_string(&fx.paths.workspaces_path).unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn swapping_rejects_workspace_writes() {
+        let fx = fixture();
+        fx.service.list().await.unwrap();
+        fx.service.db().begin_swap();
+        let project = mkdir(&fx.projects, "blocked");
+        let err = fx
+            .service
+            .add(&project.to_string_lossy())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("正在拉取"));
+        let err = fx.service.list().await.unwrap_err();
+        assert!(err.to_string().contains("正在拉取"));
+        fx.service.db().end_swap();
+    }
+
+    #[tokio::test]
+    async fn remove_and_relocate_roll_back_when_paths_cannot_be_saved() {
+        let fx = fixture();
+        let project = mkdir(&fx.projects, "rollback");
+        let added = fx.service.add(&project.to_string_lossy()).await.unwrap();
+        let tmp = fx.paths.workspaces_path.with_extension("json.tmp");
+        fs::create_dir(&tmp).unwrap();
+
+        let err = fx.service.remove(&added.id).await.unwrap_err();
+        assert!(err.to_string().contains("workspaces.json") || err.to_string().contains("写入"));
+        let pool = fx.service.db().get_pool().await.unwrap();
+        let row = get_workspace(&pool, &added.id).await.unwrap();
+        assert!(row.is_some(), "映射写入失败后应恢复登记");
+
+        let replacement = mkdir(&fx.projects, "relocated");
+        let err = fx
+            .service
+            .relocate(&added.id, &replacement.to_string_lossy())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("workspaces.json") || err.to_string().contains("写入"));
+        let row = get_workspace(&pool, &added.id).await.unwrap().unwrap();
+        assert_eq!(row.name, "rollback");
+
+        fs::remove_dir(&tmp).unwrap();
+        let list = fx.service.list().await.unwrap();
+        let found = list.iter().find(|item| item.id == added.id).unwrap();
+        assert_eq!(found.name, "rollback");
+        assert!(found.root_path.contains("rollback"));
+    }
+
+    #[tokio::test]
+    async fn invalidate_default_ready_restores_missing_default_workspace() {
+        let fx = fixture();
+        fx.service.list().await.unwrap();
+        let pool = fx.service.db().get_pool().await.unwrap();
+        sqlx::query("DELETE FROM workspaces")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let list = fx.service.list().await.unwrap();
+        assert!(
+            list.iter().all(|item| item.id != DEFAULT_WORKSPACE_ID),
+            "就绪标记仍为 true 时不应补登记默认工作区"
+        );
+
+        fx.service.invalidate_default_ready().await;
+        let list = fx.service.list().await.unwrap();
+        assert_eq!(list[0].id, DEFAULT_WORKSPACE_ID);
+        assert!(list[0].available);
+    }
+
+    #[tokio::test]
+    async fn reset_after_pull_restores_default_workspace() {
+        let fx = fixture();
+        fx.service.list().await.unwrap();
+        let pool = fx.service.db().get_pool().await.unwrap();
+        sqlx::query("DELETE FROM workspaces")
+            .execute(&pool)
+            .await
+            .unwrap();
+        fs::remove_dir_all(fx.user_dir.join("workspaces").join("default")).unwrap();
+
+        fx.service.reset_after_pull().await.unwrap();
+        let list = fx.service.list().await.unwrap();
+        assert_eq!(list[0].id, DEFAULT_WORKSPACE_ID);
+        assert!(list[0].available);
+        assert!(fx.user_dir.join("workspaces").join("default").is_dir());
     }
 
     #[cfg(windows)]

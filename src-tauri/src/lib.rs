@@ -23,7 +23,7 @@ use commands::sync::{get_sync_data, set_sync_config, sync_preview, sync_pull, sy
 use commands::window::set_title_bar_color;
 use commands::workspace::{workspace_add, workspace_list, workspace_relocate, workspace_remove};
 use db::manager::DbManager;
-use db::paths::resolve_paths;
+use db::paths::{resolve_paths, USER_DATA_DIR_NAME};
 use reqwest::Client;
 use state::AppState;
 use tauri::{AppHandle, ExitRequestApi, Manager, RunEvent};
@@ -80,8 +80,13 @@ pub fn run() {
                 }
             }
 
-            let base_dir = app.path().app_data_dir()?;
-            let resolved = resolve_paths(&base_dir)?;
+            let app_dir = app.path().app_data_dir()?;
+            let user_dir = app
+                .path()
+                .home_dir()
+                .map_err(|err| std::io::Error::other(format!("无法定位用户主目录: {err}")))?
+                .join(USER_DATA_DIR_NAME);
+            let resolved = resolve_paths(&app_dir, &user_dir)?;
 
             app.manage(shell::color_picker::ColorPickerState::new());
 
@@ -120,7 +125,7 @@ pub fn run() {
                     state.db.reconnect_loop().await;
                 }
             });
-            // agent.db 与默认工作区在后台准备；失败时工作区命令会再次尝试连接
+            // 主库就绪后再登记默认工作区；失败时工作区命令会再次尝试
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();

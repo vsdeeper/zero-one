@@ -3,19 +3,22 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderWithProviders } from '@tests/render';
 
-const { getSyncData, getSyncPreview, setSyncConfig, pushSync, openMock } = vi.hoisted(() => ({
-  getSyncData: vi.fn(),
-  getSyncPreview: vi.fn(),
-  setSyncConfig: vi.fn(),
-  pushSync: vi.fn(),
-  openMock: vi.fn(),
-}));
+const { getSyncData, getSyncPreview, setSyncConfig, pushSync, pullSync, openMock } = vi.hoisted(
+  () => ({
+    getSyncData: vi.fn(),
+    getSyncPreview: vi.fn(),
+    setSyncConfig: vi.fn(),
+    pushSync: vi.fn(),
+    pullSync: vi.fn(),
+    openMock: vi.fn(),
+  }),
+);
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: openMock }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
-  return { ...actual, getSyncData, getSyncPreview, setSyncConfig, pushSync };
+  return { ...actual, getSyncData, getSyncPreview, setSyncConfig, pushSync, pullSync };
 });
 
 import SyncStatusCard from './SyncStatusCard';
@@ -42,6 +45,7 @@ describe('SyncStatusCard', () => {
     getSyncPreview.mockReset();
     setSyncConfig.mockReset();
     pushSync.mockReset();
+    pullSync.mockReset();
     openMock.mockReset();
   });
 
@@ -96,5 +100,25 @@ describe('SyncStatusCard', () => {
     await user.click(buttons[buttons.length - 1]);
 
     await waitFor(() => expect(pushSync).toHaveBeenCalled());
+  });
+
+  it('运行中拉取失败时提示错误', async () => {
+    const user = userEvent.setup();
+    getSyncData.mockResolvedValue({ remoteDataDir: 'D:/cloud' });
+    getSyncPreview.mockResolvedValue({
+      ...preview,
+      snapshots: ['app-20260102-1000.db'],
+      latestSnapshot: 'app-20260102-1000.db',
+    });
+    pullSync.mockRejectedValue(new Error('有对话正在运行，请等待结束后再拉取'));
+    renderCard();
+
+    await screen.findByText('D:/cloud');
+    await user.click(screen.getByRole('button', { name: /从云盘拉取/ }));
+
+    const buttons = await screen.findAllByRole('button', { name: /从云盘拉取/ });
+    await user.click(buttons[buttons.length - 1]);
+
+    expect(await screen.findByText('有对话正在运行，请等待结束后再拉取')).toBeInTheDocument();
   });
 });

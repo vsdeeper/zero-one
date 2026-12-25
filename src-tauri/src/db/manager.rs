@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::migrate::Migrator;
@@ -23,30 +25,98 @@ pub fn supported_schema_version() -> u32 {
         .unwrap_or(0) as u32
 }
 
-/// 数据库连接管理器：连接可能缺失，支持有界重试与后台重连，全程不 panic
+/// 拉取换库期间的可读错误，前端按同步错误提示
+pub const SWAP_IN_PROGRESS_MESSAGE: &str = "正在拉取数据，请稍后再试";
+
+/// 数据库连接管理器：连接可能缺失，支持有界重试与后台重连，全程不 panic。
+/// 内部用 Arc 共享连接池，工作区服务与同步换库共用同一份池。
+#[derive(Clone)]
 pub struct DbManager {
-    pool: RwLock<Option<DbPool>>,
+    pool: Arc<RwLock<Option<DbPool>>>,
     target: DbTarget,
+    /// 拉取从开始到重连结束置位；关池后禁止工作区与重连循环重新打开库文件
+    swapping: Arc<AtomicBool>,
+    /// 仅测试：下一次换库重连直接失败，避免走完整重试等待
+    #[cfg(test)]
+    fail_connect_during_swap: Arc<AtomicBool>,
 }
 
 impl DbManager {
     pub fn new(target: DbTarget) -> Self {
         Self {
-            pool: RwLock::new(None),
+            pool: Arc::new(RwLock::new(None)),
             target,
+            swapping: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_connect_during_swap: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// 有界重试建立连接并执行迁移；全部失败时返回 Err，调用方决定后续
+    /// 进入拉取换库窗口；期间普通连接与后台重连不得打开库文件
+    pub fn begin_swap(&self) {
+        self.swapping.store(true, Ordering::SeqCst);
+    }
+
+    /// 结束拉取换库窗口
+    pub fn end_swap(&self) {
+        self.swapping.store(false, Ordering::SeqCst);
+    }
+
+    /// 是否正在拉取换库
+    pub fn is_swapping(&self) -> bool {
+        self.swapping.load(Ordering::SeqCst)
+    }
+
+    fn swap_in_progress() -> AppError {
+        AppError::Sync(SWAP_IN_PROGRESS_MESSAGE.to_string())
+    }
+
+    /// 有界重试建立连接并执行迁移；全部失败时返回 Err，调用方决定后续。
+    /// 换库窗口内直接拒绝，避免启动连接或重试把即将替换的主库重新打开
     pub async fn connect(&self) -> Result<(), AppError> {
+        self.connect_inner(false).await
+    }
+
+    /// 拉取换库后的重连：仅同步编排在换库窗口内调用
+    pub async fn connect_during_swap(&self) -> Result<(), AppError> {
+        #[cfg(test)]
+        if self.fail_connect_during_swap.swap(false, Ordering::SeqCst) {
+            return Err(AppError::DbUnavailable);
+        }
+        self.connect_inner(true).await
+    }
+
+    /// 让下一次换库重连立即失败，供同步收尾路径测试
+    #[cfg(test)]
+    pub fn fail_next_connect_during_swap(&self) {
+        self.fail_connect_during_swap.store(true, Ordering::SeqCst);
+    }
+
+    async fn connect_inner(&self, allow_during_swap: bool) -> Result<(), AppError> {
         let max_attempts = 3;
         for attempt in 1..=max_attempts {
+            if !allow_during_swap && self.is_swapping() {
+                return Err(Self::swap_in_progress());
+            }
+            // 建池期间持有写锁，使关池等到进行中的连接结束，避免 Windows 上 rename 撞上未释放的句柄
+            let mut guard = self.pool.write().await;
+            if !allow_during_swap && self.is_swapping() {
+                return Err(Self::swap_in_progress());
+            }
+            if guard.is_some() {
+                return Ok(());
+            }
             match self.try_connect().await {
                 Ok(pool) => {
-                    *self.pool.write().await = Some(pool);
+                    if !allow_during_swap && self.is_swapping() {
+                        pool.close().await;
+                        return Err(Self::swap_in_progress());
+                    }
+                    *guard = Some(pool);
                     return Ok(());
                 }
                 Err(err) => {
+                    drop(guard);
                     tracing::warn!("数据库连接第 {attempt} 次失败: {err}");
                     if attempt == max_attempts {
                         return Err(err);
@@ -73,6 +143,23 @@ impl DbManager {
             .await
             .clone()
             .ok_or(AppError::DbUnavailable)
+    }
+
+    /// 取连接池；尚未连接时先尝试连接一次。
+    /// 拉取关池后禁止由此重连，避免换库窗口重新打开 `app.db`
+    pub async fn get_pool_or_connect(&self) -> Result<DbPool, AppError> {
+        if let Ok(pool) = self.get_pool().await {
+            return Ok(pool);
+        }
+        if self.is_swapping() {
+            return Err(Self::swap_in_progress());
+        }
+        self.connect().await?;
+        // 连接完成时换库可能已经开始，不能把窗口内刚打开的池交出去
+        if self.is_swapping() {
+            return Err(Self::swap_in_progress());
+        }
+        self.get_pool().await
     }
 
     /// 真实可达性：无池直接 false；有池时执行 SELECT 1 确认数据库可连通
@@ -136,11 +223,15 @@ impl DbManager {
         &self.target
     }
 
-    /// 后台重连循环：未连接时周期性尝试，成功后退出
+    /// 后台重连循环：未连接时周期性尝试，成功后退出。
+    /// 拉取换库期间跳过连接，避免关池后把即将替换的库文件重新打开
     pub async fn reconnect_loop(&self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
+            if self.is_swapping() {
+                continue;
+            }
             if self.is_connected().await {
                 return;
             }
@@ -178,6 +269,30 @@ mod tests {
             supported_schema_version()
         );
         assert!(supported_schema_version() >= 1);
+    }
+
+    #[tokio::test]
+    async fn swap_blocks_reconnect_until_ended() {
+        let manager = DbManager::new(DbTarget::Memory);
+        manager.connect().await.unwrap();
+        manager.begin_swap();
+        manager.close().await.unwrap();
+
+        let err = manager.get_pool_or_connect().await.unwrap_err();
+        assert!(matches!(err, AppError::Sync(ref msg) if msg.contains("正在拉取")));
+        let err = manager.connect().await.unwrap_err();
+        assert!(matches!(err, AppError::Sync(ref msg) if msg.contains("正在拉取")));
+        assert!(!manager.is_connected().await);
+
+        manager.connect_during_swap().await.unwrap();
+        assert!(manager.is_connected().await);
+        manager.close().await.unwrap();
+        assert!(!manager.is_connected().await);
+
+        manager.end_swap();
+        manager.get_pool_or_connect().await.unwrap();
+        assert!(manager.is_connected().await);
+        manager.close().await.unwrap();
     }
 
     #[tokio::test]
