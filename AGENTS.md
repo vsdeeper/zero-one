@@ -86,7 +86,7 @@ src-tauri/src/            Rust 后端源码
   - 约束覆盖组件实现、类型、样式、常量和工具函数，`import type` 与样式模块引用也在内；经 `index.ts` 转出后再引用，按最终指向的文件判断。
   - 只被一个组件使用的依赖，嵌套进该组件的 `components/`；被同层多个组件使用的依赖，上提到共同父级的 `components/`。
   - 测试文件（`*.test.ts`、`*.test.tsx`）豁免，可以为断言读取其他组件内部的样式等文件。
-- 样式统一用 CSS Modules（`*.module.css`，Vite 原生支持），组件内 `import styles from './Xxx.module.css'` 引用；`global.css` 只保留全局 reset 与 `--app-*` 变量，页面骨架样式放各自模块。
+- 样式统一用 CSS Modules。
 - 主文件不内联子组件、常量或 Hook，分别拆到子目录、`constants.ts`、`hooks/`。
 - 组件代码（`*.tsx`）中不定义纯函数和类型（含组件 Props）：纯函数放到同级 `utils.ts`，类型放到同级 `types.ts`；被多个组件共用时，上提到共同父级的 `utils.ts` / `types.ts`。
 - `types` 与 `constants` 分离：类型只放 types，运行时值放 constants。
@@ -99,34 +99,26 @@ src-tauri/src/            Rust 后端源码
 - 业务函数补基本说明注释（职责、入参/返回要点）。
 - 防回归注释只写在真实修错的行上，新增代码不写「勿再踩」类表述。
 
+## Bugbot 中文汇总
+
+向用户展示 Bugbot（`/review-bugbot`）或同类审查结果时，**Finding 正文与表头用中文**；不要原样贴英文摘要。
+
+表头建议：
+
+| 严重程度 | 位置 (file:line) | 问题 |
+| -------- | ---------------- | ---- |
+
+- `严重程度` 可用 `High` / `Medium` / `Low`（与工具输出对齐），或写成 `高` / `中` / `低`；同一轮内保持一致。
+- `位置` 保持 `file:line`，路径不翻译。
+- `问题` 用简洁中文说明现象、触发条件与影响；可保留关键符号/函数名。
+
 ## 细则规则
 
-- 细则写在 `agent-rules/`，源文件带 frontmatter（`description`、`alwaysApply`、`paths`）；路径规则与 `alwaysApply` 规则都放这里。
-- `agent-rules` 正文写跨项目可复用的约定：不写仓库路径、业务组件名，也不把规则绑死在只属于当前项目的文件上。候选范围只写在 frontmatter 的 `paths` 里。
-- **按需加载**：动手改某个文件前，先用下表的 paths 筛出候选规则，再根据 `description` / 要点和本次改动决定读哪些全文，然后开始写。与本次改动无关的候选不必读全文；相关规则不要凭记忆或只看摘要。拿不准某条是否相关时读全文。一次改动跨多个路径时，先合并候选再筛选。
-- `pnpm install`（`prepare`）会生成 `.cursor/rules/` 与 `.claude/rules/`；改完源规则也可手动 `pnpm rules:render`。两套产物不进版本库、禁止手改。
-- `pnpm rules:check` 仅校验本机已生成产物与源一致；`pnpm test` 会实际跑一遍写出，确认源文件可解析。
-- 下表是规则镜像：paths 用来筛候选，要点用来判断是否与本次改动相关。增删规则或改 paths 时必须同步更新：
-
-| 规则源文件               | 候选路径                                   | 要点                                                                                                                                              |
-| ------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bugbot-zh.md`           | 始终生效                                   | Bugbot / 审查 findings 面向用户时用中文汇总                                                                                                       |
-| `antd-app-hooks.md`      | `src/**/*.{ts,tsx}`                        | Popconfirm 二次确认、`App.useApp()`、禁止静态 message/modal                                                                                       |
-| `antd-button.md`         | `src/**/*.tsx`                             | 纯图标 Button 默认 `shape="circle"`                                                                                                               |
-| `antd-deprecations.md`   | `src/**/*.tsx`                             | antd 弃用 API 与控制台警告索引（`labelAlign` / `maskClosable` / `List`），出现新警告须修并补表                                                    |
-| `antd-flex.md`           | `src/**/*.tsx`、`src/**/*.module.css`      | flex 布局用 antd Flex 组件，不手写 `display:flex`                                                                                                 |
-| `antd-form.md`           | `src/**/*.tsx`、`src/**/*.module.css`      | antd Form；支持 placeholder 必写占位；多行/数字（默认安全整数上限）/说明（用户语言）/开关左右/标签行操作                                          |
-| `antd-list.md`           | `src/**/*.tsx`                             | 列表用 `Listy`，禁用已废弃的 `List`                                                                                                               |
-| `antd-modal.md`          | `src/**/*.tsx`、`src/**/*.module.css`      | `mask.closable`、框内滚动用 `--modal-body-max-height`                                                                                             |
-| `antd-select.md`         | `src/**/*.tsx`                             | Select `allowClear`                                                                                                                               |
-| `antd-style-override.md` | `src/**/*.tsx`、`src/**/*.module.css`      | 优先组件属性禁冗余样式；勿硬盖已声明 padding；间距写自有内容层                                                                                    |
-| `antd-table.md`          | `src/**/*.tsx`                             | middle 尺寸、link 行操作                                                                                                                          |
-| `modal-actions.md`       | `src/**/*.tsx`                             | 弹窗按钮纯文字                                                                                                                                    |
-| `css-modules.md`         | `src/**/*.module.css`、`src/**/*.{ts,tsx}` | CSS Modules 引用方式、组件样式由组件自己定义且不由调用方从外部控制、按场景用已有变量不写死数值、`:global` 覆盖边界                                |
-| `design-tokens.md`       | `src/**/*.css`、`src/**/*.{ts,tsx}`        | 编码时颜色、间距、字号、字重、圆角等尽量用主题或全局变量，没有精确档就靠到最近已有档                                                              |
-| `scrollbar.md`           | `src/**/*.css`、`src/**/*.{ts,tsx}`        | 自定义滚动条集中写在全局样式；Chromium 须先 unset `scrollbar-width`/`scrollbar-color`，并去掉 Windows 箭头；Shadow DOM 内滚动要单独注入同一套规则 |
-
-- 上表之外的目录（`src-tauri/**`、`scripts/**` 等）没有路径规则，直接回落到本文件的通用约定。
+- 每次会话都必须生效的约定写在本文件。组件选择、样式与跨组件细则放在 `agent-rules/`，按分类存放，默认按需读取。正文写跨项目可复用的约定：不写仓库路径、业务组件名，也不把规则绑死在只属于当前项目的文件上。候选范围只写在各规则 frontmatter 的 `paths` 里。
+- `agent-rules/AGENTS.md` 是嵌套说明，不会随会话自动加载。通常要等读取了 `agent-rules/` 下的文件才会附上；只改 `src/` 里的 tsx，一般不会自动带上。
+- **何时主动读取**：动手改前端、写或改 UI，或处理依赖组件选择的审查意见前，必须主动读取 `agent-rules/AGENTS.md`，再按其中说明筛选。
+- 长对话被摘要后，嵌套内容可能掉出上下文；若后面还要继续改 UI，需要再读一次 `agent-rules/AGENTS.md`。
+- `src-tauri/**`、`scripts/**` 等目录目前没有对应分类规则，直接回落到本文件的通用约定。
 
 ## 常用命令
 
@@ -139,8 +131,6 @@ pnpm lint                # Oxlint
 pnpm format:check        # Prettier 检查
 pnpm test                # 前端测试
 pnpm test:coverage       # 覆盖率（全局门槛：语句/函数/行 80、分支 70；components / features / lib / utils 另有目录门槛，见 vitest.config.ts）
-pnpm rules:render        # 从 agent-rules 生成本机 .cursor/.claude 规则
-pnpm rules:check         # 校验本机生成产物与源一致
 
 # 数据库：嵌入式 SQLite，无需启动服务
 

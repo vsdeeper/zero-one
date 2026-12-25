@@ -37,10 +37,6 @@ Thumbs.db
 *.sln
 *.sw?
 
-# AI 规则生成产物（源在 agent-rules/，install / rules:render 生成）
-.cursor/rules/
-.claude/rules/
-
 # TypeScript
 *.tsbuildinfo
 

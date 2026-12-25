@@ -1,0 +1,136 @@
+---
+description: antd Form：创建实体、收集信息或做输入校验。对话输入和工具栏上的单个搜索框不必套 Form。
+paths:
+  - 'src/**/*.tsx'
+  - 'src/**/*.module.css'
+---
+
+# Form
+
+## 本项目约定
+
+页面上要收集字段（标签、输入、校验、提交）时，用 antd `Form`、`Form.Item` 排版并绑定值。控件用 `Input`、`Input.TextArea`、`Select`、`InputNumber`、`Switch` 等。重复行用 `Form.List`。栅格只包在 `Form.Item` 外面，用 `Row` / `Col`。
+
+```tsx
+const [form] = Form.useForm<FormValues>();
+
+<Form form={form} layout="vertical" onFinish={onSave}>
+  <Form.Item
+    label="标题"
+    name="title"
+    tooltip="用于列表和检索展示"
+    rules={[{ required: true, whitespace: true, message: '请填写标题' }]}
+  >
+    <Input placeholder="请输入" />
+  </Form.Item>
+  <Button type="primary" htmlType="submit">
+    保存
+  </Button>
+</Form>;
+```
+
+不要用 `div` / `Flex` 手写标签，再用受控 state 和自己画的错误提示拼一套：
+
+```tsx
+<Flex vertical gap="var(--app-margin-xs)">
+  <span>标题</span>
+  <Input value={title} onChange={(event) => setTitle(event.target.value)} />
+  {titleError ? <span>{titleError}</span> : null}
+  <Button onClick={handleSave}>保存</Button>
+</Flex>
+```
+
+多个带标签的输入塞进一个自定义控件、内部再自己排版，同样不行；拆成 `Form.Item` 或 `Form.List`。`value` / `onChange` 只留给真正的单个自定义控件。
+
+# 字段说明
+
+输入框、多行文本的说明放在标签旁的问号里，用 `Form.Item` 的 `tooltip`。悬停问号才出现说明。
+
+提示语用「用户语言」：写用户要做什么、会怎样，短句即可。不要写实现细节或内部名词（如 `settings.json`、Credential Manager、Keychain、IPC、DTO、凭据库 service 名等）。
+
+```tsx
+<Form.Item
+  label="API 密钥"
+  name="apiKey"
+  tooltip="密钥由系统安全保存。已保存时可留空，不修改现有密钥。"
+>
+  <Input.Password placeholder="请输入" />
+</Form.Item>
+```
+
+不要这样写：
+
+```tsx
+<Form.Item
+  label="API 密钥"
+  name="apiKey"
+  tooltip="密钥保存在系统凭据库，不会写入 settings.json。已保存时留空表示不修改。"
+>
+  <Input.Password placeholder="请输入" />
+</Form.Item>
+```
+
+不要把说明写成输入框下方的 `extra`：
+
+```tsx
+<Form.Item label="会话目录" extra="图片、文档和应用库都在这个目录下">
+  <Input />
+</Form.Item>
+```
+
+分组标题下的一句总说明可以留在标题旁边，那不是某个文本框的说明；文案同样用用户语言，不要堆平台/文件实现细节。
+
+# 标签行上的操作
+
+和字段标签同一行的操作（设置、刷新）写进 `Form.Item` 的 `label`，落在 `.ant-form-item-label` 里。文字在左，操作在右，和下面控件的右边缘对齐。
+
+```tsx
+<Form.Item
+  className={styles.field}
+  name="content"
+  label={
+    <Flex align="center" justify="space-between" className={styles.label}>
+      朗读文字
+      <span onMouseDown={(event) => event.preventDefault()}>
+        <Button type="text" shape="circle" icon={<SettingOutlined />} />
+      </span>
+    </Flex>
+  }
+>
+  <Input.TextArea rows={4} />
+</Form.Item>
+```
+
+```css
+.field :global(.ant-form-item-label > label) {
+  width: 100%;
+}
+
+/* 竖排时冒号只是 visibility:hidden，仍占在标签末尾。 */
+.field :global(.ant-form-item-label > label::after) {
+  display: none;
+}
+
+/* 对齐由 Flex 负责，这里只保留标签行作为 flex 项的伸缩约束。 */
+.label {
+  flex: 1;
+  min-width: 0;
+}
+```
+
+按钮包在 `<label>` 里，按下时要 `preventDefault`，避免焦点被转给输入框。
+
+不要把操作绝对定位到表单项外面：
+
+```tsx
+<div className={styles.field}>
+  <div className={styles.action}>
+    <Button icon={<SettingOutlined />} />
+  </div>
+  <Form.Item label="朗读文字" name="content">
+    <Input.TextArea rows={4} />
+  </Form.Item>
+</div>
+```
+
+控件自己的占位、多行高度、数字上限和开关左右布局，分别见 `input.md`、`input-number.md`、`select.md`、`switch.md`。
