@@ -1,54 +1,14 @@
-.section {
+.card {
   margin-top: var(--app-margin-lg);
-}
-
-.header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: var(--app-margin);
-}
-
-.row {
-  display: flex;
-  align-items: center;
-  gap: var(--app-margin-xs);
-  margin-bottom: var(--app-margin-sm);
 }
 
 .label {
   flex-shrink: 0;
   width: 96px;
   white-space: nowrap;
-  color: var(--app-color-text-secondary);
 }
 
 .value {
   flex: 1;
   min-width: 0;
-  color: var(--app-color-text-base);
-}
-
-.syncInfo {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--app-margin-xs);
-}
-
-.time {
-  color: var(--app-color-text-secondary);
-}
-
-.error {
-  margin: var(--app-margin-xxs) 0 var(--app-margin-sm);
-}
-
-.hint {
-  margin: 0 0 var(--app-margin-sm);
-}
-
-.actions {
-  display: flex;
-  gap: var(--app-margin-sm);
-  margin-top: var(--app-margin-xs);
 }

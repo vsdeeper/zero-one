@@ -1,4 +1,4 @@
-import { App, Badge, Button, Card, Tag, Typography } from 'antd';
+import { App, Badge, Button, Card, Flex, Tag, Typography } from 'antd';
 import { CloudDownloadOutlined, CloudUploadOutlined } from '@ant-design/icons';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useQueryClient } from '@tanstack/react-query';
@@ -42,7 +42,8 @@ export default function SyncStatusCard() {
 
   const data = syncData.data;
   const remoteConfigured = Boolean(data?.remoteDataDir);
-  const hasLastSync = Boolean(data?.lastDirection && data?.lastStatus);
+  const lastDirection = data?.lastDirection;
+  const lastStatus = data?.lastStatus;
   const submitting = push.isPending || pull.isPending;
 
   // 目录只能通过系统选择框挑选，选完立即落盘
@@ -86,82 +87,88 @@ export default function SyncStatusCard() {
   };
 
   return (
-    <section className={styles.section}>
-      <Card loading={syncData.isLoading}>
-        <div className={styles.header}>
-          <Typography.Text strong>{CARD_TITLE}</Typography.Text>
-          {submitting ? <Badge status="processing" text="同步中" /> : null}
-        </div>
-
-        <div className={styles.row}>
-          <span className={styles.label}>{REMOTE_DIR_LABEL}</span>
-          <Typography.Text className={styles.value} ellipsis={{ tooltip: data?.remoteDataDir }}>
-            {data?.remoteDataDir || NOT_CONFIGURED_TEXT}
-          </Typography.Text>
-          <Button type="link" size="small" onClick={handlePickDirectory}>
-            {PICK_DIR_TEXT}
-          </Button>
-        </div>
-
-        {data && !remoteConfigured ? (
-          <Typography.Paragraph type="secondary" className={styles.hint}>
-            {NO_REMOTE_DIR_HINT}
-          </Typography.Paragraph>
-        ) : null}
-
-        <div className={styles.row}>
-          <span className={styles.label}>{LAST_SYNC_LABEL}</span>
-          {hasLastSync ? (
-            <span className={styles.syncInfo}>
-              <Tag>{DIRECTION_TEXT[data!.lastDirection!]}</Tag>
-              <Badge
-                status={data!.lastStatus === 'success' ? 'success' : 'error'}
-                text={data!.lastStatus === 'success' ? '成功' : '失败'}
-              />
-              {data!.lastSyncedAt ? (
-                <span className={styles.time}>{formatRelativeTime(data!.lastSyncedAt)}</span>
-              ) : null}
-            </span>
-          ) : (
-            <Typography.Text type="secondary">{EMPTY_TEXT}</Typography.Text>
-          )}
-        </div>
-
-        {data?.snapshotName ? (
-          <div className={styles.row}>
-            <span className={styles.label}>{SNAPSHOT_LABEL}</span>
-            <Typography.Text className={styles.value} ellipsis={{ tooltip: data.snapshotName }}>
-              {formatSnapshotTime(data.snapshotName)}
+    <>
+      <Card
+        className={styles.card}
+        loading={syncData.isLoading}
+        title={CARD_TITLE}
+        extra={submitting ? <Badge status="processing" text="同步中" /> : null}
+      >
+        <Flex vertical gap="var(--app-margin-sm)">
+          <Flex align="center" gap="var(--app-margin-xs)">
+            <Typography.Text type="secondary" className={styles.label}>
+              {REMOTE_DIR_LABEL}
             </Typography.Text>
-          </div>
-        ) : null}
+            <Typography.Text className={styles.value} ellipsis={{ tooltip: data?.remoteDataDir }}>
+              {data?.remoteDataDir || NOT_CONFIGURED_TEXT}
+            </Typography.Text>
+            <Button type="link" size="small" onClick={handlePickDirectory}>
+              {PICK_DIR_TEXT}
+            </Button>
+          </Flex>
 
-        {data?.errorMessage ? (
-          <Typography.Paragraph type="danger" className={styles.error}>
-            {data.errorMessage}
-          </Typography.Paragraph>
-        ) : null}
+          {data && !remoteConfigured ? (
+            <Typography.Text type="secondary">{NO_REMOTE_DIR_HINT}</Typography.Text>
+          ) : null}
 
-        <div className={styles.actions}>
-          <Button
-            type="primary"
-            icon={<CloudUploadOutlined />}
-            loading={push.isPending}
-            disabled={!remoteConfigured || pull.isPending}
-            onClick={() => setModalDirection('push')}
-          >
-            {PUSH_TEXT}
-          </Button>
-          <Button
-            danger
-            icon={<CloudDownloadOutlined />}
-            loading={pull.isPending}
-            disabled={!remoteConfigured || push.isPending}
-            onClick={() => setModalDirection('pull')}
-          >
-            {PULL_TEXT}
-          </Button>
-        </div>
+          <Flex align="center" gap="var(--app-margin-xs)">
+            <Typography.Text type="secondary" className={styles.label}>
+              {LAST_SYNC_LABEL}
+            </Typography.Text>
+            {lastDirection && lastStatus ? (
+              <Flex align="center" gap="var(--app-margin-xs)" wrap>
+                <Tag>{DIRECTION_TEXT[lastDirection]}</Tag>
+                <Badge
+                  status={lastStatus === 'success' ? 'success' : 'error'}
+                  text={lastStatus === 'success' ? '成功' : '失败'}
+                />
+                {data?.lastSyncedAt ? (
+                  <Typography.Text type="secondary">
+                    {formatRelativeTime(data.lastSyncedAt)}
+                  </Typography.Text>
+                ) : null}
+              </Flex>
+            ) : (
+              <Typography.Text type="secondary">{EMPTY_TEXT}</Typography.Text>
+            )}
+          </Flex>
+
+          {data?.snapshotName ? (
+            <Flex align="center" gap="var(--app-margin-xs)">
+              <Typography.Text type="secondary" className={styles.label}>
+                {SNAPSHOT_LABEL}
+              </Typography.Text>
+              <Typography.Text className={styles.value} ellipsis={{ tooltip: data.snapshotName }}>
+                {formatSnapshotTime(data.snapshotName)}
+              </Typography.Text>
+            </Flex>
+          ) : null}
+
+          {data?.errorMessage ? (
+            <Typography.Text type="danger">{data.errorMessage}</Typography.Text>
+          ) : null}
+
+          <Flex gap="var(--app-margin-sm)">
+            <Button
+              type="primary"
+              icon={<CloudUploadOutlined />}
+              loading={push.isPending}
+              disabled={!remoteConfigured || pull.isPending}
+              onClick={() => setModalDirection('push')}
+            >
+              {PUSH_TEXT}
+            </Button>
+            <Button
+              danger
+              icon={<CloudDownloadOutlined />}
+              loading={pull.isPending}
+              disabled={!remoteConfigured || push.isPending}
+              onClick={() => setModalDirection('pull')}
+            >
+              {PULL_TEXT}
+            </Button>
+          </Flex>
+        </Flex>
       </Card>
 
       <SyncConfirmModal
@@ -173,6 +180,6 @@ export default function SyncStatusCard() {
         onCancel={closeModal}
         onConfirm={handleConfirm}
       />
-    </section>
+    </>
   );
 }
