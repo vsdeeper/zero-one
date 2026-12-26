@@ -35,17 +35,17 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// 主 agent：带上只读工具，提示词包含工作区与工具使用准则
+    /// 主 agent：带上只读工具和工具使用准则。工作区路径由运行时说明注入，不写进 system prompt
     pub fn main_agent(
         provider_id: impl Into<String>,
         model: impl Into<String>,
         reasoning_enabled: bool,
         reasoning_effort: Option<String>,
-        workspace_root: &Path,
+        _workspace_root: &Path,
     ) -> Self {
         Self {
             kind: AgentKind::Main,
-            system_prompt: build_system_prompt(workspace_root),
+            system_prompt: build_system_prompt(),
             tool_set: ToolRegistry::readonly().subset_by_access(super::tools::Access::ReadOnly),
             provider_id: provider_id.into(),
             model: model.into(),
@@ -84,6 +84,7 @@ mod tests {
         assert_eq!(names, vec!["read_file", "list_dir", "glob", "grep"]);
         assert_eq!(config.max_turns, 40);
         assert!(!config.can_spawn);
-        assert!(config.system_prompt.contains("workspace"));
+        assert!(config.system_prompt.contains("最后一条工作区说明"));
+        assert!(!config.system_prompt.contains("workspace"));
     }
 }

@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::config::AgentConfig;
-use super::context::{build_workspace_context, WORKSPACE_CONTEXT_PREFIX};
+use super::context::{build_workspace_context, workspace_context_path, WORKSPACE_CONTEXT_PREFIX};
 use super::events::EventSink;
 pub use super::steer::{SteerEntry, SteerQueue, SteerSource};
 use super::tools::{ToolContext, ToolOutput};
@@ -256,7 +256,14 @@ pub async fn run(
                     Ok(StreamEvent::Usage {
                         input_tokens,
                         output_tokens,
-                    }) => events.usage(input_tokens, output_tokens),
+                        cache_hit_tokens,
+                        cache_miss_tokens,
+                    }) => events.usage(
+                        input_tokens,
+                        output_tokens,
+                        cache_hit_tokens,
+                        cache_miss_tokens,
+                    ),
                     Ok(StreamEvent::Done {
                         stop_reason: reason,
                     }) => {
@@ -553,11 +560,18 @@ fn refresh_system_prompt(items: &mut Vec<Item>, prompt: &str) {
     );
 }
 
-/// 把当前工作区说明放到最近一条用户消息之前；上一轮留下的说明先移除，避免旧路径残留
+/// 路径未变时保留已有工作区说明，避免改写请求前缀；路径变化或还没有说明时，才在最新用户消息前追加
 fn refresh_workspace_context(items: &mut Vec<Item>, workspace_root: &std::path::Path) {
-    items.retain(
-        |item| !matches!(item, Item::System { text } if text.starts_with(WORKSPACE_CONTEXT_PREFIX)),
-    );
+    let current = workspace_root.display().to_string();
+    let last_path = items.iter().rev().find_map(|item| match item {
+        Item::System { text } if text.starts_with(WORKSPACE_CONTEXT_PREFIX) => {
+            workspace_context_path(text)
+        }
+        _ => None,
+    });
+    if last_path == Some(current.as_str()) {
+        return;
+    }
     let index = items
         .iter()
         .rposition(|item| matches!(item, Item::User { .. }))

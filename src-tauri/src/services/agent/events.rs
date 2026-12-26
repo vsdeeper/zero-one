@@ -45,13 +45,30 @@ impl EventSink {
         });
     }
 
-    pub fn usage(&self, input_tokens: u64, output_tokens: u64) {
+    pub fn usage(
+        &self,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_hit_tokens: Option<u64>,
+        cache_miss_tokens: Option<u64>,
+    ) {
+        tracing::info!(
+            session_id = %self.session_id,
+            agent_id = %self.agent_id,
+            input_tokens,
+            output_tokens,
+            cache_hit_tokens = ?cache_hit_tokens,
+            cache_miss_tokens = ?cache_miss_tokens,
+            "模型用量"
+        );
         (self.emit)(AgentEventDto::Usage {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
             input_tokens,
             output_tokens,
+            cache_hit_tokens,
+            cache_miss_tokens,
         });
     }
 

@@ -921,6 +921,11 @@ mod tests {
         String::from_utf8_lossy(&request.body).into_owned()
     }
 
+    fn request_messages(request: &wiremock::Request) -> Vec<serde_json::Value> {
+        let body: serde_json::Value = serde_json::from_str(&request_body(request)).unwrap();
+        body["messages"].as_array().unwrap().clone()
+    }
+
     #[tokio::test]
     async fn failed_start_keeps_user_message_for_next_turn() {
         let hub = AgentHub::new();
@@ -1541,11 +1546,38 @@ mod tests {
         .await
         .unwrap();
 
+        let mut fourth = start_request("workspace-change", 4, "还在哪个目录", &server.uri());
+        fourth.workspace_id = project.id.clone();
+        hub.start(
+            &Client::new(),
+            fourth,
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 3);
-        let body: serde_json::Value = serde_json::from_str(&request_body(&requests[2])).unwrap();
-        let messages = body["messages"].as_array().unwrap();
-        let contexts: Vec<usize> = messages
+        assert_eq!(requests.len(), 4);
+        let first_messages = request_messages(&requests[0]);
+        let second_messages = request_messages(&requests[1]);
+        let third_messages = request_messages(&requests[2]);
+        let fourth_messages = request_messages(&requests[3]);
+        assert_eq!(
+            &second_messages[..first_messages.len()],
+            first_messages.as_slice()
+        );
+        assert_eq!(
+            &third_messages[..second_messages.len()],
+            second_messages.as_slice()
+        );
+        assert_eq!(
+            &fourth_messages[..third_messages.len()],
+            third_messages.as_slice()
+        );
+
+        let contexts: Vec<usize> = third_messages
             .iter()
             .enumerate()
             .filter(|(_, message)| {
@@ -1555,34 +1587,38 @@ mod tests {
             })
             .map(|(index, _)| index)
             .collect();
-        assert_eq!(contexts.len(), 1);
-        let context_index = contexts[0];
-        let context = messages[context_index]["content"].as_str().unwrap();
+        assert_eq!(contexts.len(), 3);
+        let context_index = *contexts.last().unwrap();
+        let context = third_messages[context_index]["content"].as_str().unwrap();
         assert!(context.contains("moved-project"));
-        assert!(!context.contains("zero-one"));
-        assert_eq!(messages[context_index + 1]["role"], "user");
-        assert_eq!(messages[context_index + 1]["content"], "当前在哪个目录");
-        assert_eq!(context_index + 2, messages.len());
-
-        let system = messages[0]["content"].as_str().unwrap();
-        assert!(system.contains("moved-project"));
-
-        let switched: serde_json::Value =
-            serde_json::from_str(&request_body(&requests[1])).unwrap();
-        let switched_context = switched["messages"]
-            .as_array()
+        assert_eq!(third_messages[context_index + 1]["role"], "user");
+        assert_eq!(
+            third_messages[context_index + 1]["content"],
+            "当前在哪个目录"
+        );
+        assert_eq!(context_index + 2, third_messages.len());
+        assert!(third_messages[contexts[0]]["content"]
+            .as_str()
             .unwrap()
+            .contains("default"));
+        assert!(third_messages[contexts[1]]["content"]
+            .as_str()
+            .unwrap()
+            .contains("zero-one"));
+
+        let system = third_messages[0]["content"].as_str().unwrap();
+        assert!(!system.contains("moved-project"));
+        assert!(!system.contains("zero-one"));
+
+        let fourth_contexts = fourth_messages
             .iter()
-            .find(|message| {
+            .filter(|message| {
                 message["content"]
                     .as_str()
                     .is_some_and(|text| text.starts_with("<workspace-context>"))
             })
-            .unwrap();
-        assert!(switched_context["content"]
-            .as_str()
-            .unwrap()
-            .contains("zero-one"));
+            .count();
+        assert_eq!(fourth_contexts, 3);
     }
 
     #[tokio::test]

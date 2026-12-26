@@ -49,6 +49,8 @@ pub enum StreamEvent {
     Usage {
         input_tokens: u64,
         output_tokens: u64,
+        cache_hit_tokens: Option<u64>,
+        cache_miss_tokens: Option<u64>,
     },
     Done {
         stop_reason: StopReason,

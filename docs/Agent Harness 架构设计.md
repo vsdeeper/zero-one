@@ -185,7 +185,7 @@ pub enum StreamEvent {
     TextDelta(String),
     ReasoningDelta(String),
     ToolCall { id: String, name: String, arguments: String }, // 参数拼接完成后才发出
-    Usage { input_tokens: u64, output_tokens: u64 },
+    Usage { input_tokens: u64, output_tokens: u64, cache_hit_tokens: Option<u64>, cache_miss_tokens: Option<u64> },
     Done { stop_reason: StopReason },
 }
 
@@ -205,7 +205,7 @@ pub trait ModelAdapter: Send + Sync {
 - 流式下 tool call 的 `arguments` 是分片到达的，按 `index` 累积，流结束（`finish_reason`）后再整体发出。
 - DeepSeek 的推理增量在 `reasoning_content`，统一映射为 `ReasoningDelta`，不混入正文。回传历史时把推理写回 assistant 的 `reasoning_content`；思考中取消或只留下 tool calls 时，assistant 的 `content` 仍写成空字符串，不能为 null。
 - 开启思考时发送 `thinking.type = enabled`，有强度再带 `reasoning_effort`；关闭思考时发送 `thinking.type = disabled` 且 `reasoning_effort = none`。
-- 请求带 `stream_options.include_usage = true`。模型配置了最大输出 token 时写入 `max_tokens`，未配置则不发该字段。
+- 请求带 `stream_options.include_usage = true`。用量里读取 `prompt_tokens`、`completion_tokens`，以及可选的 `prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`。模型配置了最大输出 token 时写入 `max_tokens`，未配置则不发该字段。
 - 一次返回多个 tool call 时，下一轮请求必须为**每个** `tool_call_id` 都带上结果，否则接口直接报错。工具尚未执行就被取消、插话打断或达到轮数上限时，由 runner 为这些调用补错误结果。
 - 内置供应商目录以 DeepSeek 为起点。前端把目录里的 `baseUrl` 传给后端；后端没有覆盖地址时，只对 `deepseek` 回落到 `https://api.deepseek.com`，其他供应商返回可读错误。
 
@@ -418,15 +418,15 @@ system prompt 注入：
 - 助手身份：称为「智能助手」，提示词写作「你是 Zero One 中的智能助手」。工作区中不一定是代码，可能是设计资料、文档或其他文件；要求根据当前任务和工作区中的内容决定处理方式。处理文件时仍遵守下面的工具使用准则。
 - 回复语言：要求简洁回答，使用用户当前消息所用的语言；用户明确要求使用某种语言时，按用户的要求回答。
 - 操作系统与 shell：Windows 为 PowerShell，macOS 为 zsh，其他平台为 bash。否则模型容易写出与当前环境不符的命令。
-- 工作区根路径、当前日期。M8 起把已附加的只读根写入提示词。M4 之前还写明：工具只能访问当前工作区内的路径，工作区外的路径会被拒绝。M4 起按 4.3 说明用户点名的区外文件；M8 起再说明额外只读根。
-- 当前工作区路径的说明：每次调用模型前，在最近一条用户消息之前放入本轮当前工作区根路径，并说明历史回答中出现的其他工作区路径已经过时。这条说明作为内部 `System` 条目，适配器转成 `system` 消息；上一轮放入的说明先移除。重新指定路径后（M5 之前还包括同一会话切换工作区），对话历史里仍保留此前回答过的旧路径，模型可能沿用旧路径；把当前路径放在当前问题旁边，便于模型以本轮路径为准。system prompt 同时说明当前路径以 system prompt 和这条说明为准。
+- 当前日期。具体工作区根路径不写入 system prompt，避免重新指定路径后改写请求开头。M8 起把已附加的只读根写入提示词。M4 之前还写明：工具只能访问当前工作区内的路径，工作区外的路径会被拒绝。M4 起按 4.3 说明用户点名的区外文件；M8 起再说明额外只读根。
+- 当前工作区路径的说明：作为内部 `System` 条目，适配器转成 `system` 消息。说明声明「从这条消息起」的工作区根路径。还没有说明，或最后一条说明的路径与当前根路径不同时，在最新用户消息之前追加一条新说明；路径相同则不改历史，旧说明留在原处。当前路径以最后一条说明为准。重新指定路径后（M5 之前还包括同一会话切换工作区），对话历史里仍保留此前的说明和回答中的旧路径，模型可能沿用旧路径；把新路径放在当前问题旁边，便于模型以最后一条说明为准。system prompt 同时说明当前路径以历史中最后一条工作区说明为准。
 - 工作区根目录的 `AGENTS.md`（及按约定引用的规则文件），设长度上限。这项从 M5 起注入；M7 起调度 agent 同样注入，便于了解项目并写准任务说明。
 - 工具使用准则：先搜索再修改、编辑前必须读过文件、不确定时询问用户。查找特定内容时，先用 `grep` 定位，再用 `read_file` 指定行范围读取附近内容；需要了解整个文件时，再读取整个文件。
 - （M8 整轮撤销起）撤销某轮改动必须调用 `undo_round`，不得用编辑工具把文件改回去；轮次不明确时先问用户。
 
 上下文管理分阶段：
 
-1. 第一版：只读工具结果不截断。后端从模型流里取出每轮 token 用量并推送 `Usage` 事件；界面统计和接近上限时提示用户开始新话题放在 M5。
+1. 第一版：只读工具结果不截断。后端从模型流里取出每轮 token 用量并推送 `Usage` 事件，同时记下上游返回的 `prompt_cache_hit_tokens` 与 `prompt_cache_miss_tokens`（未返回则为空）并写入应用日志；界面统计和接近上限时提示用户开始新话题放在 M5。
 2. M7：自动压缩，把早期轮次总结为摘要条目，保留最近若干轮原文，调度 agent 与主 agent 共用。每个工作区只有一个长期对话，不能只靠用户开始新话题控制长度。调度 agent 还会去掉以往运行中的只读工具结果，见 4.10。
 
 ### 4.6 会话持久化（`db/`）

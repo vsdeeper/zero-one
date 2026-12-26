@@ -217,6 +217,8 @@ fn ingest_payload<S>(state: &mut StreamState<S>, payload: &str) -> AppResult<()>
         state.pending.push(StreamEvent::Usage {
             input_tokens: usage.prompt_tokens.unwrap_or(0),
             output_tokens: usage.completion_tokens.unwrap_or(0),
+            cache_hit_tokens: usage.prompt_cache_hit_tokens,
+            cache_miss_tokens: usage.prompt_cache_miss_tokens,
         });
     }
 
@@ -504,6 +506,10 @@ struct ChatUsage {
     prompt_tokens: Option<u64>,
     #[serde(default)]
     completion_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_cache_miss_tokens: Option<u64>,
 }
 
 #[cfg(test)]
@@ -638,7 +644,9 @@ mod tests {
         assert!(events.contains(&StreamEvent::TextDelta("你好".into())));
         assert!(events.contains(&StreamEvent::Usage {
             input_tokens: 3,
-            output_tokens: 2
+            output_tokens: 2,
+            cache_hit_tokens: None,
+            cache_miss_tokens: None,
         }));
         assert!(matches!(
             events.last(),
@@ -646,6 +654,33 @@ mod tests {
                 stop_reason: StopReason::Stop
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn streams_prompt_cache_usage_when_present() {
+        let server = MockServer::start().await;
+        let body = sse(&[
+            r#"{"choices":[{"delta":{"content":"你好"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_cache_hit_tokens":7,"prompt_cache_miss_tokens":3}}"#,
+        ]);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+
+        let adapter = OpenAiChatAdapter::new(Client::new(), server.uri(), "sk-test");
+        let events = collect_events(&adapter, sample_request()).await.unwrap();
+        assert!(events.contains(&StreamEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_hit_tokens: Some(7),
+            cache_miss_tokens: Some(3),
+        }));
     }
 
     #[tokio::test]
@@ -806,6 +841,8 @@ mod tests {
                 Ok(StreamEvent::Usage {
                     input_tokens: 3,
                     output_tokens: 2,
+                    cache_hit_tokens: None,
+                    cache_miss_tokens: None,
                 }) => saw_usage = true,
                 Ok(StreamEvent::Done { .. }) => panic!("error 块不应被收成成功结束"),
                 Ok(_) => {}

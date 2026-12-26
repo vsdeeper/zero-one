@@ -126,6 +126,10 @@ pub enum AgentEventDto {
         input_tokens: u64,
         #[ts(type = "number")]
         output_tokens: u64,
+        #[ts(type = "number | null")]
+        cache_hit_tokens: Option<u64>,
+        #[ts(type = "number | null")]
+        cache_miss_tokens: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     TurnFinished {
