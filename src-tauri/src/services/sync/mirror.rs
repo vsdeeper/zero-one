@@ -98,10 +98,11 @@ mod tests {
         assert!(is_managed_entry("app.db-shm"));
         assert!(is_managed_entry("app.db.bak"));
         assert!(is_managed_entry("app.db.partial"));
-        assert!(is_managed_entry("app-20261205-1930.db"));
-        assert!(is_managed_entry("app-20261205-193045.db"));
-        assert!(is_managed_entry("app-20261205-1930.db-wal"));
-        assert!(is_managed_entry("app-20261205-1930.db-shm"));
+        assert!(is_managed_entry("app-20261205-193045+0800.db"));
+        assert!(is_managed_entry("app-20261205-193045+0800-2.db"));
+        assert!(is_managed_entry("app-20261205-193045+0800.db-wal"));
+        assert!(is_managed_entry("app-20261205-193045+0800.db-shm"));
+        assert!(!is_managed_entry("app-20261205-193045.db"));
         assert!(is_managed_entry("app.db.snapshot"));
         assert!(is_managed_entry(".app-sync"));
 
@@ -129,7 +130,7 @@ mod tests {
 
         fs::write(dest.join("old.txt"), b"old").unwrap();
         fs::write(dest.join("app.db"), b"dest-db").unwrap();
-        fs::write(dest.join("app-20261205-1930.db"), b"snap").unwrap();
+        fs::write(dest.join("app-20261205-193045+0800.db"), b"snap").unwrap();
 
         mirror(&src, &dest).unwrap();
 
@@ -139,7 +140,7 @@ mod tests {
         // 受管文件不被镜像覆盖或删除
         assert_eq!(fs::read(dest.join("app.db")).unwrap(), b"dest-db");
         assert_eq!(
-            fs::read(dest.join("app-20261205-1930.db")).unwrap(),
+            fs::read(dest.join("app-20261205-193045+0800.db")).unwrap(),
             b"snap"
         );
         assert!(!dest.join("app.db.bak").exists());

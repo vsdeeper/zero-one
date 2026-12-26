@@ -4,7 +4,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { toErrorMessage } from '@/lib/api';
-import { formatRelativeTime } from '@/utils/datetime';
+import { formatDateTime } from '@/utils/datetime';
 import { usePullSync, usePushSync, useSaveSyncConfig } from './hooks/use-sync-actions';
 import { useSyncData } from './hooks/use-sync-data';
 import { syncPreviewQueryKey, useSyncPreview } from './hooks/use-sync-preview';
@@ -122,9 +122,9 @@ export default function SyncStatusCard() {
                   status={lastStatus === 'success' ? 'success' : 'error'}
                   text={lastStatus === 'success' ? '成功' : '失败'}
                 />
-                {data?.lastSyncedAt ? (
+                {data?.lastSyncedAt != null ? (
                   <Typography.Text type="secondary">
-                    {formatRelativeTime(data.lastSyncedAt)}
+                    {formatDateTime(data.lastSyncedAt)}
                   </Typography.Text>
                 ) : null}
               </Flex>

@@ -21,7 +21,7 @@ pub(super) fn preview(paths: &ResolvedPaths) -> AppResult<SyncPreviewDto> {
         .target
         .file_path()
         .and_then(local_data_mtime)
-        .map(DateTime::<Utc>::from);
+        .map(system_time_millis);
 
     let mut snapshots = Vec::new();
     let mut latest_snapshot = None;
@@ -66,6 +66,11 @@ pub(super) fn preview(paths: &ResolvedPaths) -> AppResult<SyncPreviewDto> {
         prunable_snapshots,
         snapshot_keep: snapshot::SNAPSHOT_KEEP,
     })
+}
+
+/// 文件修改时间转 Unix 毫秒时间戳，与库内和 sync.json 的精度一致
+pub(super) fn system_time_millis(time: SystemTime) -> i64 {
+    DateTime::<Utc>::from(time).timestamp_millis()
 }
 
 /// 读取本地库最后修改时间：取主库与非空 WAL 的较大值。
@@ -119,7 +124,7 @@ mod tests {
         let dto = preview(&paths).unwrap();
 
         let expected =
-            DateTime::<Utc>::from(std::fs::metadata(&local_db).unwrap().modified().unwrap());
+            system_time_millis(std::fs::metadata(&local_db).unwrap().modified().unwrap());
         assert_eq!(dto.local_db_modified, Some(expected));
 
         std::fs::remove_dir_all(&base).unwrap();
@@ -141,7 +146,7 @@ mod tests {
         let expected = [&local_db, &wal]
             .iter()
             .filter_map(|path| std::fs::metadata(path).unwrap().modified().ok())
-            .map(DateTime::<Utc>::from)
+            .map(system_time_millis)
             .max()
             .unwrap();
         assert_eq!(dto.local_db_modified, Some(expected));
@@ -164,7 +169,7 @@ mod tests {
         let dto = preview(&paths).unwrap();
 
         let expected =
-            DateTime::<Utc>::from(std::fs::metadata(&local_db).unwrap().modified().unwrap());
+            system_time_millis(std::fs::metadata(&local_db).unwrap().modified().unwrap());
         assert_eq!(dto.local_db_modified, Some(expected));
 
         std::fs::remove_dir_all(&base).unwrap();
@@ -176,9 +181,9 @@ mod tests {
         let remote = base.join("remote");
         std::fs::create_dir_all(&remote).unwrap();
         for name in [
-            "app-20261203-1000.db",
-            "app-20261201-1000.db",
-            "app-20261205-1000.db",
+            "app-20261203-100000+0800.db",
+            "app-20261201-100000+0800.db",
+            "app-20261205-100000+0800.db",
         ] {
             std::fs::write(remote.join(name), b"x").unwrap();
         }
@@ -189,14 +194,14 @@ mod tests {
         assert_eq!(
             dto.snapshots,
             vec![
-                "app-20261201-1000.db".to_string(),
-                "app-20261203-1000.db".to_string(),
-                "app-20261205-1000.db".to_string(),
+                "app-20261201-100000+0800.db".to_string(),
+                "app-20261203-100000+0800.db".to_string(),
+                "app-20261205-100000+0800.db".to_string(),
             ]
         );
         assert_eq!(
             dto.latest_snapshot,
-            Some("app-20261205-1000.db".to_string())
+            Some("app-20261205-100000+0800.db".to_string())
         );
         assert_eq!(dto.snapshot_keep, 3);
         // 没有同步基准时无法判断哪一侧有改动
@@ -212,9 +217,9 @@ mod tests {
         let remote = base.join("remote");
         std::fs::create_dir_all(&remote).unwrap();
         for name in [
-            "app-20261201-1000.db",
-            "app-20261202-1000.db",
-            "app-20261203-1000.db",
+            "app-20261201-100000+0800.db",
+            "app-20261202-100000+0800.db",
+            "app-20261203-100000+0800.db",
         ] {
             std::fs::write(remote.join(name), b"x").unwrap();
         }
@@ -224,7 +229,7 @@ mod tests {
         // 当前 3 份，推送后变 4 份只留 3，最旧 1 份将被清理
         assert_eq!(
             dto.prunable_snapshots,
-            vec!["app-20261201-1000.db".to_string()]
+            vec!["app-20261201-100000+0800.db".to_string()]
         );
 
         std::fs::remove_dir_all(&base).unwrap();

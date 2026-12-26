@@ -2,8 +2,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
-
 use crate::db::inspect;
 use crate::db::manager::{supported_schema_version, DbManager};
 use crate::db::paths::{
@@ -116,7 +114,7 @@ async fn finish_pull(
         .target
         .file_path()
         .and_then(preview::local_data_mtime)
-        .map(DateTime::<Utc>::from);
+        .map(preview::system_time_millis);
     persist(paths, |data| {
         data.record_success(
             SyncDirection::Pull,
@@ -129,10 +127,7 @@ async fn finish_pull(
 
 /// 合并 WAL 后读取本地库修改时间，作为同步基准。
 /// 合并后关闭连接不会再写主库，否则基准之后的一次关库合并会被误判为本机有改动
-async fn settle_local_modified(
-    manager: &DbManager,
-    paths: &ResolvedPaths,
-) -> Option<DateTime<Utc>> {
+async fn settle_local_modified(manager: &DbManager, paths: &ResolvedPaths) -> Option<i64> {
     if let Err(err) = manager.checkpoint().await {
         tracing::warn!("同步后合并 WAL 失败: {err}");
     }
@@ -140,7 +135,7 @@ async fn settle_local_modified(
         .target
         .file_path()
         .and_then(preview::local_data_mtime)
-        .map(DateTime::<Utc>::from)
+        .map(preview::system_time_millis)
 }
 
 /// 推送编排：VACUUM INTO 在本地生成一致快照，再镜像文件并上传快照；
@@ -148,7 +143,7 @@ async fn settle_local_modified(
 async fn run_push(
     manager: &DbManager,
     paths: &ResolvedPaths,
-) -> AppResult<(String, Option<u32>, Option<DateTime<Utc>>)> {
+) -> AppResult<(String, Option<u32>, Option<i64>)> {
     local_db_path(paths)?;
     let remote_dir = {
         let paths = paths.clone();
@@ -542,7 +537,7 @@ mod tests {
             .unwrap();
         assert_eq!(changes(&paths), (Some(true), Some(false)));
 
-        fs::write(remote.join("app-29991231-235959.db"), b"x").unwrap();
+        fs::write(remote.join("app-29991231-235959+0800.db"), b"x").unwrap();
         assert_eq!(changes(&paths), (Some(true), Some(true)));
 
         cleanup(manager, base, remote).await;
@@ -709,7 +704,7 @@ mod tests {
         let manager = connected(&paths).await;
 
         let future = i64::from(supported_schema_version()) + 1;
-        write_snapshot_with_version(&remote.join("app-20990101-0000.db"), future).await;
+        write_snapshot_with_version(&remote.join("app-20990101-000000+0800.db"), future).await;
 
         let err = pull_idle(&manager, &paths).await.unwrap_err();
         assert!(err.to_string().contains("更高版本"));
@@ -726,7 +721,11 @@ mod tests {
         let remote = temp_dir("corrupt-remote");
         let paths = build_paths(&base, &remote);
         let manager = connected(&paths).await;
-        fs::write(remote.join("app-20990101-0000.db"), b"not a database").unwrap();
+        fs::write(
+            remote.join("app-20990101-000000+0800.db"),
+            b"not a database",
+        )
+        .unwrap();
 
         let err = pull_idle(&manager, &paths).await.unwrap_err();
 

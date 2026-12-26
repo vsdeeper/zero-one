@@ -3,7 +3,7 @@ import type { Direction, SyncChanges } from '../../types';
 export type Props = {
   direction: Direction;
   /** 本机库最后修改时间 */
-  localTime?: string | null;
+  localTime?: number | null;
   /** 云盘最新快照的推送时间（取自文件名） */
   remoteTime?: Date | null;
   changes: SyncChanges;

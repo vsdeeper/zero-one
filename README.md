@@ -102,7 +102,7 @@ cargo test               # 同时生成 ts-rs 绑定与 Rust 常量到前端
 
 工作台「数据同步」卡片触发，经 IPC 调用 `services::sync`。只镜像本地 `data/` 与带 `.app-sync` 标记的云盘根；主库及其副档、同步管道临时文件、云盘快照与标记在镜像时跳过。`settings.json`、`sync.json`、`workspaces.json` 等本机文件不上云盘。
 
-云盘目录在卡片里选择并校验后写入 `sync.json`；空目录或已有本应用快照的目录会写入/补写 `.app-sync`，缺标记则拒绝同步。推送用 `VACUUM INTO` 导出含 WAL 已提交数据的一致快照，再镜像资源并上传为云盘 `app-YYYYMMDD-HHmmss.db`（保留最近 3 份）。拉取先把最新快照落到 `app.db.partial` 做完整性与 schema 校验，通过后备份本机为 `app.db.bak`、关池、镜像资源并替换本地库（覆盖不可撤销，需二次确认）。
+云盘目录在卡片里选择并校验后写入 `sync.json`；空目录或已有本应用快照的目录会写入/补写 `.app-sync`，缺标记则拒绝同步。推送用 `VACUUM INTO` 导出含 WAL 已提交数据的一致快照，再镜像资源并上传为云盘 `app-YYYYMMDD-HHmmss±HHMM.db`（本机时间加时区偏移，保留最近 3 份）。拉取先把最新快照落到 `app.db.partial` 做完整性与 schema 校验，通过后备份本机为 `app.db.bak`、关池、镜像资源并替换本地库（覆盖不可撤销，需二次确认）。
 
 push/pull 串行执行，同步中退出会等待完成。细则见 [agent-rules/project/data-sync.md](agent-rules/project/data-sync.md)。平台受限能力见 [docs/应用平台差异说明.md](docs/应用平台差异说明.md)。
 

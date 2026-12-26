@@ -11,11 +11,13 @@ describe('datetime utils', () => {
     const value = new Date(2026, 11, 11, 9, 5, 7);
     expect(formatDateTime(value)).toBe('2026-12-11 09:05:07');
     expect(formatDateTime(value, DATE_TIME_MINUTE_FORMAT)).toBe('2026-12-11 09:05');
+    expect(formatDateTime(value.getTime())).toBe('2026-12-11 09:05:07');
   });
 
   it('formatRelativeTime 输出中文相对时间', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 11, 11, 12, 0, 0));
     expect(formatRelativeTime(new Date(2026, 11, 11, 11, 57, 0))).toBe('3 分钟前');
+    expect(formatRelativeTime(new Date(2026, 11, 11, 11, 57, 0).getTime())).toBe('3 分钟前');
   });
 });

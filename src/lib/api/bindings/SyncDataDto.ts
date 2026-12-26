@@ -6,7 +6,11 @@ import type { SyncResultKind } from "./SyncResultKind";
  * 跨 IPC 返回的同步数据：云盘目录配置 + 最近一次同步状态。
  * 与 `sync.json` 的持久化结构分离，存储字段演进不会直接改变前端契约。
  */
-export type SyncDataDto = { remoteDataDir: string, lastDirection?: SyncDirection | null, lastStatus?: SyncResultKind | null, lastSyncedAt?: string | null, snapshotName?: string | null, errorMessage?: string | null, 
+export type SyncDataDto = { remoteDataDir: string, lastDirection?: SyncDirection | null, lastStatus?: SyncResultKind | null, 
+/**
+ * 最近同步时间，Unix 毫秒时间戳
+ */
+lastSyncedAt?: number | null, snapshotName?: string | null, errorMessage?: string | null, 
 /**
  * 最近一次写入/拉取快照时记录的 schema 版本，用于阻止旧版应用拉取新版库
  */

@@ -22,8 +22,8 @@ export default function SidePanel({ label, time, tag, warning }: Props) {
           </Tooltip>
         ) : null}
       </Flex>
-      <Typography.Text strong>{time ? formatDateTime(time) : EMPTY_TEXT}</Typography.Text>
-      {time ? (
+      <Typography.Text strong>{time != null ? formatDateTime(time) : EMPTY_TEXT}</Typography.Text>
+      {time != null ? (
         <Typography.Text type="secondary" className={styles.small}>
           {formatRelativeTime(time)}
         </Typography.Text>

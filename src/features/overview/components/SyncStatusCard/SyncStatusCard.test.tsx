@@ -1,6 +1,7 @@
 ﻿import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { formatDateTime } from '@/utils/datetime';
 import { renderWithProviders } from '@tests/render';
 
 const { getSyncData, getSyncPreview, setSyncConfig, pushSync, pullSync, openMock } = vi.hoisted(
@@ -26,7 +27,7 @@ import SyncStatusCard from './SyncStatusCard';
 const preview = {
   remoteDir: 'D:/cloud',
   remoteDirExists: true,
-  localDbModified: '2026-01-01T00:00:00Z',
+  localDbModified: 1767225600000,
   snapshots: [],
   latestSnapshot: null,
   localChanged: null,
@@ -63,11 +64,12 @@ describe('SyncStatusCard', () => {
       remoteDataDir: 'D:/cloud',
       lastDirection: 'push',
       lastStatus: 'success',
-      lastSyncedAt: '2026-01-01T00:00:00Z',
+      lastSyncedAt: 1767225600000,
     });
     renderCard();
 
     expect(await screen.findByText('D:/cloud')).toBeInTheDocument();
+    expect(screen.getByText(formatDateTime(1767225600000))).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /推送到云盘/ })).toBeEnabled();
     expect(screen.getByRole('button', { name: /从云盘拉取/ })).toBeEnabled();
   });
@@ -107,8 +109,8 @@ describe('SyncStatusCard', () => {
     getSyncData.mockResolvedValue({ remoteDataDir: 'D:/cloud' });
     getSyncPreview.mockResolvedValue({
       ...preview,
-      snapshots: ['app-20260102-1000.db'],
-      latestSnapshot: 'app-20260102-1000.db',
+      snapshots: ['app-20260102-100000+0800.db'],
+      latestSnapshot: 'app-20260102-100000+0800.db',
     });
     pullSync.mockRejectedValue(new Error('有对话正在运行，请等待结束后再拉取'));
     renderCard();

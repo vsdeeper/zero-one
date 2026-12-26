@@ -8,4 +8,12 @@ export type WorkspaceDto = { id: string, name: string, rootPath: string, kind: W
 /**
  * 根目录被移动或删除时为 false
  */
-available: boolean, createdAt: string, lastOpenedAt: string, };
+available: boolean, 
+/**
+ * 创建时间，Unix 毫秒时间戳
+ */
+createdAt: number, 
+/**
+ * 最近打开时间，Unix 毫秒时间戳
+ */
+lastOpenedAt: number, };

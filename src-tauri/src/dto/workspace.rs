@@ -21,6 +21,10 @@ pub struct WorkspaceDto {
     pub kind: WorkspaceKind,
     /// 根目录被移动或删除时为 false
     pub available: bool,
-    pub created_at: String,
-    pub last_opened_at: String,
+    /// 创建时间，Unix 毫秒时间戳
+    #[ts(type = "number")]
+    pub created_at: i64,
+    /// 最近打开时间，Unix 毫秒时间戳
+    #[ts(type = "number")]
+    pub last_opened_at: i64,
 }

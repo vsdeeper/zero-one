@@ -25,8 +25,8 @@ const defaultWorkspace: WorkspaceDto = {
   rootPath: 'C:\\app\\workspaces\\default',
   kind: 'default',
   available: true,
-  createdAt: '2026-01-01T00:00:00Z',
-  lastOpenedAt: '2026-01-01T00:00:00Z',
+  createdAt: 1767225600000,
+  lastOpenedAt: 1767225600000,
 };
 
 const projectWorkspace: WorkspaceDto = {
@@ -35,8 +35,8 @@ const projectWorkspace: WorkspaceDto = {
   rootPath: 'D:\\work\\zero-one',
   kind: 'user',
   available: true,
-  createdAt: '2026-01-01T00:00:00Z',
-  lastOpenedAt: '2026-01-01T00:00:00Z',
+  createdAt: 1767225600000,
+  lastOpenedAt: 1767225600000,
 };
 
 describe('useWorkspaces', () => {

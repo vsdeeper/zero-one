@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -31,8 +30,9 @@ pub struct SyncDataDto {
     pub last_direction: Option<SyncDirection>,
     #[ts(optional = nullable)]
     pub last_status: Option<SyncResultKind>,
-    #[ts(optional = nullable)]
-    pub last_synced_at: Option<DateTime<Utc>>,
+    /// 最近同步时间，Unix 毫秒时间戳
+    #[ts(optional = nullable, type = "number | null")]
+    pub last_synced_at: Option<i64>,
     #[ts(optional = nullable)]
     pub snapshot_name: Option<String>,
     #[ts(optional = nullable)]
@@ -49,9 +49,9 @@ pub struct SyncDataDto {
 pub struct SyncPreviewDto {
     pub remote_dir: String,
     pub remote_dir_exists: bool,
-    /// 本地库最后修改时间，取主库与非空 WAL 文件修改时间的较大值
-    #[ts(optional = nullable)]
-    pub local_db_modified: Option<DateTime<Utc>>,
+    /// 本地库最后修改时间，Unix 毫秒时间戳；取主库与非空 WAL 文件修改时间的较大值
+    #[ts(optional = nullable, type = "number | null")]
+    pub local_db_modified: Option<i64>,
     /// 云盘快照，按时间升序（旧 → 新）
     pub snapshots: Vec<String>,
     /// 云盘最新快照，拉取时将使用它；文件名即推送时间

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::dto::sync::{SyncDataDto, SyncDirection, SyncResultKind};
@@ -18,7 +18,7 @@ pub struct SyncData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_status: Option<SyncResultKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_synced_at: Option<DateTime<Utc>>,
+    pub last_synced_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,8 +37,8 @@ pub struct SyncData {
 pub struct SyncBaseline {
     /// 同步后云盘的最新快照；云盘最新快照换了名字即说明其他设备推送过
     pub snapshot_name: String,
-    /// 同步后本地库的修改时间；之后变晚即说明本机有写入
-    pub local_modified: DateTime<Utc>,
+    /// 同步后本地库的修改时间，Unix 毫秒时间戳；之后变晚即说明本机有写入
+    pub local_modified: i64,
 }
 
 impl SyncData {
@@ -70,7 +70,7 @@ impl SyncData {
         direction: SyncDirection,
         snapshot_name: String,
         schema_version: Option<u32>,
-        local_modified: Option<DateTime<Utc>>,
+        local_modified: Option<i64>,
     ) {
         self.baseline = local_modified.map(|local_modified| SyncBaseline {
             snapshot_name: snapshot_name.clone(),
@@ -78,7 +78,7 @@ impl SyncData {
         });
         self.last_direction = Some(direction);
         self.last_status = Some(SyncResultKind::Success);
-        self.last_synced_at = Some(Utc::now());
+        self.last_synced_at = Some(now_millis());
         self.snapshot_name = Some(snapshot_name);
         self.error_message = None;
         self.schema_version = schema_version;
@@ -88,7 +88,7 @@ impl SyncData {
     pub fn record_failure(&mut self, direction: SyncDirection, error: String) {
         self.last_direction = Some(direction);
         self.last_status = Some(SyncResultKind::Failed);
-        self.last_synced_at = Some(Utc::now());
+        self.last_synced_at = Some(now_millis());
         self.snapshot_name = None;
         self.error_message = Some(error);
     }
@@ -135,4 +135,9 @@ impl SyncData {
             schema_version: self.schema_version,
         }
     }
+}
+
+/// 当前时刻的 Unix 毫秒时间戳
+fn now_millis() -> i64 {
+    Utc::now().timestamp_millis()
 }

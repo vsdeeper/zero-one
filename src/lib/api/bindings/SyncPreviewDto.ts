@@ -5,9 +5,9 @@
  */
 export type SyncPreviewDto = { remoteDir: string, remoteDirExists: boolean, 
 /**
- * 本地库最后修改时间，取主库与非空 WAL 文件修改时间的较大值
+ * 本地库最后修改时间，Unix 毫秒时间戳；取主库与非空 WAL 文件修改时间的较大值
  */
-localDbModified?: string | null, 
+localDbModified?: number | null, 
 /**
  * 云盘快照，按时间升序（旧 → 新）
  */

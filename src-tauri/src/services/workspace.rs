@@ -118,7 +118,7 @@ impl WorkspaceService {
             return Ok(());
         }
         self.restore_default_dir()?;
-        let now = now_string();
+        let now = now_millis();
         insert_workspace(
             pool,
             &WorkspaceRow {
@@ -126,7 +126,7 @@ impl WorkspaceService {
                 name: DEFAULT_WORKSPACE_NAME.to_string(),
                 kind: KIND_DEFAULT.to_string(),
                 settings: "{}".to_string(),
-                created_at: now.clone(),
+                created_at: now,
                 last_opened_at: now,
             },
         )
@@ -214,13 +214,13 @@ impl WorkspaceService {
         let rows = list_workspaces(&pool).await?;
         let mut map = self.load_paths()?;
         self.check_conflicts(&root, &rows, &map, None)?;
-        let now = now_string();
+        let now = now_millis();
         let row = WorkspaceRow {
             id: Uuid::new_v4().to_string(),
             name: directory_name(&root),
             kind: KIND_USER.to_string(),
             settings: "{}".to_string(),
-            created_at: now.clone(),
+            created_at: now,
             last_opened_at: now,
         };
         self.reject_if_swapping()?;
@@ -318,7 +318,7 @@ impl WorkspaceService {
                 row.name
             )));
         }
-        touch_workspace(&pool, &row.id, &now_string()).await?;
+        touch_workspace(&pool, &row.id, now_millis()).await?;
         normalize_existing_dir(&root)
     }
 
@@ -440,14 +440,14 @@ impl WorkspaceService {
                 WorkspaceKind::User
             },
             available,
-            created_at: row.created_at.clone(),
-            last_opened_at: row.last_opened_at.clone(),
+            created_at: row.created_at,
+            last_opened_at: row.last_opened_at,
         }
     }
 }
 
-fn now_string() -> String {
-    Utc::now().to_rfc3339()
+fn now_millis() -> i64 {
+    Utc::now().timestamp_millis()
 }
 
 fn directory_name(path: &Path) -> String {
@@ -821,8 +821,8 @@ mod tests {
                 name: "remote-project".into(),
                 kind: KIND_USER.to_string(),
                 settings: "{}".into(),
-                created_at: now_string(),
-                last_opened_at: now_string(),
+                created_at: now_millis(),
+                last_opened_at: now_millis(),
             },
         )
         .await

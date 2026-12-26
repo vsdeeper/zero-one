@@ -2,14 +2,16 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { SyncPreview } from '@/lib/api';
+import { formatDateTime } from '@/utils/datetime';
+import { parseSnapshotTime } from '../utils';
 import SyncConfirmModal from './SyncConfirmModal';
 
 const preview: SyncPreview = {
   remoteDir: 'D:/cloud',
   remoteDirExists: true,
-  localDbModified: '2026-01-01T00:00:00Z',
-  snapshots: ['app-20260102-1000.db'],
-  latestSnapshot: 'app-20260102-1000.db',
+  localDbModified: 1767225600000,
+  snapshots: ['app-20260102-100000+0800.db'],
+  latestSnapshot: 'app-20260102-100000+0800.db',
   localChanged: false,
   remoteChanged: true,
   prunableSnapshots: [],
@@ -49,7 +51,9 @@ describe('SyncConfirmModal', () => {
     renderModal('pull');
     expect(await screen.findByText('本机数据库')).toBeInTheDocument();
     expect(screen.getByText('云盘最新快照')).toBeInTheDocument();
-    expect(screen.getByText('2026-01-02 10:00:00')).toBeInTheDocument();
+    expect(
+      screen.getAllByText(formatDateTime(parseSnapshotTime('app-20260102-100000+0800.db')!)).length,
+    ).toBeGreaterThan(0);
   });
 
   it('两侧都有改动时都标「有改动」', async () => {

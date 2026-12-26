@@ -217,7 +217,7 @@ mod tests {
     fn adopts_dir_with_snapshots_but_no_marker() {
         let data = temp_dir("adopt-data");
         let remote = temp_dir("adopt-remote");
-        fs::write(remote.join("app-20261207-1816.db"), b"x").unwrap();
+        fs::write(remote.join("app-20261207-181600+0800.db"), b"x").unwrap();
         fs::write(remote.join("settings.json"), b"{}").unwrap();
 
         assert!(set_remote_dir(&paths_for(&data), &remote.to_string_lossy()).is_ok());
@@ -231,7 +231,7 @@ mod tests {
         let data = temp_dir("reuse-data");
         let remote = temp_dir("reuse-remote");
         fs::write(remote.join(SYNC_MARKER_FILE_NAME), b"").unwrap();
-        fs::write(remote.join("app-20261201-1000.db"), b"x").unwrap();
+        fs::write(remote.join("app-20261201-100000+0800.db"), b"x").unwrap();
 
         assert!(set_remote_dir(&paths_for(&data), &remote.to_string_lossy()).is_ok());
         fs::remove_dir_all(&data).unwrap();

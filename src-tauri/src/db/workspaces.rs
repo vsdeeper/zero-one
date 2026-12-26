@@ -11,8 +11,8 @@ pub struct WorkspaceRow {
     pub name: String,
     pub kind: String,
     pub settings: String,
-    pub created_at: String,
-    pub last_opened_at: String,
+    pub created_at: i64,
+    pub last_opened_at: i64,
 }
 
 /// 列出全部工作区，默认工作区在前，其余按创建时间排序
@@ -43,8 +43,8 @@ pub async fn insert_workspace(pool: &DbPool, row: &WorkspaceRow) -> Result<(), s
     .bind(&row.name)
     .bind(&row.kind)
     .bind(&row.settings)
-    .bind(&row.created_at)
-    .bind(&row.last_opened_at)
+    .bind(row.created_at)
+    .bind(row.last_opened_at)
     .execute(pool)
     .await?;
     Ok(())
@@ -70,7 +70,7 @@ pub async fn update_workspace_name(pool: &DbPool, id: &str, name: &str) -> Resul
 }
 
 /// 记录最近打开时间
-pub async fn touch_workspace(pool: &DbPool, id: &str, opened_at: &str) -> Result<(), sqlx::Error> {
+pub async fn touch_workspace(pool: &DbPool, id: &str, opened_at: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE workspaces SET last_opened_at = ? WHERE id = ?")
         .bind(opened_at)
         .bind(id)
@@ -101,6 +101,17 @@ mod tests {
                 .await
                 .unwrap();
         assert!(!columns.iter().any(|name| name == "root_path"));
+        let types: Vec<(String, String)> =
+            sqlx::query_as("SELECT name, type FROM pragma_table_info('workspaces')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(types
+            .iter()
+            .any(|(name, ty)| name == "created_at" && ty == "INTEGER"));
+        assert!(types
+            .iter()
+            .any(|(name, ty)| name == "last_opened_at" && ty == "INTEGER"));
         let sessions: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_sessions'",
         )
