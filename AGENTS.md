@@ -33,7 +33,7 @@ Tauri v2 桌面应用，Rust 负责后端能力（IPC、HTTP、数据库），Re
 - 每次会话都必须生效的约定写在本文件。组件选择、样式、目录分层、同步、本机设置、平台差异与审查展示等细则放在 [agent-rules/](agent-rules/)，按分类存放，默认按需读取。正文默认写可复用约定；只有规则必须绑定本仓库时，才写仓库路径、业务组件名或本项目文件。候选范围只写在各规则 frontmatter 的 `paths` 里；[agent-rules/review/](agent-rules/review/) 下的规则可不写 `paths`，按下面的主动读取句触发。
 - [agent-rules/AGENTS.md](agent-rules/AGENTS.md) 是嵌套说明，不会随会话自动加载。通常要等读取了 [agent-rules/](agent-rules/) 下的文件才会附上；只改 `src/` 里的 tsx，一般不会自动带上。
 - **何时主动读取**：动手改前端、后端、同步、本机设置或壳层，写或改 UI，处理依赖组件选择的审查意见，准备跑项目命令，处理依赖下载卡住，或向用户展示 Bugbot / 同类审查结果前，必须主动读取 [agent-rules/AGENTS.md](agent-rules/AGENTS.md)，再按其中说明筛选。展示审查结果前还须读取 [agent-rules/review/bugbot-zh.md](agent-rules/review/bugbot-zh.md)。
-- 长对话被摘要后，嵌套内容可能掉出上下文；若后面还要继续改上述范围，需要再读一次 [agent-rules/AGENTS.md](agent-rules/AGENTS.md)。
+- 已读取的规则（含 [agent-rules/AGENTS.md](agent-rules/AGENTS.md)）全文仍在上下文中时直接沿用，不重复读取；已知文件在读取后有改动，或长对话被摘要后原文已不在时，若还要继续改上述范围，需要重新读取。
 
 ## 测试约定
 
