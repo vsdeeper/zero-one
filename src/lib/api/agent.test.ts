@@ -15,7 +15,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   Channel: ChannelMock,
 }));
 
-import { cancelAgent, startAgent, steerAgent } from './agent';
+import { cancelAgent, executeAgentPlan, getAgentPlan, startAgent, steerAgent } from './agent';
 import { addWorkspace, listWorkspaces, relocateWorkspace, removeWorkspace } from './workspace';
 import { IpcError } from './ipc';
 
@@ -109,6 +109,65 @@ describe('agent api', () => {
     invokeMock.mockResolvedValue(undefined);
     await cancelAgent('s1', 1);
     expect(invokeMock).toHaveBeenCalledWith('agent_cancel', { sessionId: 's1', turnId: 1 });
+  });
+
+  it('把询问和计划模式作为独立参数传给后端', async () => {
+    invokeMock.mockResolvedValue(undefined);
+    await startAgent(
+      {
+        sessionId: 's1',
+        turnId: 1,
+        input: '先做计划',
+        providerId: 'deepseek',
+        model: 'deepseek-flash',
+        baseUrl: null,
+        reasoningEnabled: false,
+        reasoningEffort: null,
+        maxOutputTokens: null,
+        workspaceId: 'w1',
+        mode: 'plan',
+      },
+      vi.fn(),
+    );
+    expect(invokeMock).toHaveBeenCalledWith(
+      'agent_start',
+      expect.objectContaining({
+        mode: 'plan',
+        request: expect.not.objectContaining({ mode: expect.anything() }),
+      }),
+    );
+  });
+
+  it('读取计划并用 Channel 执行计划', async () => {
+    invokeMock
+      .mockResolvedValueOnce({ plan: { id: 'p1', title: '计划' }, body: '正文' })
+      .mockResolvedValueOnce(undefined);
+    await expect(getAgentPlan('s1', 'p1')).resolves.toEqual({
+      plan: { id: 'p1', title: '计划' },
+      body: '正文',
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith('agent_get_plan', {
+      sessionId: 's1',
+      planId: 'p1',
+    });
+    await executeAgentPlan(
+      {
+        sessionId: 's1',
+        planId: 'p1',
+        turnId: 2,
+        providerId: 'deepseek',
+        model: 'deepseek-flash',
+        baseUrl: null,
+        reasoningEnabled: false,
+        reasoningEffort: null,
+        maxOutputTokens: null,
+      },
+      vi.fn(),
+    );
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      'agent_execute_plan',
+      expect.objectContaining({ request: expect.objectContaining({ planId: 'p1' }) }),
+    );
   });
 
   it('插话带上 request 与 Channel，并返回处理结果', async () => {

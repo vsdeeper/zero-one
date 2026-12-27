@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::dto::agent::AgentEventDto;
+use crate::dto::agent::{AgentEventDto, PlanDto};
 use crate::services::agent::config::MAIN_AGENT_ID;
 
 /// 事件出口：内部始终带 agent_id，主 agent 的 parent 为空
@@ -12,6 +12,16 @@ pub struct EventSink {
     agent_id: String,
     parent_agent_id: Option<String>,
     emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
+}
+
+impl std::fmt::Debug for EventSink {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EventSink")
+            .field("session_id", &self.session_id)
+            .field("agent_id", &self.agent_id)
+            .finish()
+    }
 }
 
 impl EventSink {
@@ -164,6 +174,15 @@ impl EventSink {
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
             message,
+        });
+    }
+
+    pub fn plan_updated(&self, plan: PlanDto) {
+        (self.emit)(AgentEventDto::PlanUpdated {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            plan,
         });
     }
 }

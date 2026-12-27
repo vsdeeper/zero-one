@@ -56,7 +56,7 @@ export default function WorkspaceBar({
       )}
       {selected && !isDefault && (
         <Popconfirm
-          title="移除后只删除工作区登记，不会删除项目文件夹。确定移除？"
+          title="移除后会删除工作区登记与本机计划文件，不会删除项目文件夹。确定移除？"
           okText="移除"
           cancelText="取消"
           okButtonProps={{ danger: true }}

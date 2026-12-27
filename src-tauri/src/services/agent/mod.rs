@@ -3,6 +3,7 @@
 pub mod config;
 pub mod context;
 pub mod events;
+pub mod plan;
 pub mod runner;
 pub mod session;
 pub mod steer;

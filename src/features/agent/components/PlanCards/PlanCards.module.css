@@ -1,0 +1,13 @@
+.list {
+  flex: none;
+  margin-bottom: var(--app-margin-xs);
+}
+
+.card {
+  width: 100%;
+}
+
+.summary {
+  margin-bottom: 0 !important;
+  white-space: pre-wrap;
+}

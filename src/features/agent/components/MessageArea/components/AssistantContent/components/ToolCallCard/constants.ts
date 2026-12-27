@@ -4,6 +4,11 @@ export const TOOL_DISPLAY_NAMES: Record<string, string> = {
   list_dir: '读取目录',
   glob: '查找文件',
   grep: '搜索内容',
+  edit_file: '编辑文件',
+  write_file: '写入文件',
+  submit_plan: '提交计划',
+  discard_plan: '撤销计划',
+  start_plan: '开始执行计划',
 };
 
 /** 工具参数名在卡片上显示的中文名称 */
@@ -14,6 +19,11 @@ export const TOOL_ARGUMENT_LABELS: Record<string, string> = {
   end_line: '结束行',
   glob: '文件过滤',
   case_insensitive: '忽略大小写',
+  content: '内容',
+  old_text: '原文本',
+  new_text: '新文本',
+  title: '标题',
+  summary: '摘要',
 };
 
 /** 按工具区分含义不同的参数名 */

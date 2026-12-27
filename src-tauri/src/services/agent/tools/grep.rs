@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::sandbox::{ensure_exists, resolve_in_workspace};
 use super::{
     cancelled_output, relative_display, required_string, string_arg, Access, Tool, ToolContext,
-    ToolOutput, READ_GUIDANCE,
+    ToolOutput,
 };
 
 pub struct GrepTool;
@@ -235,6 +235,5 @@ fn search(
             .unwrap_or_default();
         return ToolOutput::ok(format!("没有找到匹配 {pattern} 的内容{filter}"));
     }
-    let _ = READ_GUIDANCE;
     ToolOutput::ok(lines.join("\n"))
 }

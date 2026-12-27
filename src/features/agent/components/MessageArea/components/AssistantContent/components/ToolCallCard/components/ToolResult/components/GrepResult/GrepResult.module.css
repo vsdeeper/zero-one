@@ -1,0 +1,69 @@
+/* 卡片底色与页面不同；滑块颜色跟 Listy 一致，宽度沿用全局。默认藏起，滚动或悬停再显示 */
+.body {
+  --scrollbar-color: transparent;
+  --scrollbar-hover-color: transparent;
+}
+
+.body.visible {
+  --scrollbar-color: var(--app-color-split);
+  --scrollbar-hover-color: var(--app-color-split);
+}
+
+/* Chromium 只改变量时不一定重绘滑块，显隐要直接改 thumb 背景 */
+@supports selector(::-webkit-scrollbar) {
+  .body::-webkit-scrollbar-thumb,
+  .body::-webkit-scrollbar-thumb:hover {
+    background: transparent !important;
+  }
+
+  .body.visible::-webkit-scrollbar-thumb,
+  .body.visible::-webkit-scrollbar-thumb:hover {
+    background: var(--app-color-split) !important;
+  }
+}
+
+.path {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 每个文件分组的最后一条结果不画底边，避免紧贴下一个分组头 */
+.list :global(.ant-listy-group-section > .ant-listy-item:last-child) {
+  border-bottom: none;
+}
+
+.count {
+  flex: none;
+  color: var(--app-color-text-tertiary);
+  font-size: var(--app-font-size-sm);
+}
+
+.line {
+  flex: none;
+  color: var(--app-color-text-tertiary);
+  font-family: var(--app-font-family-code);
+  font-size: var(--app-font-size-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--app-line-height-sm);
+  text-align: right;
+  user-select: none;
+}
+
+.snippet {
+  flex: 1;
+  min-width: 0;
+}
+
+.snippet :global(.ant-typography) {
+  font-family: var(--app-font-family-code);
+}
+
+.unparsed {
+  padding: var(--app-padding-xxs) var(--app-padding-sm);
+}
+
+.loadMore {
+  align-self: flex-start;
+  margin-block: var(--app-padding-xxs);
+  margin-inline: var(--app-padding-xs);
+}

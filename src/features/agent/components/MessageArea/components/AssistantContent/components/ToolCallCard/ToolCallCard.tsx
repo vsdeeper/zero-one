@@ -6,7 +6,7 @@ import ToolResult from './components/ToolResult';
 import ToolText from './components/ToolText';
 import styles from './ToolCallCard.module.css';
 import type { ToolCallCardProps } from './types';
-import { displayName, formatDuration, formatToolContent } from './utils';
+import { displayName, formatDuration, formatToolContent, hasToolResultDetails } from './utils';
 
 /** 工具调用卡片：耗时跟在工具名后弱化显示，使用情况放在标题下方的描述中，展开内容只放结果；执行中用标题闪动表示，不显示状态图标 */
 function ToolCallCard({ part }: ToolCallCardProps) {
@@ -22,7 +22,7 @@ function ToolCallCard({ part }: ToolCallCardProps) {
     running,
     workspaceRoot: part.workspaceRoot,
   });
-  const hasDetails = content.items.length > 0 || content.text != null || content.file != null;
+  const hasDetails = hasToolResultDetails(part.name, content);
   const name = displayName(part.name);
   return (
     <ThoughtChain
@@ -53,7 +53,7 @@ function ToolCallCard({ part }: ToolCallCardProps) {
           blink: running,
           collapsible: true,
           content: hasDetails ? (
-            <ToolResult content={content} workspaceRoot={part.workspaceRoot} />
+            <ToolResult toolName={part.name} content={content} workspaceRoot={part.workspaceRoot} />
           ) : undefined,
         },
       ]}

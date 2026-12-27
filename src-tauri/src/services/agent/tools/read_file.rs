@@ -1,13 +1,11 @@
-use std::fs::File;
-use std::io::BufReader;
+use std::fs;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use super::sandbox::{ensure_exists, resolve_in_workspace};
-use super::{
-    cancelled_output, required_string, Access, Tool, ToolContext, ToolOutput, READ_GUIDANCE,
-};
+use super::sandbox::{resolve_for_read, FileTarget};
+use super::{cancelled_output, required_string, Access, Tool, ToolContext, ToolOutput};
+use crate::dto::agent::PlanStatus;
 
 pub struct ReadFile;
 
@@ -55,24 +53,75 @@ impl Tool for ReadFile {
                 return ToolOutput::error("start_line 不能大于 end_line");
             }
         }
-        let path = match resolve_in_workspace(ctx, &path_arg) {
-            Ok(path) => path,
+        let (path, target) = match resolve_for_read(ctx, &path_arg).await {
+            Ok(value) => value,
             Err(message) => return ToolOutput::error(message),
         };
-        if let Err(message) = ensure_exists(&path, &path_arg) {
-            return ToolOutput::error(message);
-        }
-        if path.is_dir() {
-            return ToolOutput::error(format!("{path_arg} 是目录，请使用 list_dir"));
+        let snapshot = if target == FileTarget::Plan {
+            match ctx.current_plan.as_ref() {
+                Some(plan) => {
+                    let record = plan.record.lock().await;
+                    if record.status == PlanStatus::Running {
+                        match record.execution_body.clone() {
+                            Some(body) => Some(body),
+                            None => {
+                                return ToolOutput::error("计划执行快照不可用");
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if snapshot.is_none() {
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    return ToolOutput::error(format!("{path_arg} 是目录，请使用 list_dir"));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    ctx.read_state.forget(&path);
+                    return ToolOutput::error(format!("路径 {path_arg} 不存在"));
+                }
+                Err(err) => {
+                    return ToolOutput::error(format!("无法访问 {path_arg}: {err}"));
+                }
+            }
         }
 
+        let state_ctx = ctx.clone();
         let ctx = ctx.clone();
         let ranged = start.is_some() || end.is_some();
+        let task_path = path.clone();
+        let task_bytes = snapshot;
         let task = tokio::task::spawn_blocking(move || {
-            read_lines(&ctx, &path, &path_arg, start, end, ranged)
+            read_lines(&ctx, &task_path, &path_arg, task_bytes, start, end, ranged)
         });
         match task.await {
-            Ok(output) => output,
+            Ok((output, bytes)) => {
+                if !output.is_error {
+                    if let Some(bytes) = bytes {
+                        state_ctx.read_state.record(&path, &bytes);
+                        if target == FileTarget::Plan {
+                            if let Some(plan) = &state_ctx.current_plan {
+                                let mut record = plan.record.lock().await;
+                                if record.status == PlanStatus::Running {
+                                    if record.refresh_required {
+                                        record.refresh_read_body = Some(bytes.clone());
+                                    }
+                                } else {
+                                    record.observed_body = Some(bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+                output
+            }
             Err(err) => ToolOutput::error(format!("读取文件失败: {err}")),
         }
     }
@@ -93,35 +142,40 @@ fn read_lines(
     ctx: &ToolContext,
     path: &std::path::Path,
     display: &str,
+    snapshot: Option<Vec<u8>>,
     start: Option<u64>,
     end: Option<u64>,
     ranged: bool,
-) -> ToolOutput {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) => return ToolOutput::error(format!("无法打开 {display}: {err}")),
-    };
-    let mut reader = BufReader::new(file);
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        if ctx.cancel.is_cancelled() {
-            return cancelled_output();
-        }
-        match std::io::Read::read(&mut reader, &mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                if chunk[..read].contains(&0) {
-                    return ToolOutput::error(format!("{display} 是二进制文件，无法按文本读取"));
-                }
-                bytes.extend_from_slice(&chunk[..read]);
+) -> (ToolOutput, Option<Vec<u8>>) {
+    if ctx.cancel.is_cancelled() {
+        return (cancelled_output(), None);
+    }
+    let bytes = match snapshot {
+        Some(bytes) => bytes,
+        None => match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return (
+                    ToolOutput::error(format!("无法打开 {display}: {err}")),
+                    None,
+                )
             }
-            Err(err) => return ToolOutput::error(format!("读取 {display} 失败: {err}")),
-        }
+        },
+    };
+    if bytes.contains(&0) {
+        return (
+            ToolOutput::error(format!("{display} 是二进制文件，无法按文本读取")),
+            None,
+        );
     }
     let text = match std::str::from_utf8(&bytes) {
         Ok(text) => text,
-        Err(_) => return ToolOutput::error(format!("{display} 不是 UTF-8 编码，无法按文本读取")),
+        Err(_) => {
+            return (
+                ToolOutput::error(format!("{display} 不是 UTF-8 编码，无法按文本读取")),
+                None,
+            )
+        }
     };
 
     let first = start.unwrap_or(1);
@@ -132,7 +186,7 @@ fn read_lines(
     if !text.is_empty() {
         for line in text.split_inclusive('\n') {
             if ctx.cancel.is_cancelled() {
-                return cancelled_output();
+                return (cancelled_output(), None);
             }
             line_no += 1;
             if line_no < first {
@@ -149,13 +203,15 @@ fn read_lines(
     }
 
     if line_no == 0 && !ranged {
-        return ToolOutput::ok(format!("{display} 是空文件"));
+        return (ToolOutput::ok(format!("{display} 是空文件")), Some(bytes));
     }
     if ranged && selected == 0 {
-        return ToolOutput::error(format!("{display} 共 {line_no} 行，指定的行范围没有内容"));
+        return (
+            ToolOutput::error(format!("{display} 共 {line_no} 行，指定的行范围没有内容")),
+            None,
+        );
     }
-    let _ = READ_GUIDANCE;
-    ToolOutput::ok(output)
+    (ToolOutput::ok(output), Some(bytes))
 }
 
 #[cfg(test)]
@@ -168,6 +224,11 @@ mod tests {
             workspace_root: root.to_path_buf(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),
+            mode: crate::dto::agent::RunMode::Execute,
+            current_plan: None,
+            read_state: std::sync::Arc::new(crate::services::agent::tools::ReadState::new()),
+            plan_turn: std::sync::Arc::new(crate::services::agent::tools::PlanTurnState::default()),
+            events: None,
         }
     }
 
@@ -246,6 +307,8 @@ mod tests {
 
     #[test]
     fn description_guides_range_reading() {
-        assert!(ReadFile.description().contains(READ_GUIDANCE));
+        assert!(ReadFile.description().contains(
+            "查找特定内容时，先用 grep 定位，再用 read_file 指定行范围读取附近内容；需要了解整个文件时，再读取整个文件。"
+        ));
     }
 }

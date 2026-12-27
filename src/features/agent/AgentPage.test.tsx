@@ -179,6 +179,11 @@ function createChat(overrides: Partial<AgentChatController> = {}): AgentChatCont
   return {
     messages: [],
     running: false,
+    runningMode: undefined,
+    mode: 'execute',
+    setMode: vi.fn(),
+    plans: [],
+    executingPlanId: undefined,
     modelOptions: [
       {
         value: 'deepseek::deepseek-flash',
@@ -213,6 +218,8 @@ function createChat(overrides: Partial<AgentChatController> = {}): AgentChatCont
     workspaceId: 'default',
     selectWorkspace: vi.fn(),
     send: vi.fn(async () => true),
+    executePlan: vi.fn(async () => true),
+    loadPlan: vi.fn(async () => undefined),
     cancel: vi.fn(async () => undefined),
     ...overrides,
   };
@@ -666,7 +673,9 @@ describe('AgentPage', () => {
 
     await user.click(screen.getByRole('button', { name: /^移\s*除$/ }));
     expect(
-      await screen.findByText('移除后只删除工作区登记，不会删除项目文件夹。确定移除？'),
+      await screen.findByText(
+        '移除后会删除工作区登记与本机计划文件，不会删除项目文件夹。确定移除？',
+      ),
     ).toBeInTheDocument();
   });
 
@@ -974,6 +983,86 @@ describe('AgentPage', () => {
     expect(screen.getByText('代码结论')).toBeInTheDocument();
   });
 
+  it('写入和编辑工具使用中文名称与自然语言描述，不展示原始参数', () => {
+    const chat = createChat({
+      messages: [
+        { id: '1', role: 'user', content: '改一下文件', streaming: false },
+        {
+          id: '2',
+          role: 'assistant',
+          parts: [
+            {
+              id: 'tool1',
+              kind: 'tool',
+              text: '',
+              startedAt: 0,
+              endedAt: 1500,
+              callId: 'c1',
+              name: 'write_file',
+              arguments: JSON.stringify({ path: 'src/main.ts', content: 'const value = 1;\n' }),
+              workspaceRoot: 'D:\\work\\zero-one',
+              output: '已写入 src/main.ts（+1 -0 行）',
+              toolStatus: 'success',
+            },
+            {
+              id: 'tool2',
+              kind: 'tool',
+              text: '',
+              startedAt: 0,
+              endedAt: 200,
+              callId: 'c2',
+              name: 'edit_file',
+              arguments: JSON.stringify({
+                path: 'src/main.ts',
+                old_text: 'const value = 1;',
+                new_text: 'const value = 2;',
+              }),
+              workspaceRoot: 'D:\\work\\zero-one',
+              output: '已写入 src/main.ts（+1 -1 行）',
+              toolStatus: 'success',
+            },
+            {
+              id: 'tool3',
+              kind: 'tool',
+              text: '',
+              startedAt: 0,
+              endedAt: 100,
+              callId: 'c3',
+              name: 'submit_plan',
+              arguments: JSON.stringify({
+                title: '修复登录',
+                summary: '调整表单校验并补充测试',
+              }),
+              output: '计划标题、摘要和正文提交状态已更新',
+              toolStatus: 'success',
+            },
+          ],
+          streaming: false,
+          startedAt: 0,
+          endedAt: 200,
+        },
+      ],
+    });
+    renderWithProviders(<AgentPage chat={chat} />);
+
+    const writeNode = screen.getByText('写入文件').closest('.ant-thought-chain-node');
+    expect(writeNode?.querySelector('.ant-thought-chain-node-description')).toHaveTextContent(
+      '写入 D:\\work\\zero-one\\src\\main.ts 文件，共 1 行。',
+    );
+    const editNode = screen.getByText('编辑文件').closest('.ant-thought-chain-node');
+    expect(editNode?.querySelector('.ant-thought-chain-node-description')).toHaveTextContent(
+      '编辑 D:\\work\\zero-one\\src\\main.ts 文件，新增 1 行、删除 1 行。',
+    );
+    const planNode = screen.getByText('提交计划').closest('.ant-thought-chain-node');
+    expect(planNode?.querySelector('.ant-thought-chain-node-description')).toHaveTextContent(
+      '「修复登录」：调整表单校验并补充测试。',
+    );
+    expect(screen.queryByText('write_file')).not.toBeInTheDocument();
+    expect(screen.queryByText('edit_file')).not.toBeInTheDocument();
+    expect(screen.queryByText('submit_plan')).not.toBeInTheDocument();
+    expect(screen.queryByText(/content:/)).not.toBeInTheDocument();
+  });
+
   it('思考进行中用标题闪动表示，结束后停止闪动', () => {
     const reasoning = {
       id: 'r1',
@@ -1143,7 +1232,9 @@ describe('AgentPage', () => {
     expect(summary).toBeInTheDocument();
     expect(summary).toHaveClass(toolTextStyles.text);
     openPath.mockResolvedValue(undefined);
-    await user.click(screen.getByRole('link', { name: 'D:\\work\\zero-one' }));
+    const link = screen.getByRole('link', { name: 'D:\\work\\zero-one' });
+    expect(link).not.toHaveAttribute('title');
+    await user.click(link);
     expect(openPath).toHaveBeenCalledWith('D:\\work\\zero-one', 'D:\\work\\zero-one');
     const first = screen.getByText('.claude/');
     const second = screen.getByText('.cursor/');
@@ -1162,6 +1253,49 @@ describe('AgentPage', () => {
       'width: 100%',
     );
     expect(first.closest('.ant-listy')?.getAttribute('style')).toContain('width: 100%');
+  });
+
+  it('读取计划文件时去掉扩展前缀并可通过系统默认程序打开', async () => {
+    const user = userEvent.setup();
+    const extended = '\\\\?\\C:\\Users\\Administrator\\.zeroone\\plans\\w1\\p1.md';
+    const expected = 'C:\\Users\\Administrator\\.zeroone\\plans\\w1\\p1.md';
+    const chat = createChat({
+      messages: [
+        {
+          id: '2',
+          role: 'assistant',
+          parts: [
+            {
+              id: 'tool1',
+              kind: 'tool',
+              text: '',
+              startedAt: 0,
+              endedAt: 12,
+              callId: 'c1',
+              name: 'read_file',
+              arguments: JSON.stringify({ path: extended }),
+              workspaceRoot: 'D:\\work\\zero-one',
+              output: '     1|# 计划',
+              toolStatus: 'success',
+            },
+          ],
+          streaming: false,
+          startedAt: 0,
+          endedAt: 12,
+        },
+      ],
+    });
+    renderWithProviders(<AgentPage chat={chat} />);
+    await screen.findByText('C:\\app\\workspaces\\default');
+    await user.click(screen.getByText('读取文件'));
+    const link = await screen.findByRole('link', { name: expected });
+    expect(link).not.toHaveAttribute('title');
+    await user.hover(link);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(screen.queryByText(/\\\\\?\\/)).not.toBeInTheDocument();
+    openPath.mockResolvedValue(undefined);
+    await user.click(link);
+    expect(openPath).toHaveBeenCalledWith(expected, 'D:\\work\\zero-one');
   });
 
   it('目录结果较多时展开只渲染可视区域附近的条目', async () => {
@@ -1271,7 +1405,7 @@ describe('AgentPage', () => {
     ).toBeInTheDocument();
     openPath.mockResolvedValue(undefined);
     const pathLink = screen.getByRole('link', { name: '.claude/' });
-    expect(pathLink).toHaveClass('ant-typography-ellipsis');
+    expect(pathLink).not.toHaveClass('ant-typography-ellipsis');
     await user.click(pathLink);
     expect(openPath).toHaveBeenCalledWith('D:\\work\\zero-one\\.claude', 'D:\\work\\zero-one');
     await user.click(screen.getByRole('link', { name: 'src/main.rs' }));
@@ -1342,6 +1476,55 @@ describe('AgentPage', () => {
     );
   });
 
+  it('搜索内容成功后按文件分组展示，不进入通用路径列表', async () => {
+    const user = userEvent.setup();
+    const chat = createChat({
+      messages: [
+        {
+          id: '2',
+          role: 'assistant',
+          parts: [
+            {
+              id: 'tool1',
+              kind: 'tool',
+              text: '',
+              startedAt: 0,
+              endedAt: 324,
+              callId: 'c1',
+              name: 'grep',
+              arguments: '{"pattern":"章节|顺序","path":"docs"}',
+              workspaceRoot: 'D:\\work\\zero-one',
+              output:
+                'docs/guide.md:83:| A. 解析 | 章节顺序 |\ndocs/guide.md:126:产出统一结构\ndocs/guide.md:146:顺序说明',
+              toolStatus: 'success',
+            },
+          ],
+          streaming: false,
+          startedAt: 0,
+          endedAt: 324,
+        },
+      ],
+    });
+    renderWithProviders(<AgentPage chat={chat} />);
+    await screen.findByText('C:\\app\\workspaces\\default');
+    const description = screen
+      .getByText('搜索内容')
+      .closest('.ant-thought-chain-node')
+      ?.querySelector('.ant-thought-chain-node-description');
+    expect(description).toHaveTextContent(
+      '在 D:\\work\\zero-one\\docs 中搜索 章节|顺序，共 3 个结果，涉及 1 个文件。',
+    );
+    await user.click(screen.getByText('搜索内容'));
+
+    const link = await screen.findByRole('link', { name: 'docs/guide.md' });
+    expect(link).not.toHaveAttribute('title');
+    await user.hover(link);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(screen.getByText('3 处')).toBeInTheDocument();
+    expect(screen.getByText('83')).toBeInTheDocument();
+    expect(document.querySelector('.ant-listy-group-header')).not.toBeNull();
+  });
+
   it('插话分隔线始终标明插话，取消后也不改文案', () => {
     const chat = createChat({
       messages: [
@@ -1392,6 +1575,74 @@ describe('AgentPage', () => {
     });
     renderWithProviders(<AgentPage chat={chat} />);
     expect(screen.getByText('已达上限')).toBeInTheDocument();
+  });
+
+  it('计划卡可由隐藏按钮和计划标签切换显隐，标签栏在有计划时始终保留', async () => {
+    const user = userEvent.setup();
+    const chat = createChat({
+      plans: [
+        {
+          id: 'p1',
+          workspaceId: 'default',
+          title: '修复同步',
+          summary: '按步骤处理',
+          status: 'pending',
+          bodyAvailable: true,
+          bodyPath: 'C:\\data\\plans\\p1.md',
+        },
+      ],
+    });
+    renderWithProviders(<AgentPage chat={chat} />);
+    await screen.findByText('C:\\app\\workspaces\\default');
+
+    expect(screen.getByText('查看计划')).toBeInTheDocument();
+    expect(screen.getByText('修复同步')).toBeInTheDocument();
+    const tab = screen.getByRole('button', { name: '计划' });
+    expect(tab).toHaveAttribute('aria-pressed', 'true');
+
+    await user.click(screen.getByRole('button', { name: '隐藏计划' }));
+    expect(screen.queryByText('查看计划')).not.toBeInTheDocument();
+    expect(screen.queryByText('修复同步')).not.toBeInTheDocument();
+    const hiddenTab = screen.getByRole('button', { name: '计划' });
+    expect(hiddenTab).toHaveAttribute('aria-pressed', 'false');
+
+    await user.click(hiddenTab);
+    expect(screen.getByText('修复同步')).toBeInTheDocument();
+    const visibleTab = screen.getByRole('button', { name: '计划' });
+    expect(visibleTab).toHaveAttribute('aria-pressed', 'true');
+
+    await user.click(visibleTab);
+    expect(screen.queryByText('修复同步')).not.toBeInTheDocument();
+  });
+
+  it('没有当前计划时不显示计划标签栏和计划卡', async () => {
+    renderWithProviders(<AgentPage chat={createChat()} />);
+    await screen.findByText('C:\\app\\workspaces\\default');
+    expect(screen.queryByRole('button', { name: '计划' })).not.toBeInTheDocument();
+    expect(screen.queryByText('查看计划')).not.toBeInTheDocument();
+  });
+
+  it('计划已撤销时隐藏计划标签栏和计划卡', async () => {
+    renderWithProviders(
+      <AgentPage
+        chat={createChat({
+          plans: [
+            {
+              id: 'p1',
+              workspaceId: 'default',
+              title: '修复同步',
+              summary: '按步骤处理',
+              status: 'discarded',
+              bodyAvailable: true,
+              bodyPath: 'C:\\data\\plans\\p1.md',
+            },
+          ],
+        })}
+      />,
+    );
+    await screen.findByText('C:\\app\\workspaces\\default');
+    expect(screen.queryByRole('button', { name: '计划' })).not.toBeInTheDocument();
+    expect(screen.queryByText('查看计划')).not.toBeInTheDocument();
   });
 
   describe('流式输出时的渲染', () => {

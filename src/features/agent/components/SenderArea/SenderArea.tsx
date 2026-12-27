@@ -1,20 +1,23 @@
 import { PlusOutlined } from '@ant-design/icons';
 import { Sender } from '@ant-design/x';
-import { Button, Flex } from 'antd';
+import { Button, Dropdown, Flex, Tag } from 'antd';
 import { memo, useState } from 'react';
 import ModelCascader from './components/ModelCascader';
+import { MODE_MENU_ITEMS } from './constants';
 import type { SenderAreaProps } from './types';
 import styles from './SenderArea.module.css';
 
 /** 用户输入区：草稿保存在本组件内，输入时不更新会话状态和消息区 */
 function SenderArea({
   running,
+  mode,
   inputDisabled,
   unavailable,
   hasModels,
   cascaderOptions,
   cascaderValue,
   onCascaderChange,
+  onModeChange,
   onSend,
   onCancel,
 }: SenderAreaProps) {
@@ -81,16 +84,37 @@ function SenderArea({
             gap="var(--app-margin-xs)"
             style={{ width: '100%' }}
           >
-            <Button
-              color="default"
-              variant="filled"
-              shape="circle"
-              icon={<PlusOutlined />}
-              aria-label="更多操作"
-              disabled={!hasModels}
-              // 禁用时 antd 会给按钮加上边框色，这里保持无边框，底色仍由 filled 提供
-              styles={{ root: { borderColor: 'transparent' } }}
-            />
+            <Flex align="center" gap="small">
+              <Dropdown
+                trigger={['click']}
+                styles={{ itemIcon: { fontSize: 'var(--app-font-size-lg)' } }}
+                menu={{
+                  items: MODE_MENU_ITEMS,
+                  selectedKeys: mode === 'execute' ? [] : [mode],
+                  onClick: ({ key }) => onModeChange(key as 'ask' | 'plan'),
+                }}
+              >
+                <Button
+                  color="default"
+                  variant="filled"
+                  shape="circle"
+                  icon={<PlusOutlined />}
+                  aria-label="更多操作"
+                  disabled={!hasModels}
+                  styles={{ root: { borderColor: 'transparent' } }}
+                />
+              </Dropdown>
+              {mode !== 'execute' && (
+                <Tag
+                  className={styles.modeTag}
+                  closable
+                  color={mode === 'ask' ? 'success' : 'warning'}
+                  onClose={() => onModeChange('execute')}
+                >
+                  {mode === 'ask' ? '询问' : '计划'}
+                </Tag>
+              )}
+            </Flex>
             <Flex align="center" gap="var(--app-margin-xs)">
               <ModelCascader
                 options={cascaderOptions}

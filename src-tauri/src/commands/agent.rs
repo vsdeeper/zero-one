@@ -4,7 +4,8 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::dto::agent::{
-    AgentEventDto, AgentStartRequestDto, AgentSteerOutcome, AgentSteerRequestDto,
+    AgentEventDto, AgentExecutePlanRequestDto, AgentStartRequestDto, AgentSteerOutcome,
+    AgentSteerRequestDto, PlanDetailDto, RunMode,
 };
 use crate::error::AppResult;
 use crate::state::AppState;
@@ -14,6 +15,7 @@ use crate::state::AppState;
 pub async fn agent_start(
     state: State<'_, AppState>,
     request: AgentStartRequestDto,
+    mode: Option<RunMode>,
     channel: Channel<AgentEventDto>,
 ) -> AppResult<()> {
     let emit = Arc::new(move |event| {
@@ -21,7 +23,14 @@ pub async fn agent_start(
     });
     state
         .agent
-        .start(&state.llm_http, request, None, &state.workspaces, emit)
+        .start_with_mode(
+            &state.llm_http,
+            request,
+            mode.unwrap_or_default(),
+            None,
+            &state.workspaces,
+            emit,
+        )
         .await
 }
 
@@ -30,6 +39,7 @@ pub async fn agent_start(
 pub async fn agent_steer(
     state: State<'_, AppState>,
     request: AgentSteerRequestDto,
+    mode: Option<RunMode>,
     channel: Channel<AgentEventDto>,
 ) -> AppResult<AgentSteerOutcome> {
     let emit = Arc::new(move |event| {
@@ -37,7 +47,40 @@ pub async fn agent_steer(
     });
     state
         .agent
-        .steer(&state.llm_http, request, None, &state.workspaces, emit)
+        .steer_with_mode(
+            &state.llm_http,
+            request,
+            mode.unwrap_or_default(),
+            None,
+            &state.workspaces,
+            emit,
+        )
+        .await
+}
+
+/// 读取当前会话的一份计划；正文缺失时仍返回记录和摘要。
+#[tauri::command]
+pub async fn agent_get_plan(
+    state: State<'_, AppState>,
+    session_id: String,
+    plan_id: String,
+) -> AppResult<PlanDetailDto> {
+    state.agent.get_plan(&session_id, &plan_id).await
+}
+
+/// 用户点击计划卡上的执行；由同一主 agent 继续，不接受模型自行触发。
+#[tauri::command]
+pub async fn agent_execute_plan(
+    state: State<'_, AppState>,
+    request: AgentExecutePlanRequestDto,
+    channel: Channel<AgentEventDto>,
+) -> AppResult<()> {
+    let emit = Arc::new(move |event| {
+        let _ = channel.send(event);
+    });
+    state
+        .agent
+        .execute_plan(&state.llm_http, request, None, &state.workspaces, emit)
         .await
 }
 

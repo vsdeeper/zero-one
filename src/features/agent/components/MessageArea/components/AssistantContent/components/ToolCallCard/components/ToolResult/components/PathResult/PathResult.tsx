@@ -4,7 +4,7 @@ import { useToolResultBodyHeight } from '../../../../../../hooks/use-tool-result
 import styles from './PathResult.module.css';
 import type { PathResultProps } from './types';
 
-/** 目录、查找和搜索返回的路径类结果，用虚拟列表逐条展示 */
+/** 目录和查找返回的路径类结果，用虚拟列表逐条展示 */
 export default function PathResult({ items, workspaceRoot }: PathResultProps) {
   const listHeight = useToolResultBodyHeight();
   const rows = items.map((segments, index) => ({ key: index, segments }));

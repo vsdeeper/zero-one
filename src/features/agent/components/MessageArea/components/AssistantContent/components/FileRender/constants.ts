@@ -1,10 +1,18 @@
-import type { FileOptions } from '@pierre/diffs/react';
+import type { FileDiffOptions, FileOptions } from '@pierre/diffs/react';
 
 /** 文件和代码块沿用库自带的浅色和深色主题，并显示行号 */
 export const FILE_RENDER_OPTIONS = {
   theme: { light: 'pierre-light', dark: 'pierre-dark' },
   overflow: 'scroll',
 } satisfies FileOptions<undefined, undefined>;
+
+/** 工具卡片宽度有限，编辑结果用单列 unified diff，并省略重复的文件标题栏 */
+export const DIFF_RENDER_OPTIONS = {
+  ...FILE_RENDER_OPTIONS,
+  diffStyle: 'unified',
+  diffIndicators: 'classic',
+  disableFileHeader: true,
+} satisfies FileDiffOptions<undefined, undefined>;
 
 /**
  * 深色模式去掉 pierre-dark 自带底色，改用卡片容器色，避免代码区和 Card 背景不一致。

@@ -48,6 +48,11 @@ impl WorkspaceService {
         }
     }
 
+    /// 计划正文与工作区记录共用用户数据根，但位于不同目录。
+    pub fn plans_dir(&self) -> &Path {
+        &self.paths.plans_dir
+    }
+
     #[cfg(test)]
     pub fn db(&self) -> &DbManager {
         &self.db

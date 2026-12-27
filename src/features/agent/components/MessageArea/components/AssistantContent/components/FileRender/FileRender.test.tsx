@@ -3,6 +3,7 @@ import { render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import FileRender from './FileRender';
 import styles from './FileRender.module.css';
+import { normalizeDiffContents } from './utils';
 
 const MARKDOWN_COMPONENTS = { code: FileRender };
 
@@ -21,6 +22,13 @@ afterEach(() => {
 });
 
 describe('FileRender', () => {
+  it('保留只有尾换行变化的编辑差异', () => {
+    expect(normalizeDiffContents('a', 'a\n')).toEqual(['a', 'a\n']);
+    expect(normalizeDiffContents('a\n', 'a')).toEqual(['a\n', 'a']);
+    expect(normalizeDiffContents('a', 'b')).toEqual(['a\n', 'b\n']);
+    expect(normalizeDiffContents('a\n', 'b\n')).toEqual(['a\n', 'b\n']);
+  });
+
   it('带语言的代码块用 @pierre/diffs 渲染内容和语言标题', async () => {
     const { container } = render(
       <XMarkdown

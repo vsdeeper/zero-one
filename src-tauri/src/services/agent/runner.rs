@@ -10,10 +10,19 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::config::AgentConfig;
-use super::context::{build_workspace_context, workspace_context_path, WORKSPACE_CONTEXT_PREFIX};
+use super::context::{
+    build_current_mode, build_environment_context, build_mode_context, build_plan_context,
+    build_plan_update_notice, build_workspace_context, ENVIRONMENT_CONTEXT_PREFIX,
+    MODE_CONTEXT_PREFIX, PLAN_CONTEXT_PREFIX, WORKSPACE_CONTEXT_PREFIX,
+};
 use super::events::EventSink;
+use super::plan;
 pub use super::steer::{SteerEntry, SteerQueue, SteerSource};
-use super::tools::{ToolContext, ToolOutput};
+use super::tools::{
+    plan_write_precheck, PlanContext, PlanTurnState, ReadState, ToolContext, ToolOutput, ToolSet,
+    REFRESH_HIDDEN_TOOLS,
+};
+use crate::dto::agent::{PlanStatus, RunMode};
 use crate::error::AppError;
 use crate::services::llm::{Item, ModelAdapter, ModelRequest, StopReason, StreamEvent};
 
@@ -21,6 +30,9 @@ use crate::services::llm::{Item, ModelAdapter, ModelRequest, StopReason, StreamE
 #[derive(Debug, Clone)]
 pub struct RunContext {
     pub workspace_root: PathBuf,
+    pub read_state: Arc<ReadState>,
+    pub current_plan: Option<PlanContext>,
+    pub plan_turn: Arc<PlanTurnState>,
     /// 工具开始执行前收到插话时，用来中断当前模型请求
     pub generation_interrupt: Arc<tokio::sync::Notify>,
     generating: Arc<AtomicBool>,
@@ -30,12 +42,29 @@ pub struct RunContext {
 
 impl RunContext {
     pub fn new(workspace_root: PathBuf) -> Self {
+        Self::with_read_state(workspace_root, Arc::new(ReadState::new()))
+    }
+
+    pub fn with_read_state(workspace_root: PathBuf, read_state: Arc<ReadState>) -> Self {
         Self {
             workspace_root,
+            read_state,
+            current_plan: None,
+            plan_turn: Arc::new(PlanTurnState::default()),
             generation_interrupt: Arc::new(tokio::sync::Notify::new()),
             generating: Arc::new(AtomicBool::new(false)),
             steer_interruptible: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_plan(mut self, plan: Option<PlanContext>) -> Self {
+        self.current_plan = plan;
+        self
+    }
+
+    pub fn with_plan_turn(mut self, plan_turn: Arc<PlanTurnState>) -> Self {
+        self.plan_turn = plan_turn;
+        self
     }
 
     /// 当前是否处于可被插话打断的生成阶段（含请求已发出、工具尚未开始）
@@ -93,17 +122,22 @@ pub async fn run(
     runtime: RunContext,
 ) -> Result<RunOutcome, RunFailure> {
     steer.lock().await.open();
-    refresh_system_prompt(&mut items, &config.system_prompt);
+    ensure_base_system_prompt(&mut items, &config.system_prompt);
 
     let tool_context = ToolContext {
         workspace_root: runtime.workspace_root.clone(),
         extra_read_roots: Vec::new(),
         cancel: cancel.clone(),
+        mode: config.mode,
+        current_plan: runtime.current_plan.clone(),
+        read_state: runtime.read_state.clone(),
+        plan_turn: runtime.plan_turn.clone(),
+        events: Some(events.clone()),
     };
-    let definitions = config.tool_definitions();
     let mut hit_max_turns = false;
     let mut cancelled = false;
     let mut turn = 0u32;
+    let mut first_model_request = true;
 
     'turns: loop {
         if cancel.is_cancelled() {
@@ -138,11 +172,15 @@ pub async fn run(
         if !pending.is_empty() {
             push_steer(&mut items, pending, &events);
         }
-        refresh_workspace_context(&mut items, &runtime.workspace_root);
+        let refresh_required =
+            prepare_turn_context(&mut items, &config, &tool_context, first_model_request).await;
+        first_model_request = false;
+        let tool_set = turn_tool_set(&config, refresh_required, &tool_context).await;
+        let definitions = tool_set.definitions();
 
         let request = ModelRequest {
             items: items.clone(),
-            tools: definitions.clone(),
+            tools: definitions,
             model: config.model.clone(),
             reasoning_enabled: config.reasoning_enabled,
             reasoning_effort: config.reasoning_effort.clone(),
@@ -374,7 +412,7 @@ pub async fn run(
             continue;
         }
 
-        if config.tool_set.is_empty() {
+        if tool_set.is_empty() {
             runtime.set_generating(false);
             runtime.set_steer_interruptible(false);
             pair_tool_results(&mut items, &tool_calls, "当前没有可用工具");
@@ -461,7 +499,7 @@ pub async fn run(
             break;
         }
 
-        let outputs = execute_batch(&config, &tool_context, &tool_calls, &events).await;
+        let outputs = execute_batch(&tool_context, &tool_set, &tool_calls, &events).await;
         for (call, output) in tool_calls.iter().zip(outputs) {
             if let Item::ToolCall { id, .. } = call {
                 items.push(Item::ToolResult {
@@ -471,7 +509,6 @@ pub async fn run(
                 });
             }
         }
-
         if cancel.is_cancelled() {
             cancelled = true;
             break;
@@ -502,18 +539,137 @@ pub async fn run(
     })
 }
 
+/// 按变化频率补齐当前运行上下文，并返回本轮是否处于计划刷新阶段。
+async fn prepare_turn_context(
+    items: &mut Vec<Item>,
+    config: &AgentConfig,
+    ctx: &ToolContext,
+    before_latest_user: bool,
+) -> bool {
+    let (plan_active, refresh_required) = match &ctx.current_plan {
+        Some(plan) => {
+            let record = plan.record.lock().await;
+            let active = matches!(record.status, PlanStatus::Pending | PlanStatus::Running);
+            (active, active && record.refresh_required)
+        }
+        None => (false, false),
+    };
+    let external_plan_updated = if !plan_active || refresh_required {
+        false
+    } else if let Some(plan) = &ctx.current_plan {
+        plan::take_external_update(&plan.record).await
+    } else {
+        false
+    };
+
+    ensure_context_block(
+        items,
+        &build_environment_context(),
+        ENVIRONMENT_CONTEXT_PREFIX,
+        before_latest_user,
+    );
+    ensure_context_block(
+        items,
+        &build_workspace_context(&ctx.workspace_root),
+        WORKSPACE_CONTEXT_PREFIX,
+        before_latest_user,
+    );
+    ensure_context_block(
+        items,
+        &build_mode_context(config.mode, plan_active, refresh_required),
+        MODE_CONTEXT_PREFIX,
+        before_latest_user,
+    );
+    if let Some(plan) = &ctx.current_plan {
+        let record = plan.record.lock().await;
+        let plan_text = build_plan_context(&record);
+        drop(record);
+        ensure_context_block(items, &plan_text, PLAN_CONTEXT_PREFIX, before_latest_user);
+    }
+    if external_plan_updated {
+        insert_context_block(items, &build_plan_update_notice(), before_latest_user);
+    }
+    if before_latest_user {
+        insert_context_block(items, &build_current_mode(config.mode), true);
+    }
+    refresh_required
+}
+
+/// 本轮允许执行的工具集：计划刷新阶段先隐藏写工具，校验和执行共用这份列表。
+async fn turn_tool_set(config: &AgentConfig, refresh_required: bool, ctx: &ToolContext) -> ToolSet {
+    let plan_discarded = match &ctx.current_plan {
+        Some(plan) => plan.record.lock().await.status == PlanStatus::Discarded,
+        None => false,
+    };
+    if plan_discarded {
+        let mut tools = config
+            .tool_set
+            .without(&["submit_plan", "discard_plan", "start_plan"]);
+        if config.mode == RunMode::Plan {
+            tools = tools.without(&REFRESH_HIDDEN_TOOLS);
+        }
+        return tools;
+    }
+    if refresh_required {
+        return config.tool_set.without(&REFRESH_HIDDEN_TOOLS);
+    }
+    config.tool_set.clone()
+}
+
 /// 工具尚未开始时队列里已有插话，则本批不执行
 async fn skip_tools_for_steer(steer: &SteerQueue) -> bool {
     !steer.lock().await.is_empty()
 }
 
-/// 同一批只读工具并发执行，结果按调用顺序返回
+/// 同一批只读工具并发执行，结果按调用顺序返回。
+/// 模型返回本轮未提供的工具时，只把错误作为工具结果交回模型，不在界面展示成已尝试的工具调用。
 async fn execute_batch(
-    config: &AgentConfig,
     ctx: &ToolContext,
+    tool_set: &ToolSet,
     tool_calls: &[Item],
     events: &EventSink,
 ) -> Vec<ToolOutput> {
+    let all_readonly = tool_calls.iter().all(|call| {
+        let Item::ToolCall { name, .. } = call else {
+            return true;
+        };
+        tool_set
+            .get(name)
+            .is_some_and(|tool| tool.access() == super::tools::Access::ReadOnly)
+    });
+    if !all_readonly {
+        let mut outputs = Vec::with_capacity(tool_calls.len());
+        for call in tool_calls {
+            let Item::ToolCall {
+                id,
+                name,
+                arguments,
+            } = call
+            else {
+                continue;
+            };
+            if tool_set.get(name).is_none() {
+                outputs.push(ToolOutput::error(format!(
+                    "本轮不提供工具 {name}，请只使用当前可用工具"
+                )));
+                continue;
+            }
+            if let Some(output) = plan_write_precheck(ctx, name, arguments).await {
+                outputs.push(output);
+                continue;
+            }
+            events.tool_started(
+                id.clone(),
+                name.clone(),
+                arguments.clone(),
+                ctx.workspace_root.to_string_lossy().into_owned(),
+            );
+            let output = tool_set.execute(ctx, name, arguments).await;
+            events.tool_finished(id.clone(), output.output.clone(), output.is_error);
+            outputs.push(output);
+        }
+        return outputs;
+    }
     let mut tasks = Vec::new();
     for call in tool_calls {
         if let Item::ToolCall {
@@ -528,7 +684,7 @@ async fn execute_batch(
                 arguments.clone(),
                 ctx.workspace_root.to_string_lossy().into_owned(),
             );
-            let tools = config.tool_set.clone();
+            let tools = (*tool_set).clone();
             let ctx = ctx.clone();
             let name = name.clone();
             let arguments = arguments.clone();
@@ -544,12 +700,9 @@ async fn execute_batch(
     join_all(tasks).await
 }
 
-fn refresh_system_prompt(items: &mut Vec<Item>, prompt: &str) {
-    if let Some(Item::System { text }) = items
-        .iter_mut()
-        .find(|item| matches!(item, Item::System { .. }))
-    {
-        *text = prompt.to_string();
+/// 基础提示固定放在首位，后续运行上下文只追加，保证历史前缀可复用。
+fn ensure_base_system_prompt(items: &mut Vec<Item>, prompt: &str) {
+    if matches!(items.first(), Some(Item::System { .. })) {
         return;
     }
     items.insert(
@@ -560,26 +713,34 @@ fn refresh_system_prompt(items: &mut Vec<Item>, prompt: &str) {
     );
 }
 
-/// 路径未变时保留已有工作区说明，避免改写请求前缀；路径变化或还没有说明时，才在最新用户消息前追加
-fn refresh_workspace_context(items: &mut Vec<Item>, workspace_root: &std::path::Path) {
-    let current = workspace_root.display().to_string();
-    let last_path = items.iter().rev().find_map(|item| match item {
-        Item::System { text } if text.starts_with(WORKSPACE_CONTEXT_PREFIX) => {
-            workspace_context_path(text)
-        }
+fn latest_context_text<'a>(items: &'a [Item], prefix: &str) -> Option<&'a str> {
+    items.iter().rev().find_map(|item| match item {
+        Item::System { text } if text.starts_with(prefix) => Some(text.as_str()),
         _ => None,
-    });
-    if last_path == Some(current.as_str()) {
+    })
+}
+
+/// 同类上下文只在内容变化时追加；旧块保留，由新块声明覆盖。
+fn ensure_context_block(items: &mut Vec<Item>, text: &str, prefix: &str, before_latest_user: bool) {
+    if latest_context_text(items, prefix) == Some(text) {
         return;
     }
-    let index = items
-        .iter()
-        .rposition(|item| matches!(item, Item::User { .. }))
-        .unwrap_or(items.len());
+    insert_context_block(items, text, before_latest_user);
+}
+
+fn insert_context_block(items: &mut Vec<Item>, text: &str, before_latest_user: bool) {
+    let index = if before_latest_user {
+        items
+            .iter()
+            .rposition(|item| matches!(item, Item::User { .. }))
+            .unwrap_or(items.len())
+    } else {
+        items.len()
+    };
     items.insert(
         index,
         Item::System {
-            text: build_workspace_context(workspace_root),
+            text: text.to_string(),
         },
     );
 }
@@ -764,6 +925,50 @@ mod tests {
             }),
         );
         (events, log)
+    }
+
+    #[tokio::test]
+    async fn discarded_plan_removes_plan_tools_for_the_next_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.md");
+        let mut record = plan::PlanRecord::new(
+            "p1".into(),
+            "s1".into(),
+            "w1".into(),
+            dir.path().to_path_buf(),
+            path.clone(),
+        );
+        record.status = PlanStatus::Discarded;
+        let ctx = ToolContext {
+            workspace_root: dir.path().to_path_buf(),
+            extra_read_roots: Vec::new(),
+            cancel: CancellationToken::new(),
+            mode: RunMode::Plan,
+            current_plan: Some(PlanContext {
+                path,
+                record: Arc::new(tokio::sync::Mutex::new(record)),
+            }),
+            read_state: Arc::new(ReadState::new()),
+            plan_turn: Arc::new(PlanTurnState::default()),
+            events: None,
+        };
+        let config = AgentConfig::main_agent_for_mode(
+            "deepseek",
+            "deepseek-flash",
+            false,
+            None,
+            RunMode::Plan,
+            true,
+        );
+
+        let names: Vec<_> = turn_tool_set(&config, false, &ctx)
+            .await
+            .definitions()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+
+        assert_eq!(names, vec!["read_file", "list_dir", "glob", "grep"]);
     }
 
     #[tokio::test]

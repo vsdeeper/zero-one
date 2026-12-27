@@ -5,7 +5,17 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::ToolContext;
-use crate::services::workspace::{clean_path, is_same_or_within, normalize_for_compare};
+use crate::dto::agent::PlanStatus;
+use crate::services::agent::plan;
+use crate::services::workspace::{
+    clean_path, is_same_or_within, normalize_for_compare, paths_equal,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTarget {
+    Workspace,
+    Plan,
+}
 
 /// 把工具参数中的路径解析到工作区内。拒绝 `..` 逃逸和符号链接逃逸。
 pub fn resolve_in_workspace(ctx: &ToolContext, raw: &str) -> Result<PathBuf, String> {
@@ -40,6 +50,85 @@ fn is_allowed(ctx: &ToolContext, root: &Path, path: &Path) -> bool {
         let extra = normalize_for_compare(extra);
         is_same_or_within(path, &extra)
     })
+}
+
+/// 只读工具可额外打开当前这一份计划文件，不接受计划目录内的其他路径。
+pub async fn resolve_for_read(
+    ctx: &ToolContext,
+    raw: &str,
+) -> Result<(PathBuf, FileTarget), String> {
+    match resolve_in_workspace(ctx, raw) {
+        Ok(path) => Ok((path, FileTarget::Workspace)),
+        Err(workspace_error) => {
+            let Some(plan) = &ctx.current_plan else {
+                return Err(workspace_error);
+            };
+            if matches_plan(raw, &plan.path) {
+                let record = plan.record.lock().await;
+                if !(record.status == PlanStatus::Running && record.execution_body.is_some()) {
+                    plan::validate_managed_plan_path(&record.plans_root, &plan.path, true)?;
+                }
+                return Ok((plan.path.clone(), FileTarget::Plan));
+            }
+            Err(workspace_error)
+        }
+    }
+}
+
+/// 写工具先识别当前计划文件，再按运行模式决定是否允许普通工作区目标。
+pub async fn resolve_for_write(
+    ctx: &ToolContext,
+    raw: &str,
+) -> Result<(PathBuf, FileTarget), String> {
+    if let Some(plan) = &ctx.current_plan {
+        if matches_plan(raw, &plan.path)
+            && (ctx.mode == crate::dto::agent::RunMode::Plan
+                || ctx.mode == crate::dto::agent::RunMode::Execute)
+        {
+            let record = plan.record.lock().await;
+            if record.status == PlanStatus::Running {
+                return Err("计划已开始执行，当前正文已锁定，不能修改".to_string());
+            }
+            plan::validate_managed_plan_path(&record.plans_root, &plan.path, true)?;
+            return Ok((plan.path.clone(), FileTarget::Plan));
+        }
+    }
+    if ctx.mode != crate::dto::agent::RunMode::Execute {
+        return Err(if ctx.mode == crate::dto::agent::RunMode::Plan {
+            "计划模式只能修改当前计划文件".to_string()
+        } else {
+            "询问模式不能修改文件".to_string()
+        });
+    }
+    let path = resolve_in_workspace(ctx, raw)?;
+    Ok((path, FileTarget::Workspace))
+}
+
+fn matches_plan(raw: &str, plan_path: &Path) -> bool {
+    let requested = lexical_normalize(Path::new(raw));
+    if !requested.is_absolute() {
+        // 提示词提供计划文件绝对路径；相对路径不猜测到用户数据目录。
+        return false;
+    }
+    paths_equal(&requested, &lexical_normalize(plan_path))
+}
+
+/// 拒绝经符号链接进入或直接指向 `.git` 的写入。读取不经过此检查。
+pub fn reject_git_write(path: &Path) -> Result<(), String> {
+    let insensitive = cfg!(windows) || cfg!(target_os = "macos");
+    if path.components().any(|component| {
+        let Some(name) = component.as_os_str().to_str() else {
+            return false;
+        };
+        if insensitive {
+            name.eq_ignore_ascii_case(".git")
+        } else {
+            name == ".git"
+        }
+    }) {
+        return Err("拒绝写入 .git 文件或目录；需要修改 git 数据时请使用命令".to_string());
+    }
+    Ok(())
 }
 
 /// 按组件消解 `.` 与 `..`，不访问文件系统

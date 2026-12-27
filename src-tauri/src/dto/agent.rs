@@ -1,6 +1,51 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// 一轮对话的运行模式；默认执行。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/RunMode.ts")]
+pub enum RunMode {
+    #[default]
+    Execute,
+    Ask,
+    Plan,
+}
+
+/// 计划记录的生命周期状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/PlanStatus.ts")]
+pub enum PlanStatus {
+    Pending,
+    Running,
+    Completed,
+    Discarded,
+}
+
+/// 计划卡需要的元数据；正文只在计划详情命令里返回。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/PlanDto.ts")]
+pub struct PlanDto {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub summary: String,
+    pub status: PlanStatus,
+    pub body_available: bool,
+    pub body_path: Option<String>,
+}
+
+/// agent_get_plan 的返回值；正文缺失时 body 为空。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/PlanDetailDto.ts")]
+pub struct PlanDetailDto {
+    pub plan: PlanDto,
+    pub body: Option<String>,
+}
+
 /// 启动一轮对话的入参；供应商元数据由前端传入，密钥仍由 Rust 读凭据库
 #[derive(Debug, Clone, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +103,29 @@ pub struct AgentSteerRequestDto {
     pub workspace_id: String,
 }
 
+/// 用户显式执行计划；模型与推理参数沿用当前输入区设置。
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(
+    export,
+    export_to = "../../src/lib/api/bindings/AgentExecutePlanRequestDto.ts"
+)]
+pub struct AgentExecutePlanRequestDto {
+    pub session_id: String,
+    pub plan_id: String,
+    pub turn_id: u32,
+    pub provider_id: String,
+    pub model: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    pub reasoning_enabled: bool,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub max_output_tokens: Option<u64>,
+}
+
 /// 插话的处理结果
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -74,6 +142,13 @@ pub enum AgentSteerOutcome {
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/api/bindings/AgentEventDto.ts")]
 pub enum AgentEventDto {
+    #[serde(rename_all = "camelCase")]
+    PlanUpdated {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: Option<String>,
+        plan: PlanDto,
+    },
     #[serde(rename_all = "camelCase")]
     TextDelta {
         session_id: String,

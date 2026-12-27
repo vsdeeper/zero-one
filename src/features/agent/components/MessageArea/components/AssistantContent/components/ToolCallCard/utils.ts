@@ -5,7 +5,13 @@ import {
   TOOL_ARGUMENT_LABELS_BY_TOOL,
   TOOL_DISPLAY_NAMES,
 } from './constants';
-import type { ToolContent, ToolFileContent, ToolTextSegment } from './types';
+import type {
+  ToolContent,
+  ToolFileContent,
+  ToolGrepContent,
+  ToolGrepGroup,
+  ToolTextSegment,
+} from './types';
 
 /** 工具调用耗时文案；尚未结束时不返回 */
 export function formatDuration(part: ChatPart): DurationValue | undefined {
@@ -54,7 +60,8 @@ export function formatArguments(
   const toolLabels = toolName ? TOOL_ARGUMENT_LABELS_BY_TOOL[toolName] : undefined;
   const lines = entries.map(([key, value]) => {
     const label = toolLabels?.[key] ?? TOOL_ARGUMENT_LABELS[key] ?? key;
-    return `${label}：${formatValue(value)}`;
+    const text = formatValue(value);
+    return `${label}：${key === 'path' ? cleanDisplayPath(text) : text}`;
   });
   // 这几个工具省略 path 时从工作区根目录开始
   if (
@@ -73,12 +80,27 @@ function textArg(args: Record<string, unknown>, key: string): string | undefined
   return formatValue(value);
 }
 
+/** 写文件和计划参数允许空字符串，不能按「未填写」处理 */
+function rawTextArg(args: Record<string, unknown>, key: string): string | undefined {
+  const value = args[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** 去掉 Windows 规范化产生的扩展长度前缀，避免界面和链接目标暴露 `\\?\` */
+function cleanDisplayPath(path: string): string {
+  if (path.startsWith('\\\\?\\UNC\\')) return `\\\\${path.slice(8)}`;
+  if (path.startsWith('\\\\?\\')) return path.slice(4);
+  return path;
+}
+
 function isAbsolutePath(path: string): boolean {
-  return /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith('\\\\') || path.startsWith('/');
+  const cleaned = cleanDisplayPath(path);
+  return /^[a-zA-Z]:[\\/]/.test(cleaned) || cleaned.startsWith('\\\\') || cleaned.startsWith('/');
 }
 
 function pathKey(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/, '') || path;
+  const cleaned = cleanDisplayPath(path);
+  const trimmed = cleaned.replace(/[\\/]+$/, '') || cleaned;
   const unified = trimmed.replace(/\\/g, '/');
   return /^[a-zA-Z]:/.test(unified) || unified.startsWith('//') ? unified.toLowerCase() : unified;
 }
@@ -96,12 +118,13 @@ function splitPath(path: string): string[] {
 
 /** 把省略的路径或相对路径换成词法规范化后的实际路径，`..` 可以升到工作区根之上 */
 function resolveDisplayPath(path: string | undefined, workspaceRoot: string | undefined): string {
-  const requested = path?.trim() ?? '';
+  const requested = cleanDisplayPath(path?.trim() ?? '');
   if (!workspaceRoot) return requested || '工作区根目录';
   if (requested && isAbsolutePath(requested)) return requested;
 
-  const separator = workspaceRoot.includes('\\') ? '\\' : '/';
-  const root = workspaceRoot.replace(/[\\/]+$/, '') || workspaceRoot;
+  const workspaceRootValue = cleanDisplayPath(workspaceRoot);
+  const separator = workspaceRootValue.includes('\\') ? '\\' : '/';
+  const root = workspaceRootValue.replace(/[\\/]+$/, '') || workspaceRootValue;
   const drive = /^[a-zA-Z]:/.exec(root)?.[0];
   const unc = root.startsWith('\\\\') || root.startsWith('//');
   const unixAbs = root.startsWith('/');
@@ -141,8 +164,21 @@ function resolveDisplayPath(path: string | undefined, workspaceRoot: string | un
   return stack.join(separator) || root;
 }
 
-function pathArg(args: Record<string, unknown>, workspaceRoot: string | undefined): string {
-  return resolveDisplayPath(textArg(args, 'path'), workspaceRoot);
+type ResolvedToolPath = {
+  path: string;
+  absolute: boolean;
+};
+
+/** 解析展示路径，并记录模型传入的是否为绝对路径，供区外计划文件开放点击 */
+function resolveToolPath(
+  args: Record<string, unknown>,
+  workspaceRoot: string | undefined,
+): ResolvedToolPath {
+  const requested = cleanDisplayPath(textArg(args, 'path')?.trim() ?? '');
+  return {
+    path: resolveDisplayPath(requested, workspaceRoot),
+    absolute: isAbsolutePath(requested),
+  };
 }
 
 function resultLines(output: string): string[] {
@@ -169,23 +205,30 @@ function plain(text: string): ToolTextSegment[] {
   return text ? [{ text }] : [];
 }
 
-/** 路径片段；能确定绝对路径时附上点击打开的目标 */
-function pathSegment(text: string, workspaceRoot: string | undefined): ToolTextSegment {
-  if (!text || text === '工作区根目录') return { text };
-  const target = isAbsolutePath(text)
-    ? text
+/** 路径片段；工作区内路径或调用方明确传入的绝对路径附上打开目标 */
+function pathSegment(
+  text: string,
+  workspaceRoot: string | undefined,
+  allowOutside = false,
+): ToolTextSegment {
+  const display = cleanDisplayPath(text);
+  if (!display || display === '工作区根目录') return { text: display };
+  const target = isAbsolutePath(display)
+    ? display
     : workspaceRoot
-      ? resolveDisplayPath(text, workspaceRoot)
+      ? resolveDisplayPath(display, workspaceRoot)
       : undefined;
-  if (!target || !isAbsolutePath(target)) return { text };
-  // 区外路径只展示，避免把拒绝访问的目标交给系统打开
-  if (!workspaceRoot || !isSameOrWithin(target, workspaceRoot)) return { text };
-  const trimmed = target.replace(/[\\/]+$/, '');
+  if (!target || !isAbsolutePath(target)) return { text: display };
+  if (!workspaceRoot || (!allowOutside && !isSameOrWithin(target, workspaceRoot))) {
+    return { text: display };
+  }
+  const opened = cleanDisplayPath(target);
+  const trimmed = opened.replace(/[\\/]+$/, '');
   // 盘符根目录去掉末尾分隔符后会变成 D:，打开时仍需保留根目录分隔符
   const openPath = /^[a-zA-Z]:$/.test(trimmed)
-    ? `${trimmed}${target.includes('\\') ? '\\' : '/'}`
-    : trimmed || target;
-  return { text, openPath };
+    ? `${trimmed}${opened.includes('\\') ? '\\' : '/'}`
+    : trimmed || opened;
+  return { text: display, openPath };
 }
 
 /** 把说明中出现的路径拆成可点击片段 */
@@ -194,10 +237,11 @@ function withPath(
   path: string,
   after: string,
   workspaceRoot: string | undefined,
+  allowOutside = false,
 ): ToolTextSegment[] {
   return [
     ...(before ? [{ text: before }] : []),
-    pathSegment(path, workspaceRoot),
+    pathSegment(path, workspaceRoot, allowOutside),
     ...(after ? [{ text: after }] : []),
   ];
 }
@@ -214,7 +258,7 @@ function argumentSegments(
     if (index > 0) segments.push({ text: '\n' });
     if (line.startsWith('路径：')) {
       const value = line.slice('路径：'.length);
-      segments.push({ text: '路径：' }, pathSegment(value, workspaceRoot));
+      segments.push({ text: '路径：' }, pathSegment(value, workspaceRoot, isAbsolutePath(value)));
     } else {
       segments.push({ text: line });
     }
@@ -270,9 +314,292 @@ type ToolContentInput = {
   workspaceRoot?: string;
 };
 
+function countTextLines(text: string): number {
+  const normalized = text.replace(/\r\n?/g, '\n');
+  if (normalized.length === 0) return 0;
+  return normalized.endsWith('\n')
+    ? normalized.split('\n').length - 1
+    : normalized.split('\n').length;
+}
+
+/** 从写后摘要中取出实际增删行数，避免把「唯一匹配」的固定 1 处当成改动规模 */
+function appendEditStats(summary: ToolTextSegment[], output: string): ToolTextSegment[] {
+  const matched = /（\+(\d+) -(\d+) 行）$/.exec(output.trim());
+  if (!matched?.[1] || !matched[2]) return appendText(summary, '。');
+  const added = Number(matched[1]);
+  const removed = Number(matched[2]);
+  if (added === 0 && removed === 0) return appendText(summary, '，内容未变化。');
+  const changes: string[] = [];
+  if (added > 0) changes.push(`新增 ${added} 行`);
+  if (removed > 0) changes.push(`删除 ${removed} 行`);
+  return appendText(summary, `，${changes.join('、')}。`);
+}
+
+function fallbackToolContent({
+  name,
+  arguments: args,
+  output,
+  workspaceRoot,
+}: ToolContentInput): ToolContent {
+  return {
+    summary: [{ text: '参数\n' }, ...argumentSegments(args, name, workspaceRoot)],
+    items: [],
+    text: output == null || output === '' ? undefined : plain(output),
+  };
+}
+
+/** 写入文件：说明目标、行数，展开后直接展示写入内容 */
+function formatWriteFileContent(
+  parsed: Record<string, unknown>,
+  output: string | undefined,
+  failed: boolean,
+  running: boolean,
+  workspaceRoot: string | undefined,
+): ToolContent {
+  const resolvedPath = resolveToolPath(parsed, workspaceRoot);
+  const path = resolvedPath.path;
+  const summary = withPath('写入 ', path, ' 文件', workspaceRoot, resolvedPath.absolute);
+  if (running || output == null) return { summary: appendText(summary, '。'), items: [] };
+  if (failed) {
+    return {
+      summary: appendText(summary, '失败。'),
+      items: [],
+      text: output ? plain(output) : undefined,
+    };
+  }
+  const content = rawTextArg(parsed, 'content');
+  if (content === undefined) {
+    return {
+      summary: appendText(summary, '。'),
+      items: [],
+      text: output ? plain(output) : undefined,
+    };
+  }
+  return {
+    summary: appendText(summary, `，共 ${countTextLines(content)} 行。`),
+    items: [],
+    file: {
+      name: cleanDisplayPath(rawTextArg(parsed, 'path') ?? path),
+      // 文件视图会为末尾换行额外画一行，展示时按读取结果的口径去掉
+      contents: content.replace(/\r?\n$/, ''),
+      startingLine: 1,
+    },
+  };
+}
+
+/** 编辑文件：说明目标，展开后展示替换前后的 diff */
+function formatEditFileContent(
+  parsed: Record<string, unknown>,
+  output: string | undefined,
+  failed: boolean,
+  running: boolean,
+  workspaceRoot: string | undefined,
+): ToolContent {
+  const resolvedPath = resolveToolPath(parsed, workspaceRoot);
+  const path = resolvedPath.path;
+  const summary = withPath('编辑 ', path, ' 文件', workspaceRoot, resolvedPath.absolute);
+  if (running || output == null) return { summary: appendText(summary, '。'), items: [] };
+  if (failed) {
+    return {
+      summary: appendText(summary, '失败。'),
+      items: [],
+      text: output ? plain(output) : undefined,
+    };
+  }
+  const oldContents = rawTextArg(parsed, 'old_text');
+  const newContents = rawTextArg(parsed, 'new_text');
+  if (oldContents === undefined || newContents === undefined) {
+    return {
+      summary: appendText(summary, '。'),
+      items: [],
+      text: output ? plain(output) : undefined,
+    };
+  }
+  const completedSummary = appendEditStats(summary, output);
+  if (oldContents === newContents) {
+    return {
+      summary: completedSummary,
+      items: [],
+      text: output ? plain(output) : undefined,
+    };
+  }
+  return {
+    summary: completedSummary,
+    items: [],
+    diff: {
+      name: cleanDisplayPath(rawTextArg(parsed, 'path') ?? path),
+      oldContents,
+      newContents,
+    },
+  };
+}
+
+function ensureSentenceEnding(text: string): string {
+  return /[。！？.!?]$/.test(text) ? text : `${text}。`;
+}
+
+/** 提交计划：把标题和摘要直接写进说明，避免展示原始 JSON 参数 */
+function formatSubmitPlanContent(
+  parsed: Record<string, unknown>,
+  output: string | undefined,
+  failed: boolean,
+  running: boolean,
+): ToolContent {
+  const title = rawTextArg(parsed, 'title')?.trim();
+  const abstract = rawTextArg(parsed, 'summary')?.trim();
+  if (running || output == null) return { summary: [{ text: '正在提交计划…' }], items: [] };
+  if (failed) {
+    return {
+      summary: [{ text: '提交计划失败。' }],
+      items: [],
+      text: output ? plain(output) : undefined,
+    };
+  }
+  let detail = '计划已提交。';
+  if (title && abstract) detail = `「${title}」：${ensureSentenceEnding(abstract)}`;
+  else if (title) detail = `「${title}」已提交。`;
+  else if (abstract) detail = ensureSentenceEnding(abstract);
+  return {
+    summary: [{ text: detail }],
+    items: [],
+  };
+}
+
+/** 开始执行计划：只说明结果，不展示空参数。 */
+function formatStartPlanContent(
+  output: string | undefined,
+  failed: boolean,
+  running: boolean,
+): ToolContent {
+  const summary: ToolTextSegment[] = [{ text: '开始执行当前计划' }];
+  if (running || output == null) return { summary: appendText(summary, '…'), items: [] };
+  if (failed) {
+    return {
+      summary: appendText(summary, '失败。'),
+      items: [],
+      text: output ? plain(output) : undefined,
+    };
+  }
+  return { summary: [{ text: '执行快照已冻结。' }], items: [] };
+}
+
+/** 撤销计划：只说明结果，不展示空参数。 */
+function formatDiscardPlanContent(
+  output: string | undefined,
+  failed: boolean,
+  running: boolean,
+): ToolContent {
+  const summary: ToolTextSegment[] = [{ text: '撤销当前计划' }];
+  if (running || output == null) return { summary: appendText(summary, '…'), items: [] };
+  if (failed) {
+    return {
+      summary: appendText(summary, '失败。'),
+      items: [],
+      text: output ? plain(output) : undefined,
+    };
+  }
+  return {
+    summary: [{ text: '已撤销，计划文档和工作区文件均未改动。' }],
+    items: [],
+  };
+}
+
+function parseGrepContent(
+  lines: string[],
+  workspaceRoot: string | undefined,
+  pattern: string | undefined,
+  caseInsensitive: boolean,
+): ToolGrepContent {
+  const groups = new Map<string, ToolGrepGroup>();
+  const unparsed: string[] = [];
+  for (const line of lines) {
+    const matched = /^(.*?):(\d+):(.*)$/.exec(line);
+    if (!matched?.[1] || !matched[2]) {
+      unparsed.push(line);
+      continue;
+    }
+    const [, rawPath, rawLine, text] = matched;
+    let group = groups.get(rawPath);
+    if (!group) {
+      const segment = pathSegment(rawPath, workspaceRoot);
+      group = {
+        path: segment.text,
+        ...(segment.openPath ? { openPath: segment.openPath } : {}),
+        matches: [],
+      };
+      groups.set(rawPath, group);
+    }
+    group.matches.push({ line: Number(rawLine), text: text ?? '' });
+  }
+  return {
+    pattern,
+    caseInsensitive,
+    groups: [...groups.values()],
+    unparsed,
+  };
+}
+
+function formatGrepContent(
+  parsed: Record<string, unknown>,
+  output: string | undefined,
+  failed: boolean,
+  running: boolean,
+  workspaceRoot: string | undefined,
+): ToolContent {
+  const resolvedPath = resolveToolPath(parsed, workspaceRoot);
+  const path = resolvedPath.path;
+  const pattern = textArg(parsed, 'pattern');
+  const glob = textArg(parsed, 'glob');
+  const taggedPatterns: string[] = [];
+  let summary: ToolTextSegment[];
+  if (pattern) {
+    summary = [
+      ...withPath('在 ', path, ' 中搜索 ', workspaceRoot, resolvedPath.absolute),
+      { text: pattern, tagged: true },
+    ];
+    taggedPatterns.push(pattern);
+  } else {
+    summary = withPath('在 ', path, ' 中搜索内容', workspaceRoot, resolvedPath.absolute);
+  }
+  if (glob) {
+    summary = [...summary, { text: '，文件过滤 ' }, { text: glob, tagged: true }];
+    taggedPatterns.push(glob);
+  }
+  const caseInsensitive = parsed.case_insensitive === true;
+  if (caseInsensitive) summary = appendText(summary, '，忽略大小写');
+
+  if (running || output == null) {
+    return { summary: appendText(summary, '。'), items: [] };
+  }
+  if (failed) {
+    return { summary: appendText(summary, '失败。'), items: [], text: plain(output) };
+  }
+
+  const empty = isEmptyResult('grep', output);
+  const lines = empty ? [] : resultLines(output);
+  if (empty) {
+    summary = appendText(summary, `，共 ${lines.length} 个结果。`);
+    return {
+      summary,
+      items: [],
+      text: tagPatterns(output.trim(), taggedPatterns),
+    };
+  }
+  if (lines.length === 0) {
+    return { summary: appendText(summary, '，共 0 个结果。'), items: [] };
+  }
+  const grep = parseGrepContent(lines, workspaceRoot, pattern, caseInsensitive);
+  summary = appendText(summary, `，共 ${lines.length} 个结果，涉及 ${grep.groups.length} 个文件。`);
+  return {
+    summary,
+    items: [],
+    grep,
+  };
+}
+
 /**
- * 按 Markdown 文件的写法组织展开内容：先写一句说明操作对象和结果数量，
- * 目录、查找和搜索的结果逐条列出。正则表达式和文件名模式单独标出，供界面用代码样式显示。
+ * 组织工具卡片的说明与展开内容：说明操作对象和结果，写文件展示写入内容，
+ * 编辑文件展示 diff；目录和查找结果逐条列出，搜索结果按文件分组，模式类参数用代码样式区分。
  */
 export function formatToolContent({
   name,
@@ -282,25 +609,39 @@ export function formatToolContent({
   running,
   workspaceRoot,
 }: ToolContentInput): ToolContent {
-  const known = name === 'list_dir' || name === 'read_file' || name === 'glob' || name === 'grep';
   const parsed = parseArguments(args);
+  if (name === 'write_file' && parsed) {
+    return formatWriteFileContent(parsed, output, failed, running, workspaceRoot);
+  }
+  if (name === 'edit_file' && parsed) {
+    return formatEditFileContent(parsed, output, failed, running, workspaceRoot);
+  }
+  if (name === 'submit_plan' && parsed) {
+    return formatSubmitPlanContent(parsed, output, failed, running);
+  }
+  if (name === 'discard_plan') {
+    return formatDiscardPlanContent(output, failed, running);
+  }
+  if (name === 'start_plan') {
+    return formatStartPlanContent(output, failed, running);
+  }
+  if (name === 'grep' && parsed) {
+    return formatGrepContent(parsed, output, failed, running, workspaceRoot);
+  }
+  const known = name === 'list_dir' || name === 'read_file' || name === 'glob';
   if (!known || !parsed || !name) {
-    return {
-      summary: [{ text: '参数\n' }, ...argumentSegments(args, name, workspaceRoot)],
-      items: [],
-      text: output == null || output === '' ? undefined : plain(output),
-    };
+    return fallbackToolContent({ name, arguments: args, output, failed, running, workspaceRoot });
   }
 
-  const path = pathArg(parsed, workspaceRoot);
+  const resolvedPath = resolveToolPath(parsed, workspaceRoot);
+  const path = resolvedPath.path;
   let summary: ToolTextSegment[];
   const list = name !== 'read_file';
   const pattern = textArg(parsed, 'pattern');
-  const glob = name === 'grep' ? textArg(parsed, 'glob') : undefined;
   const taggedPatterns: string[] = [];
 
   if (name === 'list_dir') {
-    summary = withPath('读取 ', path, ' 目录', workspaceRoot);
+    summary = withPath('读取 ', path, ' 目录', workspaceRoot, resolvedPath.absolute);
   } else if (name === 'read_file') {
     let after = ' 文件';
     const start = textArg(parsed, 'start_line');
@@ -308,33 +649,18 @@ export function formatToolContent({
     if (start && end) after += `，第 ${start} 行至第 ${end} 行`;
     else if (start) after += `，从第 ${start} 行开始`;
     else if (end) after += `，到第 ${end} 行为止`;
-    summary = withPath('读取 ', path, after, workspaceRoot);
-  } else if (name === 'glob') {
+    summary = withPath('读取 ', path, after, workspaceRoot, resolvedPath.absolute);
+  } else {
     if (pattern) {
       summary = [
-        ...withPath('在 ', path, ' 中按文件名模式 ', workspaceRoot),
+        ...withPath('在 ', path, ' 中按文件名模式 ', workspaceRoot, resolvedPath.absolute),
         { text: pattern, tagged: true },
         { text: ' 查找文件' },
       ];
       taggedPatterns.push(pattern);
     } else {
-      summary = withPath('在 ', path, ' 中查找文件', workspaceRoot);
+      summary = withPath('在 ', path, ' 中查找文件', workspaceRoot, resolvedPath.absolute);
     }
-  } else {
-    if (pattern) {
-      summary = [
-        ...withPath('在 ', path, ' 中搜索 ', workspaceRoot),
-        { text: pattern, tagged: true },
-      ];
-      taggedPatterns.push(pattern);
-    } else {
-      summary = withPath('在 ', path, ' 中搜索内容', workspaceRoot);
-    }
-    if (glob) {
-      summary = [...summary, { text: '，文件过滤 ' }, { text: glob, tagged: true }];
-      taggedPatterns.push(glob);
-    }
-    if (parsed.case_insensitive === true) summary = appendText(summary, '，忽略大小写');
   }
 
   if (running || output == null) {
@@ -359,7 +685,7 @@ export function formatToolContent({
   }
   if (lines.length === 0) return { summary, items: [] };
   if (!list) {
-    const file = parseFileContent(output, textArg(parsed, 'path') ?? '');
+    const file = parseFileContent(output, cleanDisplayPath(textArg(parsed, 'path') ?? ''));
     if (file) return { summary, items: [], file };
     return {
       summary,
@@ -369,8 +695,26 @@ export function formatToolContent({
   }
   return {
     summary,
-    items: lines.map((line) => resultItem(name, line, workspaceRoot)),
+    items: lines.map((line) => resultItem(line, workspaceRoot)),
   };
+}
+
+/** 与 ToolResult 的工具名路由保持一致，决定卡片是否需要展开入口 */
+export function hasToolResultDetails(toolName: string | undefined, content: ToolContent): boolean {
+  switch (toolName) {
+    case 'grep':
+      return content.grep != null || content.text != null;
+    case 'list_dir':
+    case 'glob':
+      return content.items.length > 0 || content.text != null;
+    case 'read_file':
+    case 'write_file':
+      return content.file != null || content.text != null;
+    case 'edit_file':
+      return content.diff != null || content.text != null;
+    default:
+      return content.text != null;
+  }
 }
 
 /** read_file 输出的每行以右对齐的行号和竖线开头，例如 `    10|line 10` */
@@ -394,18 +738,8 @@ export function parseFileContent(output: string, name: string): ToolFileContent 
   return { name, contents: contents.join('\n'), startingLine };
 }
 
-/** 目录、查找和搜索结果中的路径做成可点击片段 */
-function resultItem(
-  name: string,
-  line: string,
-  workspaceRoot: string | undefined,
-): ToolTextSegment[] {
+/** 目录和查找结果中的路径做成可点击片段 */
+function resultItem(line: string, workspaceRoot: string | undefined): ToolTextSegment[] {
   if (line.startsWith('[无法读取:')) return plain(line);
-  if (name === 'grep') {
-    const matched = /^(.*?):(\d+:| \[无法搜索:)/.exec(line);
-    if (!matched?.[1]) return plain(line);
-    const path = matched[1];
-    return [pathSegment(path, workspaceRoot), { text: line.slice(path.length) }];
-  }
   return [pathSegment(line, workspaceRoot)];
 }

@@ -17,22 +17,27 @@
 }
 
 .path {
+  display: inline;
   overflow-wrap: anywhere;
+}
+
+.text .highlight {
+  color: inherit;
+  padding-inline: var(--app-padding-xxs);
+  background: var(--app-color-primary-bg);
+  border-radius: var(--app-border-radius-sm);
 }
 
 /* 与周围普通文字同色。点击后焦点或按下状态会命中 antd 的链接色，
    选择器带上外层和 antd 的两个类，保证权重高于这些状态样式 */
 .text .path:global(.ant-typography.ant-typography-link),
-.text .path:global(.ant-typography.ant-typography-link):hover,
 .text .path:global(.ant-typography.ant-typography-link):focus,
 .text .path:global(.ant-typography.ant-typography-link):focus-visible,
 .text .path:global(.ant-typography.ant-typography-link):active,
 .text .path:global(.ant-typography.ant-typography-link):visited {
-  color: inherit;
+  color: var(--app-color-text-tertiary);
 }
 
-/* 悬停和键盘聚焦时保留下划线 */
-.text .path:global(.ant-typography.ant-typography-link):hover,
-.text .path:global(.ant-typography.ant-typography-link):focus-visible {
-  text-decoration: underline;
+.text .path:global(.ant-typography.ant-typography-link):hover {
+  color: var(--app-color-text-quaternary);
 }

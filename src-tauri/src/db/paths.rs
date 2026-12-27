@@ -25,6 +25,8 @@ pub const ASSETS_DIR_NAME: &str = "assets";
 pub const USER_DATA_DIR_NAME: &str = ".zeroone";
 /// 默认工作区所在的目录名，位于用户数据根下
 pub const WORKSPACES_DIR_NAME: &str = "workspaces";
+/// 本机计划正文目录，不参与同步。
+pub const PLANS_DIR_NAME: &str = "plans";
 /// 默认工作区目录名
 pub const DEFAULT_WORKSPACE_DIR_NAME: &str = "default";
 /// 用户工作区本机路径映射，放在应用数据根，不参与同步
@@ -66,6 +68,8 @@ pub struct ResolvedPaths {
     pub workspaces_path: PathBuf,
     /// 默认工作区根目录：`<用户数据根>/workspaces/default/`
     pub default_workspace_dir: PathBuf,
+    /// 本机计划正文：`<用户数据根>/plans/`
+    pub plans_dir: PathBuf,
 }
 
 fn create_dir(path: &Path, label: &str) -> AppResult<()> {
@@ -87,12 +91,14 @@ pub fn resolve_paths(app_dir: &Path, user_dir: &Path) -> AppResult<ResolvedPaths
         .join(WORKSPACES_DIR_NAME)
         .join(DEFAULT_WORKSPACE_DIR_NAME);
     create_dir(&default_workspace_dir, "默认工作区目录")?;
+    let plans_dir = user_dir.join(PLANS_DIR_NAME);
     Ok(ResolvedPaths {
         target: DbTarget::File(data_dir.join(DB_FILE_NAME)),
         sync_path: app_dir.join(SYNC_FILE_NAME),
         workspaces_path: app_dir.join(WORKSPACES_FILE_NAME),
         assets_dir,
         default_workspace_dir,
+        plans_dir,
         data_dir,
         app_dir,
         user_dir,
@@ -123,6 +129,8 @@ mod tests {
         );
         assert!(paths.data_dir.is_dir());
         assert!(paths.assets_dir.is_dir());
+        assert_eq!(paths.plans_dir, user_dir.join(PLANS_DIR_NAME));
+        assert!(!paths.data_dir.join(PLANS_DIR_NAME).exists());
         assert!(!app_dir.join(SYNCABLE_DIR_NAME).join(DB_FILE_NAME).exists());
         assert_eq!(
             paths.target,

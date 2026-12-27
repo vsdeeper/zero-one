@@ -37,13 +37,15 @@ export default function TurnFold({
             setExpanded((current) => !current);
           }}
         >
-          <Flex align="center" gap="var(--app-margin-xxs)">
-            <span>{label}</span>
+          <Flex component="span" align="center" gap="var(--app-margin-xxs)">
+            {label}
             <DownOutlined aria-hidden rotate={expanded ? 0 : -90} />
           </Flex>
         </button>
       ) : (
-        <span className={styles.plain}>{label}</span>
+        <Flex component="span" align="center" gap="var(--app-margin-xxs)" className={styles.plain}>
+          {label}
+        </Flex>
       )}
       {children(collapsible ? expanded : true)}
     </Flex>

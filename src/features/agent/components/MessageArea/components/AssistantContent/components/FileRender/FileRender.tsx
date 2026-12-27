@@ -1,18 +1,24 @@
-import { File, type PostRenderPhase } from '@pierre/diffs/react';
+import { File, MultiFileDiff, type PostRenderPhase } from '@pierre/diffs/react';
 import { Card } from 'antd';
 import { useCallback, useMemo } from 'react';
 import { useAutoHideScrollbar } from '../../hooks/use-auto-hide-scrollbar';
 import { useCardBodyRef } from '../../hooks/use-card-body-ref';
 import { useDocumentTheme } from '../../hooks/use-document-theme';
 import { useToolResultBodyHeight } from '../../hooks/use-tool-result-body-height';
-import { FILE_RENDER_OPTIONS, FILE_RENDER_SPACING_CSS } from './constants';
+import { DIFF_RENDER_OPTIONS, FILE_RENDER_OPTIONS, FILE_RENDER_SPACING_CSS } from './constants';
 import styles from './FileRender.module.css';
 import type { FileRenderProps } from './types';
-import { applyStartingLineNumber, getCodeLanguage, getCodeText } from './utils';
+import {
+  applyStartingLineNumber,
+  getCodeLanguage,
+  getCodeText,
+  normalizeDiffContents,
+} from './utils';
 
-/** 用 @pierre/diffs 渲染文件内容和 Markdown 代码块，并跟随应用的深浅模式 */
+/** 用 @pierre/diffs 渲染文件、编辑 diff 和 Markdown 代码块，并跟随应用的深浅模式 */
 export default function FileRender({
   file,
+  diff,
   block,
   lang,
   className,
@@ -58,8 +64,24 @@ export default function FileRender({
     }),
     [file, language, onPostRender, themeType],
   );
+  const diffFiles = useMemo(() => {
+    if (!diff) return undefined;
+    const [oldContents, newContents] = normalizeDiffContents(diff.oldContents, diff.newContents);
+    return {
+      oldFile: { name: diff.name, contents: oldContents },
+      newFile: { name: diff.name, contents: newContents },
+    };
+  }, [diff]);
+  const diffOptions = useMemo(
+    () => ({
+      ...DIFF_RENDER_OPTIONS,
+      themeType,
+      unsafeCSS: FILE_RENDER_SPACING_CSS,
+    }),
+    [themeType],
+  );
 
-  if (!file && !block && !language) {
+  if (!file && !diff && !block && !language) {
     return <code>{markdownText}</code>;
   }
 
@@ -80,7 +102,16 @@ export default function FileRender({
         },
       }}
     >
-      <File className={styles.file} file={contents} options={options} />
+      {diffFiles ? (
+        <MultiFileDiff
+          className={styles.file}
+          oldFile={diffFiles.oldFile}
+          newFile={diffFiles.newFile}
+          options={diffOptions}
+        />
+      ) : (
+        <File className={styles.file} file={contents} options={options} />
+      )}
     </Card>
   );
 }

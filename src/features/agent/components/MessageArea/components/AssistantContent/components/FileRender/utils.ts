@@ -10,6 +10,21 @@ export function getCodeText(children: unknown): string {
 }
 
 /**
+ * 编辑参数是片段，两端都缺尾换行时补齐以免 diff 库重复画缺换行提示；
+ * 只有尾换行状态确实不同时才保留差异。
+ */
+export function normalizeDiffContents(oldContents: string, newContents: string) {
+  const oldTerminated = oldContents.endsWith('\n');
+  const newTerminated = newContents.endsWith('\n');
+  if (oldTerminated !== newTerminated) {
+    return [oldContents, newContents] as const;
+  }
+  const normalize = (contents: string) =>
+    contents === '' || contents.endsWith('\n') ? contents : `${contents}\n`;
+  return [normalize(oldContents), normalize(newContents)] as const;
+}
+
+/**
  * 按读取范围的起始行修正行号。
  * @pierre/diffs 的文件视图总是从 1 开始编号，读取指定行范围时需要换成文件中的实际行号。
  */

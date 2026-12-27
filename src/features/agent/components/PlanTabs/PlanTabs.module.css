@@ -1,0 +1,4 @@
+.bar {
+  flex: none;
+  margin-bottom: var(--app-margin-xs);
+}

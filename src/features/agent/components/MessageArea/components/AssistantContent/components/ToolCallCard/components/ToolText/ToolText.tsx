@@ -11,6 +11,13 @@ export default function ToolText({ segments, workspaceRoot }: ToolTextProps) {
   return (
     <Typography.Text className={styles.text}>
       {segments.map((segment, index) => {
+        if (segment.highlight) {
+          return (
+            <mark key={index} className={styles.highlight}>
+              {segment.text}
+            </mark>
+          );
+        }
         if (segment.tagged) {
           return (
             <Typography.Text key={index} code>
@@ -26,7 +33,6 @@ export default function ToolText({ segments, workspaceRoot }: ToolTextProps) {
               className={styles.path}
               role="link"
               tabIndex={0}
-              ellipsis
               onClick={(event) => {
                 event.stopPropagation();
                 void openPath(target, workspaceRoot);

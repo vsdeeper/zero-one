@@ -1,18 +1,44 @@
 import FileRender from '../../../FileRender';
+import GrepResult from './components/GrepResult';
 import PathResult from './components/PathResult';
 import TextResult from './components/TextResult';
 import type { ToolResultProps } from './types';
 
-/** 工具返回结果：路径类结果用列表逐条展示，文件内容按文件格式高亮，其余按原文展示 */
-export default function ToolResult({ content, workspaceRoot }: ToolResultProps) {
-  if (content.items.length > 0) {
-    return <PathResult items={content.items} workspaceRoot={workspaceRoot} />;
+/** 工具结果按工具名选择展示组件；失败和空结果统一回退到文本说明。 */
+export default function ToolResult({ toolName, content, workspaceRoot }: ToolResultProps) {
+  const fallback =
+    content.text != null ? (
+      <TextResult segments={content.text} workspaceRoot={workspaceRoot} />
+    ) : null;
+
+  switch (toolName) {
+    case 'grep':
+      return content.grep ? (
+        <GrepResult search={content.grep} workspaceRoot={workspaceRoot} />
+      ) : (
+        fallback
+      );
+    case 'list_dir':
+    case 'glob':
+      return content.items.length > 0 ? (
+        <PathResult items={content.items} workspaceRoot={workspaceRoot} />
+      ) : (
+        fallback
+      );
+    case 'read_file':
+    case 'write_file':
+      return content.file ? (
+        <FileRender file={content.file} maxHeight autoHideScrollbar />
+      ) : (
+        fallback
+      );
+    case 'edit_file':
+      return content.diff ? (
+        <FileRender diff={content.diff} maxHeight autoHideScrollbar />
+      ) : (
+        fallback
+      );
+    default:
+      return fallback;
   }
-  if (content.file) {
-    return <FileRender file={content.file} maxHeight autoHideScrollbar />;
-  }
-  if (content.text != null) {
-    return <TextResult segments={content.text} workspaceRoot={workspaceRoot} />;
-  }
-  return null;
 }

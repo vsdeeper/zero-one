@@ -3,11 +3,15 @@ import { App } from 'antd';
 import { useProvidersSettings } from '@/components/model-providers';
 import {
   cancelAgent,
+  executeAgentPlan,
+  getAgentPlan,
   IpcError,
   startAgent,
   steerAgent,
   toErrorMessage,
   type AgentEventDto,
+  type PlanDto,
+  type RunMode,
 } from '@/lib/api';
 import type { ReasoningTier } from '@/types/provider';
 import {
@@ -128,6 +132,15 @@ export function useAgentChat() {
     });
   };
   const [running, setRunning] = useState(false);
+  const [mode, setModeState] = useState<RunMode>('execute');
+  const modeRef = useRef<RunMode>('execute');
+  const setMode = useCallback((next: RunMode) => {
+    modeRef.current = next;
+    setModeState(next);
+  }, []);
+  const [runningMode, setRunningMode] = useState<RunMode>();
+  const [plans, setPlans] = useState<PlanDto[]>([]);
+  const [executingPlanId, setExecutingPlanId] = useState<string>();
   const [workspaceId, setWorkspaceId] = useState<string>();
   const workspaceRef = useRef<string | undefined>(undefined);
   // undefined：尚未手选，跟默认模型；null：用户点了清空
@@ -266,6 +279,7 @@ export function useAgentChat() {
     cancelRequestedTurnRef.current = null;
     runningRef.current = false;
     setRunning(false);
+    setRunningMode(undefined);
   };
 
   const closeAssistantById = (assistantId: string) => {
@@ -387,6 +401,19 @@ export function useAgentChat() {
   const handleEvent = (event: AgentEventDto, run: number) => {
     if (event.sessionId !== sessionIdRef.current) return;
     if (event.agentId !== MAIN_AGENT_ID) return;
+    if (event.kind === 'planUpdated') {
+      if (event.plan.status === 'completed' || event.plan.status === 'discarded') {
+        setPlans((current) => current.filter((plan) => plan.id !== event.plan.id));
+        return;
+      }
+      if (run !== 0 && run === drainingRunRef.current) return;
+      if (run !== runRef.current || !runningRef.current) return;
+      setPlans((current) => [
+        ...current.filter((plan) => plan.workspaceId !== event.plan.workspaceId),
+        event.plan,
+      ]);
+      return;
+    }
     // 插话状态按 id 回写：命令落定、运行结束或新一轮已开始后，Channel 仍可能晚到
     if (event.kind === 'steerDiscarded') {
       applySteerDiscarded(event.steerIds);
@@ -473,6 +500,7 @@ export function useAgentChat() {
   const steer = async (input: string): Promise<boolean> => {
     const request = modelRequest();
     const workspace = workspaceRef.current;
+    const requestMode = modeRef.current;
     if (!request || !workspace) return false;
     const steerId = createChatId();
     const wasRunning = runningRef.current;
@@ -496,6 +524,7 @@ export function useAgentChat() {
       runningRef.current = true;
       errorNotifiedRef.current = false;
       setRunning(true);
+      setRunningMode(requestMode);
       setMessages((current) => [...current, newAssistant(Date.now())]);
     }
 
@@ -514,6 +543,7 @@ export function useAgentChat() {
       run = ++runRef.current;
       runningRef.current = true;
       setRunning(true);
+      setRunningMode(requestMode);
       setMessages((current) =>
         current.flatMap((item): ChatMessage[] =>
           item.role === 'system' && item.steerId === steerId
@@ -562,6 +592,7 @@ export function useAgentChat() {
           input,
           ...request,
           workspaceId: workspace,
+          ...(requestMode !== 'execute' ? { mode: requestMode } : {}),
         },
         (event) => {
           if (event.kind === 'turnStarted') {
@@ -634,6 +665,7 @@ export function useAgentChat() {
   const send = async (raw: string): Promise<boolean> => {
     const input = raw.trim();
     if (!input) return false;
+    const requestMode = modeRef.current;
     if (runningRef.current && commandInFlightRef.current > 0) {
       return steer(input);
     }
@@ -667,6 +699,7 @@ export function useAgentChat() {
       newAssistant(Date.now()),
     ]);
     setRunning(true);
+    setRunningMode(requestMode);
 
     commandInFlightRef.current += 1;
     try {
@@ -677,6 +710,7 @@ export function useAgentChat() {
           input,
           ...request,
           workspaceId: workspace,
+          ...(requestMode !== 'execute' ? { mode: requestMode } : {}),
         },
         (event) => handleEvent(event, run),
       );
@@ -719,6 +753,69 @@ export function useAgentChat() {
     }
   }, []);
 
+  /** 计划卡上的显式执行；不新增用户气泡，由同一主 agent 接续计划。 */
+  const executePlan = async (planId: string): Promise<boolean> => {
+    if (runningRef.current) return false;
+    const request = modelRequest();
+    if (!request) {
+      message.warning('请先选择模型，或在设置中添加供应商');
+      return false;
+    }
+    setMode('execute');
+    const turn = ++turnRef.current;
+    const run = ++runRef.current;
+    runningRef.current = true;
+    errorNotifiedRef.current = false;
+    setRunning(true);
+    setRunningMode('execute');
+    setExecutingPlanId(planId);
+    setMessages((current) => [...current, newAssistant(Date.now())]);
+    commandInFlightRef.current += 1;
+    try {
+      await executeAgentPlan(
+        {
+          sessionId: sessionIdRef.current,
+          planId,
+          turnId: turn,
+          ...request,
+        },
+        (event) => handleEvent(event, run),
+      );
+      return true;
+    } catch (error) {
+      if (run !== runRef.current) return true;
+      if (!errorNotifiedRef.current) {
+        message.error(toErrorMessage(error));
+      }
+      discardQueuedSteers();
+      if (runningRef.current) finishAssistant();
+      return false;
+    } finally {
+      commandInFlightRef.current -= 1;
+      setExecutingPlanId((current) => (current === planId ? undefined : current));
+    }
+  };
+
+  /** 打开前重新读取本机文件状态，正文被外部删除时同步更新计划卡。 */
+  const loadPlan = async (planId: string): Promise<PlanDto | undefined> => {
+    try {
+      const detail = await getAgentPlan(sessionIdRef.current, planId);
+      setPlans((current) => {
+        if (detail.plan.status === 'completed' || detail.plan.status === 'discarded') {
+          return current.filter((plan) => plan.id !== planId);
+        }
+        return [
+          ...current.filter((plan) => plan.workspaceId !== detail.plan.workspaceId),
+          detail.plan,
+        ];
+      });
+      return detail.plan;
+    } catch (error) {
+      message.error(toErrorMessage(error));
+      return undefined;
+    }
+  };
+
   const setCascaderValue = useCallback((path: string[] | undefined) => {
     if (!path?.length) {
       setSelectedModel(null);
@@ -732,6 +829,11 @@ export function useAgentChat() {
   return {
     messages,
     running,
+    runningMode,
+    mode,
+    setMode,
+    plans: plans.filter((plan) => plan.workspaceId === workspaceId),
+    executingPlanId,
     workspaceId,
     selectWorkspace,
     modelOptions,
@@ -747,6 +849,8 @@ export function useAgentChat() {
     cascaderValue,
     setCascaderValue,
     send: stableSend,
+    executePlan,
+    loadPlan,
     cancel,
   };
 }

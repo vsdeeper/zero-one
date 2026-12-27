@@ -1,6 +1,6 @@
 import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { formatToolContent } from '../../utils';
+import { formatToolContent, hasToolResultDetails } from '../../utils';
 import ToolResult from './ToolResult';
 import fileRenderStyles from '../../../FileRender/FileRender.module.css';
 import pathResultStyles from './components/PathResult/PathResult.module.css';
@@ -36,6 +36,7 @@ describe('ToolResult', () => {
   it('路径类结果用 Listy 逐条展示', () => {
     const { container } = render(
       <ToolResult
+        toolName="list_dir"
         content={content({
           name: 'list_dir',
           arguments: '{"path":"src"}',
@@ -56,9 +57,109 @@ describe('ToolResult', () => {
     expect(container.querySelector('diffs-container')).toBeNull();
   });
 
+  it('按工具名选择结果组件，不根据无关字段猜测', () => {
+    const mixed = {
+      summary: [],
+      items: [[{ text: 'src/main.ts' }]],
+      diff: { name: 'src/main.ts', oldContents: 'old', newContents: 'new' },
+      text: [{ text: '错误说明' }],
+    };
+    const { container, rerender } = render(<ToolResult toolName="list_dir" content={mixed} />);
+
+    expect(container.querySelector('.ant-listy')).not.toBeNull();
+    expect(container.querySelector('diffs-container')).toBeNull();
+
+    rerender(<ToolResult toolName="unknown_tool" content={mixed} />);
+    expect(container.querySelector('.ant-listy')).toBeNull();
+    expect(container.querySelector('.ant-card')).toHaveTextContent('错误说明');
+  });
+
+  it('工具详情判定只检查当前工具对应的结果字段', () => {
+    const grep = content({
+      name: 'grep',
+      arguments: '{"pattern":"foo"}',
+      output: 'src/main.rs:3:foo',
+    });
+    expect(hasToolResultDetails('grep', grep)).toBe(true);
+    expect(hasToolResultDetails('read_file', grep)).toBe(false);
+    expect(
+      hasToolResultDetails('submit_plan', {
+        summary: [],
+        items: [[{ text: 'src/main.rs' }]],
+      }),
+    ).toBe(false);
+  });
+
+  it('提交计划展示标题和摘要，且摘要已有句末标点时不再追加句号', () => {
+    const submitted = content({
+      name: 'submit_plan',
+      arguments: JSON.stringify({
+        title: '更新简历模板',
+        summary: '删除教育背景章节并重新生成正式版 PDF。',
+      }),
+      output: '计划标题、摘要和正文提交状态已更新',
+    });
+
+    expect(submitted.summary.map((segment) => segment.text).join('')).toBe(
+      '「更新简历模板」：删除教育背景章节并重新生成正式版 PDF。',
+    );
+  });
+
+  it('grep 结果按文件分组并拆分行号、正文和无法解析的行', () => {
+    const result = content({
+      name: 'grep',
+      arguments: '{"pattern":"章节|顺序"}',
+      output: [
+        'docs/guide.md:83:| 章节 | 顺序 |',
+        'docs/guide.md:126:产出统一结构',
+        'docs/other.md:1:顺序说明',
+        'docs/other.md: [无法搜索: denied]',
+      ].join('\n'),
+    });
+
+    expect(result.items).toEqual([]);
+    expect(result.summary.map((segment) => segment.text).join('')).toBe(
+      '在 D:\\work\\zero-one 中搜索 章节|顺序，共 4 个结果，涉及 2 个文件。',
+    );
+    expect(result.grep).toEqual(
+      expect.objectContaining({
+        pattern: '章节|顺序',
+        caseInsensitive: false,
+        unparsed: ['docs/other.md: [无法搜索: denied]'],
+        groups: [
+          expect.objectContaining({
+            path: 'docs/guide.md',
+            openPath: 'D:\\work\\zero-one\\docs\\guide.md',
+            matches: [
+              { line: 83, text: '| 章节 | 顺序 |' },
+              { line: 126, text: '产出统一结构' },
+            ],
+          }),
+          expect.objectContaining({
+            path: 'docs/other.md',
+            openPath: 'D:\\work\\zero-one\\docs\\other.md',
+            matches: [{ line: 1, text: '顺序说明' }],
+          }),
+        ],
+      }),
+    );
+
+    const { container } = render(
+      <ToolResult toolName="grep" content={result} workspaceRoot="D:\\work\\zero-one" />,
+    );
+    expect(container.querySelector('.ant-listy-group-header')).not.toBeNull();
+    expect(Array.from(container.querySelectorAll('a')).map((link) => link.textContent)).toEqual([
+      'docs/guide.md',
+      'docs/other.md',
+    ]);
+    expect(container.querySelector('mark')).toHaveTextContent('章节');
+    expect(container).toHaveTextContent('docs/other.md: [无法搜索: denied]');
+  });
+
   it('文件内容去掉自带行号，按文件格式用 @pierre/diffs 渲染并显示行号', async () => {
     const { container } = render(
       <ToolResult
+        toolName="read_file"
         content={content({
           name: 'read_file',
           arguments: '{"path":"src/main.rs"}',
@@ -90,6 +191,7 @@ describe('ToolResult', () => {
   it('读取指定行范围时，行号从该范围的起始行开始', async () => {
     const { container } = render(
       <ToolResult
+        toolName="read_file"
         content={content({
           name: 'read_file',
           arguments: '{"path":"src/main.rs","start_line":10,"end_line":12}',
@@ -106,10 +208,106 @@ describe('ToolResult', () => {
     });
   });
 
+  it('写入文件展示写入内容和行数，编辑文件展示替换前后的 diff', async () => {
+    const written = content({
+      name: 'write_file',
+      arguments: JSON.stringify({
+        path: 'src/main.ts',
+        content: 'const value = 1;\nconsole.log(value);\n',
+      }),
+      output: '已写入 src/main.ts（+2 -0 行）',
+    });
+    expect(written.summary.map((segment) => segment.text).join('')).toBe(
+      '写入 D:\\work\\zero-one\\src\\main.ts 文件，共 2 行。',
+    );
+    const writeView = render(<ToolResult toolName="write_file" content={written} />);
+    const writtenBlock = await waitFor(() => {
+      const element = writeView.container.querySelector('diffs-container');
+      expect(shadowText(element)).toContain('console.log(value);');
+      return element;
+    });
+    expect(lineNumbers(writtenBlock)).toEqual(['1', '2']);
+    expect(writtenBlock?.shadowRoot?.querySelector('[data-diff-type]')).toBeNull();
+    writeView.unmount();
+
+    const edited = content({
+      name: 'edit_file',
+      arguments: JSON.stringify({
+        path: 'src/main.ts',
+        old_text: 'const value = 1;',
+        new_text: 'const value = 2;',
+      }),
+      output: '已写入 src/main.ts（+1 -1 行）',
+    });
+    expect(edited.summary.map((segment) => segment.text).join('')).toBe(
+      '编辑 D:\\work\\zero-one\\src\\main.ts 文件，新增 1 行、删除 1 行。',
+    );
+    const editView = render(<ToolResult toolName="edit_file" content={edited} />);
+    await waitFor(() => {
+      const element = editView.container.querySelector('diffs-container');
+      expect(element?.shadowRoot?.querySelector('pre')?.getAttribute('data-diff-type')).toBe(
+        'single',
+      );
+      expect(element?.shadowRoot?.querySelector('pre')?.getAttribute('data-indicators')).toBe(
+        'classic',
+      );
+      expect(shadowText(element)).not.toContain('No newline at end of file');
+      expect(
+        element?.shadowRoot?.querySelector('[data-line][data-line-type="change-deletion"]')
+          ?.textContent,
+      ).toContain('const value = 1;');
+      expect(
+        element?.shadowRoot?.querySelector('[data-line][data-line-type="change-addition"]')
+          ?.textContent,
+      ).toContain('const value = 2;');
+      expect(element?.shadowRoot?.querySelector('[data-diffs-header]')).toBeNull();
+    });
+  });
+
+  it('写入或编辑失败时显示错误原因，不展示文件内容或 diff', () => {
+    const failed = content({
+      name: 'edit_file',
+      arguments: JSON.stringify({ path: 'src/main.ts', old_text: 'old', new_text: 'new' }),
+      output: 'src/main.ts 中匹配到 2 处相同内容；请补充上下文使其唯一',
+      failed: true,
+    });
+    expect(failed.summary.map((segment) => segment.text).join('')).toBe(
+      '编辑 D:\\work\\zero-one\\src\\main.ts 文件失败。',
+    );
+    const { container, getByText } = render(<ToolResult toolName="edit_file" content={failed} />);
+    expect(getByText(/匹配到 2 处相同内容/).closest('.ant-card')).not.toBeNull();
+    expect(container.querySelector('diffs-container')).toBeNull();
+  });
+
+  it('撤销计划只展示操作结果，不展示空参数', () => {
+    const revoked = content({
+      name: 'discard_plan',
+      arguments: '{}',
+      output: '当前计划已撤销',
+    });
+    expect(revoked.summary.map((segment) => segment.text).join('')).toBe(
+      '已撤销，计划文档和工作区文件均未改动。',
+    );
+    expect(revoked.items).toEqual([]);
+    expect(revoked.text).toBeUndefined();
+  });
+
+  it('开始执行计划只展示操作结果，不展示空参数', () => {
+    const started = content({
+      name: 'start_plan',
+      arguments: '{}',
+      output: '计划已开始执行，执行快照已冻结。',
+    });
+    expect(started.summary.map((segment) => segment.text).join('')).toBe('执行快照已冻结。');
+    expect(started.items).toEqual([]);
+    expect(started.text).toBeUndefined();
+  });
+
   it('应用切换为深色时，文件内容使用深色配色', async () => {
     document.documentElement.dataset.theme = 'dark';
     const { container } = render(
       <ToolResult
+        toolName="read_file"
         content={content({
           name: 'read_file',
           arguments: '{"path":"src/main.rs"}',
@@ -132,6 +330,7 @@ describe('ToolResult', () => {
   it('切换深浅模式后，指定行范围的行号仍从起始行开始', async () => {
     const { container } = render(
       <ToolResult
+        toolName="read_file"
         content={content({
           name: 'read_file',
           arguments: '{"path":"src/main.rs","start_line":10,"end_line":12}',
@@ -159,6 +358,7 @@ describe('ToolResult', () => {
   it('失败原因和空文件提示按原文展示', () => {
     const failed = render(
       <ToolResult
+        toolName="read_file"
         content={content({
           name: 'read_file',
           arguments: '{"path":"missing.rs"}',
@@ -174,6 +374,7 @@ describe('ToolResult', () => {
 
     const empty = render(
       <ToolResult
+        toolName="read_file"
         content={content({
           name: 'read_file',
           arguments: '{"path":"empty.txt"}',
@@ -199,9 +400,35 @@ describe('ToolResult', () => {
     expect(result.summary.find((segment) => segment.openPath)).toBeUndefined();
   });
 
+  it('读取和写入计划文件时去掉扩展前缀并保留可点击目标', () => {
+    const extended = '\\\\?\\C:\\Users\\Administrator\\.zeroone\\plans\\w1\\p1.md';
+    const expected = 'C:\\Users\\Administrator\\.zeroone\\plans\\w1\\p1.md';
+    const cases = [
+      {
+        name: 'read_file',
+        arguments: JSON.stringify({ path: extended }),
+        output: '     1|# 计划',
+      },
+      {
+        name: 'write_file',
+        arguments: JSON.stringify({ path: extended, content: '# 计划\n' }),
+        output: '已写入（+1 -0 行）',
+      },
+    ];
+
+    for (const item of cases) {
+      const result = content(item);
+      const summary = result.summary.map((segment) => segment.text).join('');
+      expect(summary).toContain(expected);
+      expect(summary).not.toContain('\\\\?\\');
+      expect(result.summary.find((segment) => segment.text === expected)?.openPath).toBe(expected);
+    }
+  });
+
   it('文件和原文滚动或悬停时显示滚动条，停下或离开后延迟收起', async () => {
     const file = render(
       <ToolResult
+        toolName="read_file"
         content={content({
           name: 'read_file',
           arguments: '{"path":"src/main.rs"}',
@@ -238,6 +465,7 @@ describe('ToolResult', () => {
 
     const text = render(
       <ToolResult
+        toolName="read_file"
         content={content({
           name: 'read_file',
           arguments: '{"path":"missing.rs"}',

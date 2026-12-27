@@ -4,15 +4,17 @@ import { createWrapper } from '@tests/render';
 import { setProvidersSettings } from '@/components/model-providers/store';
 import { IpcError, type AgentEventDto } from '@/lib/api';
 
-const { startAgent, cancelAgent, steerAgent } = vi.hoisted(() => ({
+const { startAgent, cancelAgent, steerAgent, executeAgentPlan, getAgentPlan } = vi.hoisted(() => ({
   startAgent: vi.fn(),
   cancelAgent: vi.fn(async () => undefined),
   steerAgent: vi.fn(),
+  executeAgentPlan: vi.fn(),
+  getAgentPlan: vi.fn(),
 }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
-  return { ...actual, startAgent, cancelAgent, steerAgent };
+  return { ...actual, startAgent, cancelAgent, steerAgent, executeAgentPlan, getAgentPlan };
 });
 
 import { useAgentChat } from './use-agent-chat';
@@ -36,6 +38,8 @@ describe('useAgentChat', () => {
     startAgent.mockReset();
     cancelAgent.mockReset();
     steerAgent.mockReset();
+    executeAgentPlan.mockReset();
+    getAgentPlan.mockReset();
     steerAgent.mockResolvedValue('queued');
     await setProvidersSettings({ items: [{ id: 'deepseek', models: [flashModel] }] });
   });
@@ -1711,5 +1715,435 @@ describe('useAgentChat', () => {
     });
     expect(startAgent).not.toHaveBeenCalled();
     expect(await screen.findByText('请先选择工作区')).toBeInTheDocument();
+  });
+
+  it('计划模式发送后保留模式，并用 PlanUpdated 建立计划卡', async () => {
+    startAgent.mockImplementation(async (request, onEvent) => {
+      const base = {
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+      };
+      onEvent({
+        ...base,
+        kind: 'planUpdated',
+        plan: {
+          id: 'p1',
+          workspaceId: 'default',
+          title: '修复同步',
+          summary: '核对文件后修改',
+          status: 'pending',
+          bodyAvailable: true,
+          bodyPath: 'C:\\data\\plans\\p1.md',
+        },
+      });
+      onEvent({ ...base, kind: 'turnFinished', cancelled: false });
+    });
+    const { result } = renderChat();
+    act(() => {
+      result.current.setMode('plan');
+    });
+    await act(async () => {
+      await result.current.send('先做计划');
+    });
+    expect(startAgent).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'plan' }),
+      expect.any(Function),
+    );
+    expect(result.current.mode).toBe('plan');
+    expect(result.current.plans).toEqual([
+      expect.objectContaining({ id: 'p1', title: '修复同步', status: 'pending' }),
+    ]);
+  });
+
+  it('运行中切换模式只影响下一次发送，当前轮模式保持不变', async () => {
+    let emit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    startAgent.mockImplementation((request, onEvent) => {
+      session = request.sessionId;
+      emit = onEvent;
+      return new Promise<void>(() => undefined);
+    });
+    const { result } = renderChat();
+    act(() => {
+      result.current.setMode('plan');
+    });
+    act(() => {
+      void result.current.send('先做计划');
+    });
+    await waitFor(() => expect(startAgent).toHaveBeenCalledTimes(1));
+    expect(result.current.runningMode).toBe('plan');
+
+    act(() => {
+      result.current.setMode('execute');
+    });
+    await act(async () => {
+      await result.current.send('补充当前计划');
+    });
+    expect(result.current.mode).toBe('execute');
+    expect(result.current.runningMode).toBe('plan');
+
+    act(() => {
+      emit?.({
+        kind: 'turnFinished',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    expect(result.current.runningMode).toBeUndefined();
+  });
+
+  it('当前轮结束后插话开启新一轮时采用该条消息的发送模式', async () => {
+    let steerEmit: ((event: AgentEventDto) => void) | undefined;
+    let session = '';
+    startAgent.mockImplementation((request) => {
+      session = request.sessionId;
+      return new Promise<void>(() => undefined);
+    });
+    steerAgent.mockImplementation(async (_request, onEvent) => {
+      steerEmit = onEvent;
+      return 'started';
+    });
+    const { result } = renderChat();
+    act(() => {
+      result.current.setMode('plan');
+    });
+    act(() => {
+      void result.current.send('先做计划');
+    });
+    await waitFor(() => expect(result.current.runningMode).toBe('plan'));
+
+    act(() => {
+      result.current.setMode('ask');
+    });
+    await act(async () => {
+      await result.current.send('只回答问题');
+    });
+    expect(result.current.runningMode).toBe('ask');
+
+    act(() => {
+      steerEmit?.({
+        kind: 'turnFinished',
+        sessionId: session,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    expect(result.current.runningMode).toBeUndefined();
+  });
+
+  it('撤销计划后移除计划卡和计划标签数据', async () => {
+    startAgent.mockImplementation(async (request, onEvent) => {
+      const base = {
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+      };
+      const plan = {
+        id: 'p1',
+        workspaceId: 'default',
+        title: '修复同步',
+        summary: '核对文件后修改',
+        bodyAvailable: true,
+        bodyPath: 'C:\\data\\plans\\p1.md',
+      };
+      onEvent({ ...base, kind: 'planUpdated', plan: { ...plan, status: 'pending' } });
+      onEvent({ ...base, kind: 'planUpdated', plan: { ...plan, status: 'discarded' } });
+      onEvent({ ...base, kind: 'turnFinished', cancelled: false });
+    });
+    const { result } = renderChat();
+    act(() => {
+      result.current.setMode('plan');
+    });
+    await act(async () => {
+      await result.current.send('撤销计划');
+    });
+    expect(result.current.plans).toEqual([]);
+  });
+
+  it('询问模式发送时把 ask 传给后端', async () => {
+    startAgent.mockImplementation(async (request, onEvent) => {
+      onEvent({
+        kind: 'turnFinished',
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    const { result } = renderChat();
+    act(() => {
+      result.current.setMode('ask');
+    });
+    await act(async () => {
+      await result.current.send('只回答问题');
+    });
+    expect(startAgent).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'ask' }),
+      expect.any(Function),
+    );
+    expect(result.current.mode).toBe('ask');
+  });
+
+  it('计划卡只显示当前工作区的计划，切回对应工作区时恢复', async () => {
+    startAgent.mockImplementation(async (request, onEvent) => {
+      const base = {
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+      };
+      onEvent({
+        ...base,
+        kind: 'planUpdated',
+        plan: {
+          id: 'p-other',
+          workspaceId: 'other',
+          title: '另一工作区',
+          summary: '摘要',
+          status: 'pending',
+          bodyAvailable: true,
+          bodyPath: 'C:\\data\\plans\\p-other.md',
+        },
+      });
+      onEvent({ ...base, kind: 'turnFinished', cancelled: false });
+    });
+    const { result } = renderChat();
+    await act(async () => {
+      await result.current.send('生成计划');
+    });
+    expect(result.current.plans).toEqual([]);
+    act(() => {
+      result.current.selectWorkspace('other');
+    });
+    expect(result.current.plans).toEqual([
+      expect.objectContaining({ id: 'p-other', workspaceId: 'other' }),
+    ]);
+  });
+
+  it('同一工作区连续收到计划更新时只保留一个当前计划', async () => {
+    startAgent.mockImplementation(async (request, onEvent) => {
+      const base = {
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+      };
+      for (const id of ['p1', 'p2']) {
+        onEvent({
+          ...base,
+          kind: 'planUpdated',
+          plan: {
+            id,
+            workspaceId: 'default',
+            title: id,
+            summary: '摘要',
+            status: 'pending',
+            bodyAvailable: true,
+            bodyPath: `C:\\data\\plans\\${id}.md`,
+          },
+        });
+      }
+      onEvent({ ...base, kind: 'turnFinished', cancelled: false });
+    });
+    const { result } = renderChat();
+    await act(async () => {
+      await result.current.send('生成计划');
+    });
+    expect(result.current.plans.map((plan) => plan.id)).toEqual(['p2']);
+  });
+
+  it('查看计划前重新读取文件状态，正文缺失时更新计划卡', async () => {
+    startAgent.mockImplementation(async (request, onEvent) => {
+      const base = {
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+      };
+      onEvent({
+        ...base,
+        kind: 'planUpdated',
+        plan: {
+          id: 'p1',
+          workspaceId: 'default',
+          title: '计划',
+          summary: '摘要',
+          status: 'pending',
+          bodyAvailable: true,
+          bodyPath: 'C:\\data\\plans\\p1.md',
+        },
+      });
+      onEvent({ ...base, kind: 'turnFinished', cancelled: false });
+    });
+    getAgentPlan.mockResolvedValue({
+      plan: {
+        id: 'p1',
+        workspaceId: 'default',
+        title: '计划',
+        summary: '摘要',
+        status: 'pending',
+        bodyAvailable: false,
+        bodyPath: null,
+      },
+      body: null,
+    });
+    const { result } = renderChat();
+    await act(async () => {
+      await result.current.send('生成计划');
+    });
+    let detail: Awaited<ReturnType<typeof result.current.loadPlan>>;
+    await act(async () => {
+      detail = await result.current.loadPlan('p1');
+    });
+    expect(detail!).toEqual(expect.objectContaining({ bodyAvailable: false }));
+    expect(result.current.plans[0]).toEqual(
+      expect.objectContaining({ id: 'p1', bodyAvailable: false, bodyPath: null }),
+    );
+  });
+
+  it('点击执行后切回执行模式，正常完成时移除计划卡', async () => {
+    executeAgentPlan.mockImplementation(async (request, onEvent) => {
+      const base = {
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+      };
+      const plan = {
+        id: 'p1',
+        workspaceId: 'default',
+        title: '修复同步',
+        summary: '核对文件后修改',
+        bodyAvailable: true,
+        bodyPath: 'C:\\data\\plans\\p1.md',
+      };
+      onEvent({ ...base, kind: 'planUpdated', plan: { ...plan, status: 'running' } });
+      onEvent({ ...base, kind: 'planUpdated', plan: { ...plan, status: 'completed' } });
+      onEvent({ ...base, kind: 'turnFinished', cancelled: false });
+    });
+    const { result } = renderChat();
+    act(() => {
+      result.current.setMode('plan');
+    });
+    await act(async () => {
+      await result.current.executePlan('p1');
+    });
+    expect(executeAgentPlan).toHaveBeenCalledWith(
+      expect.objectContaining({ planId: 'p1' }),
+      expect.any(Function),
+    );
+    expect(result.current.mode).toBe('execute');
+    expect(result.current.plans).toEqual([]);
+    expect(result.current.messages.some((message) => message.role === 'user')).toBe(false);
+  });
+
+  it('忽略旧轮迟到的非终态计划事件，终态仍按计划 id 移除', async () => {
+    const handlers: Array<(event: AgentEventDto) => void> = [];
+    const sessions: string[] = [];
+    startAgent.mockImplementation((request, onEvent) => {
+      handlers.push(onEvent);
+      sessions.push(request.sessionId);
+      if (handlers.length === 1) {
+        onEvent({
+          kind: 'planUpdated',
+          sessionId: request.sessionId,
+          agentId: 'main',
+          parentAgentId: null,
+          plan: {
+            id: 'p1',
+            workspaceId: 'default',
+            title: '新计划',
+            summary: '摘要',
+            status: 'pending',
+            bodyAvailable: true,
+            bodyPath: 'C:\\data\\plans\\p1.md',
+          },
+        });
+        return Promise.resolve();
+      }
+      return new Promise<void>(() => undefined);
+    });
+    const { result } = renderChat();
+    await act(async () => {
+      await result.current.send('生成计划');
+    });
+
+    act(() => {
+      result.current.setMode('ask');
+      void result.current.send('普通问题');
+    });
+    await waitFor(() => expect(startAgent).toHaveBeenCalledTimes(2));
+    const base = {
+      sessionId: sessions[0] ?? '',
+      agentId: 'main',
+      parentAgentId: null,
+    };
+    act(() => {
+      handlers[0]?.({
+        ...base,
+        kind: 'planUpdated',
+        plan: {
+          id: 'p1',
+          workspaceId: 'default',
+          title: '旧轮覆盖',
+          summary: '旧摘要',
+          status: 'running',
+          bodyAvailable: true,
+          bodyPath: 'C:\\data\\plans\\p1.md',
+        },
+      });
+      handlers[0]?.({
+        ...base,
+        kind: 'planUpdated',
+        plan: {
+          id: 'p2',
+          workspaceId: 'default',
+          title: '旧轮新计划',
+          summary: '旧摘要',
+          status: 'pending',
+          bodyAvailable: true,
+          bodyPath: 'C:\\data\\plans\\p2.md',
+        },
+      });
+    });
+    expect(result.current.mode).toBe('ask');
+    expect(result.current.plans).toEqual([expect.objectContaining({ id: 'p1', title: '新计划' })]);
+
+    act(() => {
+      handlers[0]?.({
+        ...base,
+        kind: 'planUpdated',
+        plan: {
+          id: 'p1',
+          workspaceId: 'default',
+          title: '旧轮覆盖',
+          summary: '旧摘要',
+          status: 'completed',
+          bodyAvailable: true,
+          bodyPath: 'C:\\data\\plans\\p1.md',
+        },
+      });
+    });
+    expect(result.current.plans).toEqual([]);
+  });
+
+  it('手动点击执行时立即切换为执行模式', async () => {
+    executeAgentPlan.mockImplementation(async (request, onEvent) => {
+      onEvent({
+        kind: 'turnFinished',
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        cancelled: false,
+      });
+    });
+    const { result } = renderChat();
+    act(() => {
+      result.current.setMode('plan');
+    });
+    await act(async () => {
+      await result.current.executePlan('p1');
+    });
+    expect(result.current.mode).toBe('execute');
   });
 });

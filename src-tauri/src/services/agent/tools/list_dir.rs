@@ -119,6 +119,11 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),
+            mode: crate::dto::agent::RunMode::Execute,
+            current_plan: None,
+            read_state: std::sync::Arc::new(crate::services::agent::tools::ReadState::new()),
+            plan_turn: std::sync::Arc::new(crate::services::agent::tools::PlanTurnState::default()),
+            events: None,
         };
         let output = ListDir.run(&ctx, json!({})).await;
         assert!(!output.is_error, "{}", output.output);
