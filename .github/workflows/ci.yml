@@ -147,7 +147,7 @@ jobs:
         run: cargo test --all
 
   audit:
-    name: 依赖安全审计（观察期，不阻断）
+    name: 依赖安全审计
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # 先观察误报率；稳定后去掉 continue-on-error 转为强制
