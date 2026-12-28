@@ -485,7 +485,7 @@ function formatStartPlanContent(
 }
 
 /**
- * 更新执行节点：用节点序号和中文状态说明操作，成功后补上节点文字与进度；
+ * 更新待办：用待办序号和中文状态说明操作，成功后补上待办文字与进度；
  * 未写回磁盘等附加说明放进展开内容。
  */
 function formatUpdatePlanStepContent(
@@ -497,7 +497,7 @@ function formatUpdatePlanStepContent(
   const step = textArg(parsed, 'step');
   const status = textArg(parsed, 'status');
   const label = (status && PLAN_STEP_STATUS_LABELS[status]) ?? status;
-  const target = step ? `执行节点 ${step} ` : '执行节点';
+  const target = step ? `待办 ${step} ` : '待办';
   const summary: ToolTextSegment[] = [
     { text: label ? `将${target}标为${label}` : `更新${target.trimEnd()}` },
   ];
@@ -511,7 +511,7 @@ function formatUpdatePlanStepContent(
   }
   const [first = '', ...rest] = output.replace(/\r?\n$/, '').split(/\r?\n/);
   const note = rest.join('\n');
-  const matched = /^执行节点 \d+「(.*)」已标为 \S+，进度 (\d+) \/ (\d+)$/.exec(first);
+  const matched = /^待办 \d+「(.*)」已标为 \S+，进度 (\d+) \/ (\d+)$/.exec(first);
   if (!matched || !label) {
     return { summary: appendText(summary, '。'), items: [], text: plain(output) };
   }

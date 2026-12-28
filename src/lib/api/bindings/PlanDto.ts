@@ -7,6 +7,6 @@ import type { PlanStatus } from "./PlanStatus";
  */
 export type PlanDto = { id: string, workspaceId: string, title: string, summary: string, status: PlanStatus, bodyAvailable: boolean, bodyPath: string | null, 
 /**
- * 「执行节点」小节的进度；正文缺失或格式不符时为空
+ * 「待办」小节的进度；正文缺失或格式不符时为空
  */
 progress: PlanProgressDto | null, };

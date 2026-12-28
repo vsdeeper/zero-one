@@ -1127,7 +1127,7 @@ mod tests {
             .0
             .unwrap();
         let plan_id = first.record.lock().await.id.clone();
-        std::fs::write(&first.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
+        std::fs::write(&first.path, "## 待办\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = first.record.lock().await;
             record.title = "原计划".into();
@@ -1152,7 +1152,7 @@ mod tests {
             .unwrap();
         assert_ne!(other_workspace.record.lock().await.id, plan_id);
 
-        std::fs::write(&first.path, "## 执行节点\n- [ ] 用户删改后的步骤\n").unwrap();
+        std::fs::write(&first.path, "## 待办\n- [ ] 用户删改后的步骤\n").unwrap();
         let (_, activated) = hub
             .prepare_turn_plan("s-plan", "w-plan", RunMode::Execute, &plans_dir)
             .await
@@ -1168,7 +1168,7 @@ mod tests {
         assert_eq!(record.title, "原计划");
         assert_eq!(
             record.submitted_body.as_deref(),
-            Some("## 执行节点\n- [ ] 原步骤\n".as_bytes())
+            Some("## 待办\n- [ ] 原步骤\n".as_bytes())
         );
         drop(record);
 
@@ -1176,7 +1176,7 @@ mod tests {
         assert_eq!(detail.plan.status, PlanStatus::Running);
         assert_eq!(
             detail.body.as_deref(),
-            Some("## 执行节点\n- [ ] 用户删改后的步骤\n")
+            Some("## 待办\n- [ ] 用户删改后的步骤\n")
         );
 
         let target = hub
@@ -1298,7 +1298,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.title = "原计划".into();
@@ -1618,7 +1618,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -1701,7 +1701,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "## 执行节点\n- [x] 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [x] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.status = PlanStatus::Running;
@@ -1798,7 +1798,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "## 执行节点\n- [ ] 修改 note.txt\n").unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [ ] 修改 note.txt\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -1886,7 +1886,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -1993,7 +1993,7 @@ mod tests {
             .0
             .unwrap();
         *plan_path.lock().unwrap() = plan.path.clone();
-        std::fs::write(&plan.path, "## 执行节点\n- [ ] frozen plan\n").unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [ ] frozen plan\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -2228,7 +2228,7 @@ mod tests {
             .0
             .unwrap();
         *plan_path_slot.lock().unwrap() = plan_ctx.path.clone();
-        std::fs::write(&plan_ctx.path, "## 执行节点\n- [ ] 修改 note.txt\n").unwrap();
+        std::fs::write(&plan_ctx.path, "## 待办\n- [ ] 修改 note.txt\n").unwrap();
         {
             let mut record = plan_ctx.record.lock().await;
             record.title = "原计划".into();
@@ -2236,10 +2236,10 @@ mod tests {
             record.submitted_body = Some(std::fs::read(&plan_ctx.path).unwrap());
             record.observed_body = record.submitted_body.clone();
         }
-        // 模拟用户在执行前从外部编辑器补充一个执行节点。
+        // 模拟用户在执行前从外部编辑器补充一个待办。
         std::fs::write(
             &plan_ctx.path,
-            "## 执行节点\n- [ ] 修改 note.txt\n- [ ] 再读一遍结果\n",
+            "## 待办\n- [ ] 修改 note.txt\n- [ ] 再读一遍结果\n",
         )
         .unwrap();
         let plan_id = plan_ctx.record.lock().await.id.clone();
@@ -2320,7 +2320,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(&plan_ctx.path).unwrap(),
-            "## 执行节点\n- [x] 修改 note.txt\n- [-] 再读一遍结果\n"
+            "## 待办\n- [x] 修改 note.txt\n- [-] 再读一遍结果\n"
         );
         assert!(events.lock().unwrap().iter().any(|event| matches!(
             event,
@@ -2362,7 +2362,7 @@ mod tests {
                         "write_file",
                         &serde_json::json!({
                             "path": plan_path,
-                            "content": "# 更新后的计划\n\n补充教育背景。\n\n## 执行节点\n\n- [ ] 补充教育背景\n"
+                            "content": "# 更新后的计划\n\n补充教育背景。\n\n## 待办\n\n- [ ] 补充教育背景\n"
                         })
                         .to_string(),
                     )]),
@@ -2443,7 +2443,7 @@ mod tests {
         assert_eq!(detail.plan.summary, "补充教育背景，暂不执行");
         assert_eq!(
             detail.body.as_deref(),
-            Some("# 更新后的计划\n\n补充教育背景。\n\n## 执行节点\n\n- [ ] 补充教育背景\n")
+            Some("# 更新后的计划\n\n补充教育背景。\n\n## 待办\n\n- [ ] 补充教育背景\n")
         );
         assert_eq!(
             std::fs::read_to_string(workspace_root.join("note.txt")).unwrap(),
@@ -2515,7 +2515,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan_ctx.path, "## 执行节点\n- [ ] 修改 note.txt\n").unwrap();
+        std::fs::write(&plan_ctx.path, "## 待办\n- [ ] 修改 note.txt\n").unwrap();
         {
             let mut record = plan_ctx.record.lock().await;
             record.title = "计划".into();
@@ -2617,7 +2617,7 @@ mod tests {
             .unwrap();
         std::fs::write(
             &plan_ctx.path,
-            "## 执行节点\n- [ ] 修改 note.txt\n- [ ] 补测试\n",
+            "## 待办\n- [ ] 修改 note.txt\n- [ ] 补测试\n",
         )
         .unwrap();
         {
@@ -2656,7 +2656,7 @@ mod tests {
         .await
         .unwrap();
 
-        let expected = "## 执行节点\n- [x] 修改 note.txt\n- [ ] 补测试\n";
+        let expected = "## 待办\n- [x] 修改 note.txt\n- [ ] 补测试\n";
         let detail = hub.get_plan("s-partial", &plan_id).await.unwrap();
         assert_eq!(detail.plan.status, PlanStatus::Pending);
         assert_eq!(
@@ -2711,7 +2711,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -2845,7 +2845,7 @@ mod tests {
     async fn execute_plan_start_with_unfinished_steps_returns_to_pending() {
         let (status, snapshot_cleared, events) = run_plan_without_workspace_write(
             "s-execute-start-only",
-            "## 执行节点\n- [ ] 原步骤\n",
+            "## 待办\n- [ ] 原步骤\n",
             &[&[("start-plan", "start_plan", "{}")]],
         )
         .await;
@@ -2861,7 +2861,7 @@ mod tests {
     async fn settling_remaining_steps_completes_plan_without_workspace_write() {
         let (status, snapshot_cleared, events) = run_plan_without_workspace_write(
             "s-execute-settle-only",
-            "## 执行节点\n- [x] 已改代码\n- [ ] 最后核对\n",
+            "## 待办\n- [x] 已改代码\n- [ ] 最后核对\n",
             &[
                 &[("start-plan", "start_plan", "{}")],
                 &[(
@@ -2882,7 +2882,7 @@ mod tests {
     async fn already_settled_plan_completes_after_start_only() {
         let (status, snapshot_cleared, events) = run_plan_without_workspace_write(
             "s-execute-already-settled",
-            "## 执行节点\n- [x] 原步骤\n- [-] 不需要的步骤\n",
+            "## 待办\n- [x] 原步骤\n- [-] 不需要的步骤\n",
             &[&[("start-plan", "start_plan", "{}")]],
         )
         .await;
@@ -2934,7 +2934,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());

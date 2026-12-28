@@ -483,7 +483,7 @@ mod tests {
         }
     }
 
-    const STEPS_BODY: &str = "## 执行节点\n- [ ] edit\n";
+    const STEPS_BODY: &str = "## 待办\n- [ ] edit\n";
 
     fn plan_context(root: &Path, body: &[u8], refresh_required: bool) -> PlanContext {
         let plans = root.join("plans");

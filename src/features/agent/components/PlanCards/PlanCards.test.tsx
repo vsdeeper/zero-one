@@ -100,7 +100,7 @@ describe('PlanCards', () => {
     expect(screen.getByRole('button', { name: '执行' })).toBeDisabled();
   });
 
-  it('有执行节点时展示进度', () => {
+  it('有待办时展示进度', () => {
     renderCard({ plan: { ...pendingPlan, progress: { done: 3, total: 5 } } });
     expect(screen.getByText('进度 3 / 5')).toBeInTheDocument();
   });

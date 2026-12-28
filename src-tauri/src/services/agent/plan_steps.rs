@@ -1,16 +1,15 @@
-//! 计划正文末尾「执行节点」小节：定位小节、解析任务列表、改单个节点标记与统计进度。
+//! 计划正文末尾「待办」小节：定位小节、解析任务列表、改单个待办标记与统计进度。
 //!
-//! 只认最后一个「执行节点」标题之后的任务列表，其他小节里的复选框（如验收清单）不算节点。
+//! 只认最后一个「待办」标题之后的任务列表，其他小节里的复选框（如验收清单）不算待办。
 
 use std::ops::Range;
 
-const SECTION_TITLE: &str = "执行节点";
+const SECTION_TITLE: &str = "待办";
 
 /// 格式不符时附在错误后，告诉模型应怎样写。
-pub const FORMAT_HINT: &str =
-    "请在正文最后写「## 执行节点」小节，节点写成「- [ ] 步骤」形式的任务列表";
+pub const FORMAT_HINT: &str = "请在正文最后写「## 待办」小节，待办写成「- [ ] 步骤」形式的任务列表";
 
-/// 执行节点状态；完成与跳过都算已处理。
+/// 待办状态；完成与跳过都算已处理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepStatus {
     Pending,
@@ -55,7 +54,7 @@ impl StepStatus {
     }
 }
 
-/// 一个执行节点；`marker_offset` 是方括号内状态字符在正文中的字节位置。
+/// 一个待办；`marker_offset` 是方括号内状态字符在正文中的字节位置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub status: StepStatus,
@@ -141,7 +140,7 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     Some((level, rest.trim().trim_end_matches('#').trim_end()))
 }
 
-/// 定位节点区：最后一个「执行节点」标题之后到文末，且之后不能再有同级或更高级的标题。
+/// 定位待办区：最后一个「待办」标题之后到文末，且之后不能再有同级或更高级的标题。
 pub fn locate_steps_section(body: &str) -> Result<Range<usize>, String> {
     let mut fence = Fence::default();
     let mut headings = Vec::new();
@@ -154,14 +153,14 @@ pub fn locate_steps_section(body: &str) -> Result<Range<usize>, String> {
         }
     }
     let Some(position) = headings.iter().rposition(|(_, is_steps, _)| *is_steps) else {
-        return Err(format!("计划正文缺少「执行节点」小节；{FORMAT_HINT}"));
+        return Err(format!("计划正文缺少「待办」小节；{FORMAT_HINT}"));
     };
     let (level, _, section_start) = headings[position];
     if headings[position + 1..]
         .iter()
         .any(|(next, _, _)| *next <= level)
     {
-        return Err(format!("「执行节点」必须是正文最后一个小节；{FORMAT_HINT}"));
+        return Err(format!("「待办」必须是正文最后一个小节；{FORMAT_HINT}"));
     }
     Ok(section_start..body.len())
 }
@@ -198,7 +197,7 @@ fn checkbox(line: &str) -> Option<usize> {
     Some(indent + marker_len + (after_marker.len() - rest.len()) + 1)
 }
 
-/// 解析节点区里的任务列表；格式不符或一个节点都没有时返回可读错误。
+/// 解析待办区里的任务列表；格式不符或一个待办都没有时返回可读错误。
 pub fn parse_steps(body: &str) -> Result<Vec<Step>, String> {
     let section = locate_steps_section(body)?;
     let mut fence = Fence::default();
@@ -220,24 +219,24 @@ pub fn parse_steps(body: &str) -> Result<Vec<Step>, String> {
         });
     }
     if steps.is_empty() {
-        return Err(format!("「执行节点」小节里没有任务列表；{FORMAT_HINT}"));
+        return Err(format!("「待办」小节里没有任务列表；{FORMAT_HINT}"));
     }
     Ok(steps)
 }
 
-/// 把第 `index` 个节点（从 1 开始）改成 `status`，其余字节保持不变。
+/// 把第 `index` 个待办（从 1 开始）改成 `status`，其余字节保持不变。
 pub fn set_step_status(body: &str, index: usize, status: StepStatus) -> Result<String, String> {
     let steps = parse_steps(body)?;
     let step = index
         .checked_sub(1)
         .and_then(|position| steps.get(position))
-        .ok_or_else(|| format!("执行节点 {index} 不存在，共 {} 个节点", steps.len()))?;
+        .ok_or_else(|| format!("待办 {index} 不存在，共 {} 个待办", steps.len()))?;
     let mut bytes = body.as_bytes().to_vec();
     bytes[step.marker_offset] = status.marker();
     Ok(String::from_utf8(bytes).expect("只替换了 ASCII 状态字符"))
 }
 
-/// 已处理（完成或跳过）的节点数与节点总数；格式不符时返回空。
+/// 已处理（完成或跳过）的待办数与待办总数；格式不符时返回空。
 pub fn progress(body: &str) -> Option<(usize, usize)> {
     let steps = parse_steps(body).ok()?;
     let done = steps.iter().filter(|step| step.status.settled()).count();
@@ -248,7 +247,7 @@ pub fn progress(body: &str) -> Option<(usize, usize)> {
 mod tests {
     use super::*;
 
-    const BODY: &str = "# 目标\n\n修复预览。\n\n## 验收方式\n\n- [ ] 预览时间正确\n\n## 执行节点\n\n- [ ] 读代码\n- [~] 改实现\n  - [x] 子步骤\n1. [X] 补测试\n* [-] 改文档\n";
+    const BODY: &str = "# 目标\n\n修复预览。\n\n## 验收方式\n\n- [ ] 预览时间正确\n\n## 待办\n\n- [ ] 读代码\n- [~] 改实现\n  - [x] 子步骤\n1. [X] 补测试\n* [-] 改文档\n";
 
     #[test]
     fn parses_only_the_trailing_steps_section() {
@@ -272,46 +271,46 @@ mod tests {
 
     #[test]
     fn ignores_code_blocks_and_non_checkbox_items() {
-        let body = "## 执行节点\n\n```md\n## 其他\n- [ ] 代码里的\n```\n- 普通列表\n- [ ]紧贴文字\n- [?] 未知标记\n-[ ] 缺空格\n- [ ] 真节点\n";
+        let body = "## 待办\n\n```md\n## 其他\n- [ ] 代码里的\n```\n- 普通列表\n- [ ]紧贴文字\n- [?] 未知标记\n-[ ] 缺空格\n- [ ] 真待办\n";
         let steps = parse_steps(body).unwrap();
         assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].text, "真节点");
+        assert_eq!(steps[0].text, "真待办");
     }
 
     #[test]
     fn rejects_missing_or_non_trailing_section() {
         assert!(parse_steps("# 目标\n- [ ] 步骤\n")
             .unwrap_err()
-            .contains("缺少「执行节点」"));
-        assert!(parse_steps("## 执行节点\n- [ ] 步骤\n## 暂缓\n")
+            .contains("缺少「待办」"));
+        assert!(parse_steps("## 待办\n- [ ] 步骤\n## 暂缓\n")
             .unwrap_err()
             .contains("最后一个小节"));
-        assert!(parse_steps("## 执行节点\n- [ ] 步骤\n# 附录\n")
+        assert!(parse_steps("## 待办\n- [ ] 步骤\n# 附录\n")
             .unwrap_err()
             .contains("最后一个小节"));
-        assert!(parse_steps("## 执行节点\n\n没有列表\n")
+        assert!(parse_steps("## 待办\n\n没有列表\n")
             .unwrap_err()
             .contains("没有任务列表"));
     }
 
     #[test]
     fn deeply_indented_hash_lines_are_not_headings() {
-        let body = "## 执行节点\n- [ ] 写脚本\n\n    # 安装依赖\n    npm install\n- [ ] 补测试\n\t# 制表符缩进\n";
+        let body = "## 待办\n- [ ] 写脚本\n\n    # 安装依赖\n    npm install\n- [ ] 补测试\n\t# 制表符缩进\n";
         assert_eq!(progress(body), Some((0, 2)));
-        assert!(parse_steps("## 执行节点\n- [ ] 步骤\n   ## 暂缓\n")
+        assert!(parse_steps("## 待办\n- [ ] 步骤\n   ## 暂缓\n")
             .unwrap_err()
             .contains("最后一个小节"));
     }
 
     #[test]
     fn allows_deeper_headings_inside_the_section() {
-        let body = "## 执行节点\n### 后端\n- [ ] 改接口\n### 前端\n- [x] 改页面\n";
+        let body = "## 待办\n### 后端\n- [ ] 改接口\n### 前端\n- [x] 改页面\n";
         assert_eq!(progress(body), Some((1, 2)));
     }
 
     #[test]
     fn uses_the_last_steps_heading() {
-        let body = "## 执行节点\n- [ ] 旧\n## 执行节点\n- [ ] 新\n";
+        let body = "## 待办\n- [ ] 旧\n## 待办\n- [ ] 新\n";
         let steps = parse_steps(body).unwrap();
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].text, "新");
@@ -330,10 +329,10 @@ mod tests {
     fn set_status_rejects_out_of_range_index() {
         assert!(set_step_status(BODY, 0, StepStatus::Done)
             .unwrap_err()
-            .contains("共 5 个节点"));
+            .contains("共 5 个待办"));
         assert!(set_step_status(BODY, 6, StepStatus::Done)
             .unwrap_err()
-            .contains("执行节点 6 不存在"));
+            .contains("待办 6 不存在"));
     }
 
     #[test]

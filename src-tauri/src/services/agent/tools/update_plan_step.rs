@@ -1,4 +1,4 @@
-//! update_plan_step：执行中更新计划正文「执行节点」小节里单个节点的状态。
+//! update_plan_step：执行中更新计划正文「待办」小节里单个待办的状态。
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -17,18 +17,18 @@ impl Tool for UpdatePlanStep {
     }
 
     fn description(&self) -> &'static str {
-        "更新当前计划「执行节点」小节中第 step 个节点（从 1 开始，按出现顺序编号）的状态。仅在计划执行中可用：开始一个节点前标 in_progress，做完标 done，决定不做时标 skipped 并在回复中说明原因。不要用 edit_file 修改计划正文。"
+        "更新当前计划「待办」小节中第 step 个待办（从 1 开始，按出现顺序编号）的状态。仅在计划执行中可用：开始一个待办前标 in_progress，做完标 done，决定不做时标 skipped 并在回复中说明原因。不要用 edit_file 修改计划正文。"
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "step": { "type": "integer", "minimum": 1, "description": "节点序号，从 1 开始" },
+                "step": { "type": "integer", "minimum": 1, "description": "待办序号，从 1 开始" },
                 "status": {
                     "type": "string",
                     "enum": ["pending", "in_progress", "done", "skipped"],
-                    "description": "节点的新状态"
+                    "description": "待办的新状态"
                 }
             },
             "required": ["step", "status"]
@@ -44,7 +44,7 @@ impl Tool for UpdatePlanStep {
             return ToolOutput::error(message);
         }
         let Some(plan_ctx) = &ctx.current_plan else {
-            return ToolOutput::error("当前任务没有计划，不能更新执行节点");
+            return ToolOutput::error("当前任务没有计划，不能更新待办");
         };
         let step = match args.get("step").and_then(Value::as_u64) {
             Some(value) if value >= 1 => value as usize,
@@ -76,7 +76,7 @@ impl Tool for UpdatePlanStep {
         }
 
         let mut output = format!(
-            "执行节点 {step}「{}」已标为 {}，进度 {} / {}",
+            "待办 {step}「{}」已标为 {}，进度 {} / {}",
             update.text,
             status_name.trim(),
             update.done,
@@ -99,7 +99,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio_util::sync::CancellationToken;
 
-    const BODY: &str = "# 目标\n\n## 执行节点\n\n- [ ] 改代码\n- [ ] 补测试\n";
+    const BODY: &str = "# 目标\n\n## 待办\n\n- [ ] 改代码\n- [ ] 补测试\n";
 
     fn ctx_with_plan(
         dir: &std::path::Path,

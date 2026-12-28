@@ -115,7 +115,7 @@ mod tests {
     #[tokio::test]
     async fn freezes_the_snapshot_and_marks_the_plan_running() {
         let dir = tempfile::tempdir().unwrap();
-        let (plan, turn) = pending_plan(dir.path(), "## 执行节点\n- [ ] edit\n".as_bytes());
+        let (plan, turn) = pending_plan(dir.path(), "## 待办\n- [ ] edit\n".as_bytes());
         let events = Arc::new(Mutex::new(Vec::new()));
         let emitted = events.clone();
         let ctx = execute_ctx(
@@ -144,7 +144,7 @@ mod tests {
     #[tokio::test]
     async fn missing_body_cannot_start_execution() {
         let dir = tempfile::tempdir().unwrap();
-        let (plan, turn) = pending_plan(dir.path(), "## 执行节点\n- [ ] edit\n".as_bytes());
+        let (plan, turn) = pending_plan(dir.path(), "## 待办\n- [ ] edit\n".as_bytes());
         std::fs::remove_file(&plan.path).unwrap();
         let ctx = execute_ctx(dir.path(), plan.clone(), turn, None);
 

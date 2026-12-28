@@ -127,13 +127,13 @@ pub fn begin_execution(record: &mut PlanRecord) -> Result<(), String> {
     Ok(())
 }
 
-/// 校验正文最后是「执行节点」小节且至少有一个节点。
+/// 校验正文最后是「待办」小节且至少有一个待办。
 pub fn validate_steps(body: &[u8]) -> Result<(), String> {
     let text = std::str::from_utf8(body).map_err(|_| "计划正文不是 UTF-8 文件".to_string())?;
     plan_steps::parse_steps(text).map(|_| ())
 }
 
-/// 一次节点更新的结果；`disk_note` 为空表示已写回磁盘。
+/// 一次待办更新的结果；`disk_note` 为空表示已写回磁盘。
 #[derive(Debug)]
 pub struct StepUpdate {
     pub text: String,
@@ -142,7 +142,7 @@ pub struct StepUpdate {
     pub disk_note: Option<String>,
 }
 
-/// 改执行快照里第 `index` 个节点的状态，并尽量写回磁盘。
+/// 改执行快照里第 `index` 个待办的状态，并尽量写回磁盘。
 /// 磁盘内容与改前快照不一致说明用户在外部改过文件，此时不覆盖，进度只留在快照里。
 pub fn update_step(
     record: &mut PlanRecord,
@@ -150,10 +150,10 @@ pub fn update_step(
     status: StepStatus,
 ) -> Result<StepUpdate, String> {
     if record.status != PlanStatus::Running {
-        return Err("计划尚未开始执行，不能更新执行节点；请先调用 start_plan".into());
+        return Err("计划尚未开始执行，不能更新待办；请先调用 start_plan".into());
     }
     let Some(snapshot) = record.execution_body.clone() else {
-        return Err("执行快照不存在，不能更新执行节点".into());
+        return Err("执行快照不存在，不能更新待办".into());
     };
     let text =
         String::from_utf8(snapshot.clone()).map_err(|_| "计划正文不是 UTF-8 文件".to_string())?;
@@ -192,7 +192,7 @@ pub fn update_step(
     })
 }
 
-/// 本轮使用的正文里节点是否全部完成或跳过；格式不符时视为未处理完。
+/// 本轮使用的正文里待办是否全部完成或跳过；格式不符时视为未处理完。
 pub fn all_steps_settled(record: &PlanRecord) -> bool {
     read_plan_text(record)
         .ok()
@@ -542,7 +542,7 @@ mod tests {
         assert_eq!(read_disk_plan_body(&record).unwrap(), b"external edit");
     }
 
-    const STEPS_BODY: &str = "# 目标\n\n## 执行节点\n\n- [ ] 改代码\n- [ ] 补测试\n";
+    const STEPS_BODY: &str = "# 目标\n\n## 待办\n\n- [ ] 改代码\n- [ ] 补测试\n";
 
     fn running_record(dir: &Path, body: &str) -> PlanRecord {
         let root = fs::canonicalize(dir).unwrap();
@@ -560,12 +560,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let path = root.join("plan.md");
-        fs::write(&path, "1. 没有执行节点小节\n").unwrap();
+        fs::write(&path, "1. 没有待办小节\n").unwrap();
         let mut record = PlanRecord::new("p1".into(), "s1".into(), "w1".into(), root, path);
-        record.submitted_body = Some("1. 没有执行节点小节\n".as_bytes().to_vec());
+        record.submitted_body = Some("1. 没有待办小节\n".as_bytes().to_vec());
 
         let error = begin_execution(&mut record).unwrap_err();
-        assert!(error.contains("缺少「执行节点」"), "{error}");
+        assert!(error.contains("缺少「待办」"), "{error}");
         assert_eq!(record.status, PlanStatus::Pending);
     }
 

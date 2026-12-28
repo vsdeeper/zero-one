@@ -35,11 +35,11 @@ pub struct PlanDto {
     pub status: PlanStatus,
     pub body_available: bool,
     pub body_path: Option<String>,
-    /// 「执行节点」小节的进度；正文缺失或格式不符时为空
+    /// 「待办」小节的进度；正文缺失或格式不符时为空
     pub progress: Option<PlanProgressDto>,
 }
 
-/// 已处理（完成或跳过）的执行节点数与节点总数。
+/// 已处理（完成或跳过）的待办数与待办总数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/api/bindings/PlanProgressDto.ts")]

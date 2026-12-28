@@ -131,7 +131,7 @@ pub fn check_capability(mode: RunMode, capability: Capability) -> Result<(), Str
         Capability::SubmitPlan => "当前运行模式不能提交计划",
         Capability::DiscardPlan => "当前运行模式不能撤销计划",
         Capability::StartPlan => "当前运行模式不能开始执行计划",
-        Capability::UpdatePlanStep => "当前运行模式不能更新执行节点",
+        Capability::UpdatePlanStep => "当前运行模式不能更新待办",
     };
     Err(message.to_string())
 }
@@ -318,7 +318,7 @@ mod tests {
         let plans = tempfile::tempdir().unwrap();
         let plans_root = std::fs::canonicalize(plans.path()).unwrap();
         let plan_path = plans_root.join("plan.md");
-        let body = "## 执行节点\n- [ ] step\n".as_bytes().to_vec();
+        let body = "## 待办\n- [ ] step\n".as_bytes().to_vec();
         std::fs::write(&plan_path, &body).unwrap();
         let current_plan = state.plan_active.then(|| {
             let mut record = PlanRecord::new(

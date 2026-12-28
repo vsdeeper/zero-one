@@ -152,7 +152,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plans_root = std::fs::canonicalize(dir.path()).unwrap();
         let path = plans_root.join("plan.md");
-        std::fs::write(&path, "## 执行节点\n- [ ] 步骤\n\n## 暂缓\n\n无\n").unwrap();
+        std::fs::write(&path, "## 待办\n- [ ] 步骤\n\n## 暂缓\n\n无\n").unwrap();
         let record = PlanRecord::new(
             "p1".into(),
             "s1".into(),
@@ -185,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn execution_refresh_updates_observed_body_before_reverting_to_pending() {
-        let body = "## 执行节点\n- [ ] new plan\n".as_bytes();
+        let body = "## 待办\n- [ ] new plan\n".as_bytes();
         let dir = tempfile::tempdir().unwrap();
         let plans_root = std::fs::canonicalize(dir.path()).unwrap();
         let path = plans_root.join("plan.md");

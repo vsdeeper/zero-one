@@ -303,14 +303,14 @@ describe('ToolResult', () => {
     expect(started.text).toBeUndefined();
   });
 
-  it('更新执行节点用中文状态说明节点与进度，未写回磁盘的提示放进展开内容', () => {
+  it('更新待办用中文状态说明待办与进度，未写回磁盘的提示放进展开内容', () => {
     const updated = content({
       name: 'update_plan_step',
       arguments: JSON.stringify({ step: 2, status: 'done' }),
-      output: '执行节点 2「补测试」已标为 done，进度 1 / 2',
+      output: '待办 2「补测试」已标为 done，进度 1 / 2',
     });
     expect(updated.summary.map((segment) => segment.text).join('')).toBe(
-      '执行节点 2「补测试」已标为已完成，进度 1 / 2。',
+      '待办 2「补测试」已标为已完成，进度 1 / 2。',
     );
     expect(updated.text).toBeUndefined();
     expect(hasToolResultDetails('update_plan_step', updated)).toBe(false);
@@ -319,10 +319,10 @@ describe('ToolResult', () => {
       name: 'update_plan_step',
       arguments: JSON.stringify({ step: 1, status: 'skipped' }),
       output:
-        '执行节点 1「改文档」已标为 skipped，进度 2 / 2\n计划文件已在外部修改，未写回磁盘；进度只记录在本次执行中',
+        '待办 1「改文档」已标为 skipped，进度 2 / 2\n计划文件已在外部修改，未写回磁盘；进度只记录在本次执行中',
     });
     expect(unsaved.summary.map((segment) => segment.text).join('')).toBe(
-      '执行节点 1「改文档」已标为已跳过，进度 2 / 2。',
+      '待办 1「改文档」已标为已跳过，进度 2 / 2。',
     );
     expect(unsaved.text?.map((segment) => segment.text).join('')).toBe(
       '计划文件已在外部修改，未写回磁盘；进度只记录在本次执行中',
@@ -331,13 +331,11 @@ describe('ToolResult', () => {
     const failed = content({
       name: 'update_plan_step',
       arguments: JSON.stringify({ step: 3, status: 'done' }),
-      output: '执行节点 3 不存在，共 2 个节点',
+      output: '待办 3 不存在，共 2 个待办',
       failed: true,
     });
-    expect(failed.summary.map((segment) => segment.text).join('')).toBe('更新执行节点 3 失败。');
-    expect(failed.text?.map((segment) => segment.text).join('')).toBe(
-      '执行节点 3 不存在，共 2 个节点',
-    );
+    expect(failed.summary.map((segment) => segment.text).join('')).toBe('更新待办 3 失败。');
+    expect(failed.text?.map((segment) => segment.text).join('')).toBe('待办 3 不存在，共 2 个待办');
   });
 
   it('应用切换为深色时，文件内容使用深色配色', async () => {
