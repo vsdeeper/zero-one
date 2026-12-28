@@ -26,7 +26,9 @@ export default function PlanCards({
       <Card key={plan.id} size="small" className={styles.card}>
         <Flex vertical gap="small">
           <Flex align="center" justify="space-between" gap="small">
-            <Typography.Text>查看计划</Typography.Text>
+            <Typography.Text strong ellipsis={{ tooltip: plan.title }}>
+              {plan.title}
+            </Typography.Text>
             <Button
               type="text"
               size="small"
@@ -36,11 +38,13 @@ export default function PlanCards({
               onClick={onHide}
             />
           </Flex>
-          <Typography.Text strong ellipsis={{ tooltip: plan.title }}>
-            {plan.title}
-          </Typography.Text>
           {plan.summary && (
             <Typography.Paragraph className={styles.summary}>{plan.summary}</Typography.Paragraph>
+          )}
+          {plan.progress && (
+            <Typography.Text type="secondary">
+              进度 {plan.progress.done} / {plan.progress.total}
+            </Typography.Text>
           )}
           {!plan.bodyAvailable && (
             <Typography.Text type="warning">计划正文仅保存在创建它的设备上</Typography.Text>

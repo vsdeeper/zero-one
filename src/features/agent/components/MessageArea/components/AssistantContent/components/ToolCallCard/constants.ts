@@ -9,6 +9,15 @@ export const TOOL_DISPLAY_NAMES: Record<string, string> = {
   submit_plan: '提交计划',
   discard_plan: '撤销计划',
   start_plan: '开始执行计划',
+  update_plan_step: '更新执行节点',
+};
+
+/** 执行节点状态在卡片上显示的中文名称 */
+export const PLAN_STEP_STATUS_LABELS: Record<string, string> = {
+  pending: '待处理',
+  in_progress: '进行中',
+  done: '已完成',
+  skipped: '已跳过',
 };
 
 /** 工具参数名在卡片上显示的中文名称 */

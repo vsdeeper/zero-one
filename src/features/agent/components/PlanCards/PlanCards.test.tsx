@@ -12,6 +12,7 @@ const pendingPlan = {
   status: 'pending' as const,
   bodyAvailable: true,
   bodyPath: 'C:\\data\\plans\\p1.md',
+  progress: null,
 };
 
 function renderCard(overrides: Partial<PlanCardsProps> = {}) {
@@ -36,7 +37,6 @@ describe('PlanCards', () => {
   it('展示计划内容，支持查看、执行和隐藏', async () => {
     const user = userEvent.setup();
     const { onOpen, onExecute, onHide } = renderCard();
-    expect(screen.getByText('查看计划')).toBeInTheDocument();
     expect(screen.getByText('修复同步')).toBeInTheDocument();
     expect(screen.getByText('按步骤处理')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '查看' }));
@@ -100,6 +100,16 @@ describe('PlanCards', () => {
     expect(screen.getByRole('button', { name: '执行' })).toBeDisabled();
   });
 
+  it('有执行节点时展示进度', () => {
+    renderCard({ plan: { ...pendingPlan, progress: { done: 3, total: 5 } } });
+    expect(screen.getByText('进度 3 / 5')).toBeInTheDocument();
+  });
+
+  it('没有进度信息时不展示进度', () => {
+    renderCard();
+    expect(screen.queryByText(/^进度/)).not.toBeInTheDocument();
+  });
+
   it('正文缺失时提示且不能打开', () => {
     renderCard({ plan: { ...pendingPlan, bodyAvailable: false, bodyPath: null } });
     expect(screen.getByText('计划正文仅保存在创建它的设备上')).toBeInTheDocument();
@@ -118,7 +128,7 @@ describe('PlanCards', () => {
         onHide={vi.fn()}
       />,
     );
-    expect(screen.queryByText('查看计划')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '隐藏计划' })).not.toBeInTheDocument();
     rerender(
       <PlanCards
         plan={{ ...pendingPlan, status: 'completed' }}

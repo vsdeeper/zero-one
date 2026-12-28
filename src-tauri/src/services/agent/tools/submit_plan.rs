@@ -75,6 +75,9 @@ impl Tool for SubmitPlan {
         if current.iter().all(u8::is_ascii_whitespace) {
             return ToolOutput::error("计划正文为空；请先用 write_file 写入计划正文");
         }
+        if let Err(message) = plan::validate_steps(&current) {
+            return ToolOutput::error(message);
+        }
         if record.refresh_required
             && record.refresh_read_body.as_deref() != Some(current.as_slice())
         {
@@ -145,8 +148,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_a_body_without_trailing_steps_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let plans_root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = plans_root.join("plan.md");
+        std::fs::write(&path, "## 执行节点\n- [ ] 步骤\n\n## 暂缓\n\n无\n").unwrap();
+        let record = PlanRecord::new(
+            "p1".into(),
+            "s1".into(),
+            "w1".into(),
+            plans_root,
+            path.clone(),
+        );
+        let shared = Arc::new(tokio::sync::Mutex::new(record));
+        let ctx = ToolContext {
+            workspace_root: dir.path().to_path_buf(),
+            extra_read_roots: Vec::new(),
+            cancel: CancellationToken::new(),
+            mode: RunMode::Plan,
+            current_plan: Some(PlanContext {
+                path,
+                record: shared.clone(),
+            }),
+            read_state: Arc::new(ReadState::new()),
+            plan_turn: Arc::new(crate::services::agent::tools::PlanTurnState::default()),
+            events: None,
+        };
+
+        let output = SubmitPlan
+            .run(&ctx, json!({ "title": "计划", "summary": "摘要" }))
+            .await;
+        assert!(output.is_error);
+        assert!(output.output.contains("最后一个小节"), "{}", output.output);
+        assert!(shared.lock().await.submitted_body.is_none());
+    }
+
+    #[tokio::test]
     async fn execution_refresh_updates_observed_body_before_reverting_to_pending() {
-        let body = b"new plan\n";
+        let body = "## 执行节点\n- [ ] new plan\n".as_bytes();
         let dir = tempfile::tempdir().unwrap();
         let plans_root = std::fs::canonicalize(dir.path()).unwrap();
         let path = plans_root.join("plan.md");
@@ -187,7 +226,7 @@ mod tests {
         assert!(!output.is_error, "{}", output.output);
         {
             let mut record = shared.lock().await;
-            assert_eq!(record.observed_body.as_deref(), Some(body.as_slice()));
+            assert_eq!(record.observed_body.as_deref(), Some(body));
             record.status = PlanStatus::Pending;
             record.clear_execution_state();
         }

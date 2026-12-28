@@ -1589,19 +1589,19 @@ describe('AgentPage', () => {
           status: 'pending',
           bodyAvailable: true,
           bodyPath: 'C:\\data\\plans\\p1.md',
+          progress: null,
         },
       ],
     });
     renderWithProviders(<AgentPage chat={chat} />);
     await screen.findByText('C:\\app\\workspaces\\default');
 
-    expect(screen.getByText('查看计划')).toBeInTheDocument();
     expect(screen.getByText('修复同步')).toBeInTheDocument();
     const tab = screen.getByRole('button', { name: '计划' });
     expect(tab).toHaveAttribute('aria-pressed', 'true');
 
     await user.click(screen.getByRole('button', { name: '隐藏计划' }));
-    expect(screen.queryByText('查看计划')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '隐藏计划' })).not.toBeInTheDocument();
     expect(screen.queryByText('修复同步')).not.toBeInTheDocument();
     const hiddenTab = screen.getByRole('button', { name: '计划' });
     expect(hiddenTab).toHaveAttribute('aria-pressed', 'false');
@@ -1619,7 +1619,7 @@ describe('AgentPage', () => {
     renderWithProviders(<AgentPage chat={createChat()} />);
     await screen.findByText('C:\\app\\workspaces\\default');
     expect(screen.queryByRole('button', { name: '计划' })).not.toBeInTheDocument();
-    expect(screen.queryByText('查看计划')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '隐藏计划' })).not.toBeInTheDocument();
   });
 
   it('计划已撤销时隐藏计划标签栏和计划卡', async () => {
@@ -1635,6 +1635,7 @@ describe('AgentPage', () => {
               status: 'discarded',
               bodyAvailable: true,
               bodyPath: 'C:\\data\\plans\\p1.md',
+              progress: null,
             },
           ],
         })}
@@ -1642,7 +1643,7 @@ describe('AgentPage', () => {
     );
     await screen.findByText('C:\\app\\workspaces\\default');
     expect(screen.queryByRole('button', { name: '计划' })).not.toBeInTheDocument();
-    expect(screen.queryByText('查看计划')).not.toBeInTheDocument();
+    expect(screen.queryByText('修复同步')).not.toBeInTheDocument();
   });
 
   describe('流式输出时的渲染', () => {

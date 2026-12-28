@@ -10,7 +10,6 @@ use uuid::Uuid;
 
 use super::sandbox::{reject_git_write, resolve_for_write, FileTarget};
 use super::{cancelled_output, required_string, Access, Tool, ToolContext, ToolOutput};
-use crate::dto::agent::{PlanStatus, RunMode};
 use crate::services::agent::plan;
 
 pub struct EditFile;
@@ -220,26 +219,8 @@ fn persist(
         if let Some(plan) = &ctx.current_plan {
             plan.record.blocking_lock().observed_body = Some(new.to_vec());
         }
-    } else {
-        mark_plan_execution_started(ctx);
     }
     ToolOutput::ok(format!("已写入 {display}（{}）", diff_summary(old, new)))
-}
-
-/// 计划已开始执行后，工作区写入成功才把本轮记为已执行。
-fn mark_plan_execution_started(ctx: &ToolContext) {
-    if ctx.mode != RunMode::Execute {
-        return;
-    }
-    let Some(plan) = &ctx.current_plan else {
-        return;
-    };
-    let record = plan.record.blocking_lock();
-    if record.status != PlanStatus::Running {
-        return;
-    }
-    drop(record);
-    ctx.plan_turn.mark_executed();
 }
 
 fn decode_text(bytes: &[u8], display: &str) -> Result<String, ToolOutput> {
@@ -502,6 +483,8 @@ mod tests {
         }
     }
 
+    const STEPS_BODY: &str = "## 执行节点\n- [ ] edit\n";
+
     fn plan_context(root: &Path, body: &[u8], refresh_required: bool) -> PlanContext {
         let plans = root.join("plans");
         fs::create_dir_all(&plans).unwrap();
@@ -723,7 +706,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         fs::create_dir_all(&workspace).unwrap();
-        let plan = plan_context(dir.path(), b"new", true);
+        let plan = plan_context(dir.path(), STEPS_BODY.as_bytes(), true);
         let tools = ToolRegistry::agent().all();
 
         let ask = context(&workspace, RunMode::Ask, Some(plan.clone()));
@@ -781,7 +764,10 @@ mod tests {
             assert_eq!(record.title, "新计划");
             assert_eq!(record.summary, "新摘要");
             assert!(!record.refresh_required);
-            assert_eq!(record.submitted_body.as_deref(), Some(b"new".as_slice()));
+            assert_eq!(
+                record.submitted_body.as_deref(),
+                Some(STEPS_BODY.as_bytes())
+            );
         }
         let allowed = tools
             .execute(
@@ -894,7 +880,7 @@ mod tests {
         fs::create_dir_all(&plans).unwrap();
         let plans = fs::canonicalize(&plans).unwrap();
         let path = plans.join("plan.md");
-        let body = b"1. edit\n";
+        let body = STEPS_BODY.as_bytes();
         fs::write(&path, body).unwrap();
         let mut record = PlanRecord::new(
             "plan".to_string(),
@@ -937,7 +923,7 @@ mod tests {
             .await;
         assert!(!output.is_error, "{}", output.output);
         assert_eq!(plan.record.lock().await.status, PlanStatus::Pending);
-        assert!(!ctx.plan_turn.executed());
+        assert!(!ctx.plan_turn.attempted());
         assert!(!events.lock().unwrap().iter().any(|event| matches!(
             event,
             crate::dto::agent::AgentEventDto::PlanUpdated { plan, .. }
@@ -968,7 +954,7 @@ mod tests {
         let later = write.await.unwrap();
         assert!(!later.is_error, "{}", later.output);
         assert_eq!(plan.record.lock().await.status, PlanStatus::Running);
-        assert!(ctx.plan_turn.executed());
+        assert!(ctx.plan_turn.attempted());
     }
 
     #[tokio::test]
@@ -981,7 +967,7 @@ mod tests {
         fs::create_dir_all(&plans).unwrap();
         let plans = fs::canonicalize(&plans).unwrap();
         let path = plans.join("plan.md");
-        let body = b"1. edit\n";
+        let body = STEPS_BODY.as_bytes();
         fs::write(&path, body).unwrap();
         let mut record = PlanRecord::new(
             "plan".to_string(),
@@ -1083,7 +1069,7 @@ mod tests {
         let plan = ctx.current_plan.as_ref().unwrap();
         assert_eq!(plan.record.lock().await.status, PlanStatus::Pending);
         assert!(plan.record.lock().await.execution_body.is_none());
-        assert!(!turn_state.executed());
+        assert!(!turn_state.attempted());
 
         let started = ToolRegistry::agent()
             .all()
@@ -1217,7 +1203,7 @@ mod tests {
         fs::create_dir_all(&plans).unwrap();
         let plans = fs::canonicalize(&plans).unwrap();
         let path = plans.join("plan.md");
-        let body = b"1. edit\n";
+        let body = STEPS_BODY.as_bytes();
         fs::write(&path, body).unwrap();
         let mut record = PlanRecord::new(
             "plan".into(),

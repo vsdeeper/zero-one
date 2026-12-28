@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
+use super::plan_steps::{self, StepStatus};
 use super::tools::{changed_files_notice, FileTarget, ToolContext};
-use crate::dto::agent::{PlanDetailDto, PlanDto, PlanStatus, RunMode};
+use crate::dto::agent::{PlanDetailDto, PlanDto, PlanProgressDto, PlanStatus, RunMode};
 use crate::services::workspace::{clean_path, is_same_or_within};
 
 pub type SharedPlan = Arc<Mutex<PlanRecord>>;
@@ -58,6 +59,13 @@ impl PlanRecord {
     pub fn dto(&self) -> PlanDto {
         let available = validate_managed_plan_path(&self.plans_root, &self.body_path, false)
             .is_ok_and(|path| path.is_file());
+        let progress = read_plan_text(self)
+            .ok()
+            .and_then(|text| plan_steps::progress(&text))
+            .map(|(done, total)| PlanProgressDto {
+                done: done as u32,
+                total: total as u32,
+            });
         PlanDto {
             id: self.id.clone(),
             title: self.title.clone(),
@@ -66,6 +74,7 @@ impl PlanRecord {
             body_available: available,
             body_path: available.then(|| self.body_path.to_string_lossy().into_owned()),
             workspace_id: self.workspace_id.clone(),
+            progress,
         }
     }
 
@@ -110,11 +119,85 @@ pub fn begin_execution(record: &mut PlanRecord) -> Result<(), String> {
     if current.iter().all(u8::is_ascii_whitespace) {
         return Err("计划正文为空，无法执行尚未开始的计划".into());
     }
+    validate_steps(&current)?;
     record.status = PlanStatus::Running;
     record.execution_body = Some(current.clone());
     record.refresh_required = record.submitted_body.as_deref() != Some(current.as_slice());
     record.refresh_read_body = None;
     Ok(())
+}
+
+/// 校验正文最后是「执行节点」小节且至少有一个节点。
+pub fn validate_steps(body: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(body).map_err(|_| "计划正文不是 UTF-8 文件".to_string())?;
+    plan_steps::parse_steps(text).map(|_| ())
+}
+
+/// 一次节点更新的结果；`disk_note` 为空表示已写回磁盘。
+#[derive(Debug)]
+pub struct StepUpdate {
+    pub text: String,
+    pub done: usize,
+    pub total: usize,
+    pub disk_note: Option<String>,
+}
+
+/// 改执行快照里第 `index` 个节点的状态，并尽量写回磁盘。
+/// 磁盘内容与改前快照不一致说明用户在外部改过文件，此时不覆盖，进度只留在快照里。
+pub fn update_step(
+    record: &mut PlanRecord,
+    index: usize,
+    status: StepStatus,
+) -> Result<StepUpdate, String> {
+    if record.status != PlanStatus::Running {
+        return Err("计划尚未开始执行，不能更新执行节点；请先调用 start_plan".into());
+    }
+    let Some(snapshot) = record.execution_body.clone() else {
+        return Err("执行快照不存在，不能更新执行节点".into());
+    };
+    let text =
+        String::from_utf8(snapshot.clone()).map_err(|_| "计划正文不是 UTF-8 文件".to_string())?;
+    let updated = plan_steps::set_step_status(&text, index, status)?;
+    let steps = plan_steps::parse_steps(&updated)?;
+    let bytes = updated.into_bytes();
+
+    let disk_note = match read_disk_plan_body(record) {
+        Ok(disk) if disk == snapshot => {
+            let written = validate_managed_plan_path(&record.plans_root, &record.body_path, false)
+                .and_then(|path| {
+                    fs::write(&path, &bytes)
+                        .map_err(|err| format!("写回计划文件 {} 失败: {err}", path.display()))
+                });
+            match written {
+                Ok(()) => {
+                    // 写回后的正文就是最新提交版本，退回待执行时不应触发刷新或外部更新提示
+                    record.submitted_body = Some(bytes.clone());
+                    record.observed_body = Some(bytes.clone());
+                    None
+                }
+                Err(message) => Some(format!("{message}；进度只记录在本次执行中")),
+            }
+        }
+        Ok(_) => Some("计划文件已在外部修改，未写回磁盘；进度只记录在本次执行中".into()),
+        Err(message) => Some(format!("{message}；进度只记录在本次执行中")),
+    };
+    record.execution_body = Some(bytes);
+
+    let step = &steps[index - 1];
+    Ok(StepUpdate {
+        text: step.text.clone(),
+        done: steps.iter().filter(|step| step.status.settled()).count(),
+        total: steps.len(),
+        disk_note,
+    })
+}
+
+/// 本轮使用的正文里节点是否全部完成或跳过；格式不符时视为未处理完。
+pub fn all_steps_settled(record: &PlanRecord) -> bool {
+    read_plan_text(record)
+        .ok()
+        .and_then(|text| plan_steps::parse_steps(&text).ok())
+        .is_some_and(|steps| steps.iter().all(|step| step.status.settled()))
 }
 
 /// 计划流程对一次写入的闸门：撤销、执行中锁定正文、先 start_plan、刷新阶段与变化文件提示。
@@ -457,6 +540,86 @@ mod tests {
 
         assert_eq!(read_plan_body(&record).unwrap(), b"frozen");
         assert_eq!(read_disk_plan_body(&record).unwrap(), b"external edit");
+    }
+
+    const STEPS_BODY: &str = "# 目标\n\n## 执行节点\n\n- [ ] 改代码\n- [ ] 补测试\n";
+
+    fn running_record(dir: &Path, body: &str) -> PlanRecord {
+        let root = fs::canonicalize(dir).unwrap();
+        let path = root.join("plan.md");
+        fs::write(&path, body).unwrap();
+        let mut record = PlanRecord::new("p1".into(), "s1".into(), "w1".into(), root, path);
+        record.submitted_body = Some(body.as_bytes().to_vec());
+        record.observed_body = record.submitted_body.clone();
+        begin_execution(&mut record).unwrap();
+        record
+    }
+
+    #[test]
+    fn execution_requires_a_trailing_steps_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("plan.md");
+        fs::write(&path, "1. 没有执行节点小节\n").unwrap();
+        let mut record = PlanRecord::new("p1".into(), "s1".into(), "w1".into(), root, path);
+        record.submitted_body = Some("1. 没有执行节点小节\n".as_bytes().to_vec());
+
+        let error = begin_execution(&mut record).unwrap_err();
+        assert!(error.contains("缺少「执行节点」"), "{error}");
+        assert_eq!(record.status, PlanStatus::Pending);
+    }
+
+    #[test]
+    fn step_updates_write_back_and_track_submitted_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = running_record(dir.path(), STEPS_BODY);
+
+        let update = update_step(&mut record, 1, StepStatus::Done).unwrap();
+        assert_eq!(update.text, "改代码");
+        assert_eq!((update.done, update.total), (1, 2));
+        assert!(update.disk_note.is_none());
+        let expected = STEPS_BODY.replacen("- [ ] 改代码", "- [x] 改代码", 1);
+        assert_eq!(fs::read_to_string(&record.body_path).unwrap(), expected);
+        assert_eq!(record.execution_body.as_deref(), Some(expected.as_bytes()));
+        assert_eq!(record.submitted_body.as_deref(), Some(expected.as_bytes()));
+        assert_eq!(record.observed_body.as_deref(), Some(expected.as_bytes()));
+        assert!(!all_steps_settled(&record));
+
+        update_step(&mut record, 2, StepStatus::Skipped).unwrap();
+        assert!(all_steps_settled(&record));
+    }
+
+    #[test]
+    fn step_updates_keep_external_edits_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = running_record(dir.path(), STEPS_BODY);
+        fs::write(&record.body_path, "external edit").unwrap();
+
+        let update = update_step(&mut record, 1, StepStatus::InProgress).unwrap();
+        assert!(update.disk_note.unwrap().contains("外部修改"));
+        assert_eq!(
+            fs::read_to_string(&record.body_path).unwrap(),
+            "external edit"
+        );
+        assert!(String::from_utf8(record.execution_body.clone().unwrap())
+            .unwrap()
+            .contains("- [~] 改代码"));
+        assert_eq!(
+            record.submitted_body.as_deref(),
+            Some(STEPS_BODY.as_bytes())
+        );
+    }
+
+    #[test]
+    fn step_updates_require_a_running_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = running_record(dir.path(), STEPS_BODY);
+        record.status = PlanStatus::Pending;
+        record.clear_execution_state();
+
+        let error = update_step(&mut record, 1, StepStatus::Done).unwrap_err();
+        assert!(error.contains("start_plan"), "{error}");
+        assert_eq!(fs::read_to_string(&record.body_path).unwrap(), STEPS_BODY);
     }
 
     #[test]

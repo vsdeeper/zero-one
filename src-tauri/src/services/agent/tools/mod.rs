@@ -9,6 +9,7 @@ mod read_file;
 mod sandbox;
 mod start_plan;
 mod submit_plan;
+mod update_plan_step;
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -28,11 +29,10 @@ use crate::services::llm::ToolDefinition;
 
 pub use sandbox::{resolve_for_read, resolve_for_write, resolve_in_workspace, FileTarget};
 
-/// 一次顶层轮次里是否尝试过计划任务、是否已真正执行工作区写入。
+/// 一次顶层轮次里是否在执行当前计划，以及执行相关的一次性提示状态。
 #[derive(Debug, Default)]
 pub struct PlanTurnState {
     attempted: AtomicBool,
-    executed: AtomicBool,
     changes_notified: AtomicBool,
     require_start: AtomicBool,
 }
@@ -51,21 +51,12 @@ impl PlanTurnState {
         self.require_start.load(Ordering::SeqCst)
     }
 
-    pub fn mark_executed(&self) {
-        self.attempted.store(true, Ordering::SeqCst);
-        self.executed.store(true, Ordering::SeqCst);
-    }
-
     pub fn mark_changes_notified(&self) {
         self.changes_notified.store(true, Ordering::SeqCst);
     }
 
     pub fn attempted(&self) -> bool {
         self.attempted.load(Ordering::SeqCst)
-    }
-
-    pub fn executed(&self) -> bool {
-        self.executed.load(Ordering::SeqCst)
     }
 
     pub fn changes_notified(&self) -> bool {
@@ -323,6 +314,7 @@ impl ToolRegistry {
         registry.register(Arc::new(submit_plan::SubmitPlan));
         registry.register(Arc::new(discard_plan::DiscardPlan));
         registry.register(Arc::new(start_plan::StartPlan));
+        registry.register(Arc::new(update_plan_step::UpdatePlanStep));
         registry
     }
 

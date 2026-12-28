@@ -24,6 +24,7 @@ pub enum Capability {
     SubmitPlan,
     DiscardPlan,
     StartPlan,
+    UpdatePlanStep,
 }
 
 /// 决定本轮放行范围的运行状态。
@@ -43,12 +44,13 @@ pub fn allows(state: RunState, capability: Capability) -> bool {
     match (state.mode, capability) {
         (_, Read) => true,
         (RunMode::Ask, _) => false,
-        (RunMode::Plan, WriteWorkspace | StartPlan) => false,
+        (RunMode::Plan, WriteWorkspace | StartPlan | UpdatePlanStep) => false,
         (RunMode::Plan, WritePlanFile) => state.plan_active && can_write,
         (RunMode::Plan, SubmitPlan | DiscardPlan) => state.plan_active,
         (RunMode::Execute, WriteWorkspace) => can_write,
         (RunMode::Execute, WritePlanFile) => state.plan_active && can_write,
         (RunMode::Execute, SubmitPlan | DiscardPlan | StartPlan) => state.plan_active,
+        (RunMode::Execute, UpdatePlanStep) => state.plan_active && can_write,
     }
 }
 
@@ -65,7 +67,7 @@ pub fn mode_allows(mode: RunMode, capability: Capability) -> bool {
 }
 
 /// 受矩阵约束的工具及其能力；顺序也是请求中的固定顺序。写工具具备任一能力即可出现。
-const TOOL_CAPABILITIES: [(&str, &[Capability]); 9] = [
+const TOOL_CAPABILITIES: [(&str, &[Capability]); 10] = [
     ("read_file", &[Capability::Read]),
     ("list_dir", &[Capability::Read]),
     ("glob", &[Capability::Read]),
@@ -81,6 +83,7 @@ const TOOL_CAPABILITIES: [(&str, &[Capability]); 9] = [
     ("submit_plan", &[Capability::SubmitPlan]),
     ("discard_plan", &[Capability::DiscardPlan]),
     ("start_plan", &[Capability::StartPlan]),
+    ("update_plan_step", &[Capability::UpdatePlanStep]),
 ];
 
 pub fn tool_capabilities(name: &str) -> Option<&'static [Capability]> {
@@ -128,6 +131,7 @@ pub fn check_capability(mode: RunMode, capability: Capability) -> Result<(), Str
         Capability::SubmitPlan => "当前运行模式不能提交计划",
         Capability::DiscardPlan => "当前运行模式不能撤销计划",
         Capability::StartPlan => "当前运行模式不能开始执行计划",
+        Capability::UpdatePlanStep => "当前运行模式不能更新执行节点",
     };
     Err(message.to_string())
 }
@@ -233,7 +237,8 @@ mod tests {
                 "write_file",
                 "submit_plan",
                 "discard_plan",
-                "start_plan"
+                "start_plan",
+                "update_plan_step"
             ]
         );
         assert_eq!(
@@ -313,7 +318,7 @@ mod tests {
         let plans = tempfile::tempdir().unwrap();
         let plans_root = std::fs::canonicalize(plans.path()).unwrap();
         let plan_path = plans_root.join("plan.md");
-        let body = b"1. step\n".to_vec();
+        let body = "## 执行节点\n- [ ] step\n".as_bytes().to_vec();
         std::fs::write(&plan_path, &body).unwrap();
         let current_plan = state.plan_active.then(|| {
             let mut record = PlanRecord::new(
@@ -367,6 +372,7 @@ mod tests {
                 serde_json::json!({ "path": plan, "old_text": "step", "new_text": "x" }),
             ],
             "submit_plan" => vec![serde_json::json!({ "title": "t", "summary": "s" })],
+            "update_plan_step" => vec![serde_json::json!({ "step": 1, "status": "done" })],
             _ => vec![serde_json::json!({})],
         };
         calls.into_iter().map(|call| call.to_string()).collect()

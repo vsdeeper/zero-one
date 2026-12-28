@@ -2090,6 +2090,7 @@ describe('useAgentChat', () => {
           status: 'running',
           bodyAvailable: true,
           bodyPath: 'C:\\data\\plans\\p1.md',
+          progress: null,
         },
       });
       handlers[0]?.({
@@ -2103,6 +2104,7 @@ describe('useAgentChat', () => {
           status: 'pending',
           bodyAvailable: true,
           bodyPath: 'C:\\data\\plans\\p2.md',
+          progress: null,
         },
       });
     });
@@ -2121,6 +2123,7 @@ describe('useAgentChat', () => {
           status: 'completed',
           bodyAvailable: true,
           bodyPath: 'C:\\data\\plans\\p1.md',
+          progress: null,
         },
       });
     });

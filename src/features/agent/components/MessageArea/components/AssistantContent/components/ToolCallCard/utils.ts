@@ -1,6 +1,7 @@
 import type { ChatPart } from '../../../../../../types';
 import type { DurationValue } from '../DurationText/types';
 import {
+  PLAN_STEP_STATUS_LABELS,
   TOOL_ARGUMENT_LABELS,
   TOOL_ARGUMENT_LABELS_BY_TOOL,
   TOOL_DISPLAY_NAMES,
@@ -483,6 +484,45 @@ function formatStartPlanContent(
   return { summary: [{ text: '执行快照已冻结。' }], items: [] };
 }
 
+/**
+ * 更新执行节点：用节点序号和中文状态说明操作，成功后补上节点文字与进度；
+ * 未写回磁盘等附加说明放进展开内容。
+ */
+function formatUpdatePlanStepContent(
+  parsed: Record<string, unknown>,
+  output: string | undefined,
+  failed: boolean,
+  running: boolean,
+): ToolContent {
+  const step = textArg(parsed, 'step');
+  const status = textArg(parsed, 'status');
+  const label = (status && PLAN_STEP_STATUS_LABELS[status]) ?? status;
+  const target = step ? `执行节点 ${step} ` : '执行节点';
+  const summary: ToolTextSegment[] = [
+    { text: label ? `将${target}标为${label}` : `更新${target.trimEnd()}` },
+  ];
+  if (running || output == null) return { summary: appendText(summary, '…'), items: [] };
+  if (failed) {
+    return {
+      summary: [{ text: `更新${target}失败。` }],
+      items: [],
+      text: output ? plain(output) : undefined,
+    };
+  }
+  const [first = '', ...rest] = output.replace(/\r?\n$/, '').split(/\r?\n/);
+  const note = rest.join('\n');
+  const matched = /^执行节点 \d+「(.*)」已标为 \S+，进度 (\d+) \/ (\d+)$/.exec(first);
+  if (!matched || !label) {
+    return { summary: appendText(summary, '。'), items: [], text: plain(output) };
+  }
+  const [, text, done, total] = matched;
+  return {
+    summary: [{ text: `${target.trimEnd()}「${text}」已标为${label}，进度 ${done} / ${total}。` }],
+    items: [],
+    text: note ? plain(note) : undefined,
+  };
+}
+
 /** 撤销计划：只说明结果，不展示空参数。 */
 function formatDiscardPlanContent(
   output: string | undefined,
@@ -624,6 +664,9 @@ export function formatToolContent({
   }
   if (name === 'start_plan') {
     return formatStartPlanContent(output, failed, running);
+  }
+  if (name === 'update_plan_step' && parsed) {
+    return formatUpdatePlanStepContent(parsed, output, failed, running);
   }
   if (name === 'grep' && parsed) {
     return formatGrepContent(parsed, output, failed, running, workspaceRoot);

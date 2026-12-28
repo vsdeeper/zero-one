@@ -893,22 +893,14 @@ impl AgentHub {
                 matches!(&result, Ok(outcome) if !outcome.cancelled && !outcome.hit_max_turns);
             {
                 let mut record = plan_ctx.record.lock().await;
-                if succeeded && plan_turn.executed() && record.status == PlanStatus::Running {
-                    record.status = PlanStatus::Completed;
+                if plan_turn.attempted() && record.status == PlanStatus::Running {
+                    record.status = if succeeded && plan::all_steps_settled(&record) {
+                        PlanStatus::Completed
+                    } else {
+                        PlanStatus::Pending
+                    };
                     record.clear_execution_state();
                     plan_update = Some(record.dto());
-                } else if plan_turn.attempted()
-                    && (!succeeded || !plan_turn.executed())
-                    && record.status == PlanStatus::Running
-                {
-                    record.status = PlanStatus::Pending;
-                    record.clear_execution_state();
-                    plan_update = Some(record.dto());
-                } else if plan_turn.attempted()
-                    && !plan_turn.executed()
-                    && record.status == PlanStatus::Pending
-                {
-                    record.clear_execution_state();
                 }
             }
             let record = plan_ctx.record.lock().await;
@@ -1031,6 +1023,7 @@ fn redact_plan_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dto::agent::PlanProgressDto;
     use std::sync::OnceLock;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1134,7 +1127,7 @@ mod tests {
             .0
             .unwrap();
         let plan_id = first.record.lock().await.id.clone();
-        std::fs::write(&first.path, "1. 原步骤\n").unwrap();
+        std::fs::write(&first.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = first.record.lock().await;
             record.title = "原计划".into();
@@ -1159,7 +1152,7 @@ mod tests {
             .unwrap();
         assert_ne!(other_workspace.record.lock().await.id, plan_id);
 
-        std::fs::write(&first.path, "1. 用户删改后的步骤\n").unwrap();
+        std::fs::write(&first.path, "## 执行节点\n- [ ] 用户删改后的步骤\n").unwrap();
         let (_, activated) = hub
             .prepare_turn_plan("s-plan", "w-plan", RunMode::Execute, &plans_dir)
             .await
@@ -1175,13 +1168,16 @@ mod tests {
         assert_eq!(record.title, "原计划");
         assert_eq!(
             record.submitted_body.as_deref(),
-            Some("1. 原步骤\n".as_bytes())
+            Some("## 执行节点\n- [ ] 原步骤\n".as_bytes())
         );
         drop(record);
 
         let detail = hub.get_plan("s-plan", &plan_id).await.unwrap();
         assert_eq!(detail.plan.status, PlanStatus::Running);
-        assert_eq!(detail.body.as_deref(), Some("1. 用户删改后的步骤\n"));
+        assert_eq!(
+            detail.body.as_deref(),
+            Some("## 执行节点\n- [ ] 用户删改后的步骤\n")
+        );
 
         let target = hub
             .workspace_plan_cleanup_target("w-plan", &plans_dir)
@@ -1302,7 +1298,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "1. 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.title = "原计划".into();
@@ -1622,7 +1618,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "1. 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -1705,7 +1701,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "1. 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 执行节点\n- [x] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.status = PlanStatus::Running;
@@ -1802,7 +1798,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "1. 修改 note.txt\n").unwrap();
+        std::fs::write(&plan.path, "## 执行节点\n- [ ] 修改 note.txt\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -1890,7 +1886,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "1. 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -1965,6 +1961,11 @@ mod tests {
                         "write_file",
                         r#"{"path":"note.txt","content":"changed\n"}"#,
                     )]),
+                    3 => tool_calls_sse(&[(
+                        "done-step",
+                        "update_plan_step",
+                        r#"{"step":1,"status":"done"}"#,
+                    )]),
                     _ => sse_hello(),
                 };
                 ResponseTemplate::new(200)
@@ -1992,7 +1993,7 @@ mod tests {
             .0
             .unwrap();
         *plan_path.lock().unwrap() = plan.path.clone();
-        std::fs::write(&plan.path, "frozen plan\n").unwrap();
+        std::fs::write(&plan.path, "## 执行节点\n- [ ] frozen plan\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -2040,6 +2041,14 @@ mod tests {
             .unwrap();
         assert!(tool_result.contains("frozen plan"));
         assert!(!tool_result.contains("external edit"));
+        let fifth = request_messages(&requests[4]);
+        let step_result = fifth
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "tool")
+            .and_then(|message| message["content"].as_str())
+            .unwrap();
+        assert!(step_result.contains("外部修改"), "{step_result}");
         let detail = hub.get_plan("s-ignore-external", &plan_id).await.unwrap();
         assert_eq!(detail.plan.status, PlanStatus::Completed);
     }
@@ -2179,6 +2188,18 @@ mod tests {
                         "write_file",
                         r#"{"path":"note.txt","content":"changed\n"}"#,
                     )]),
+                    4 => tool_calls_sse(&[
+                        (
+                            "done-step-1",
+                            "update_plan_step",
+                            r#"{"step":1,"status":"done"}"#,
+                        ),
+                        (
+                            "skip-step-2",
+                            "update_plan_step",
+                            r#"{"step":2,"status":"skipped"}"#,
+                        ),
+                    ]),
                     _ => sse_hello(),
                 };
                 ResponseTemplate::new(200)
@@ -2207,7 +2228,7 @@ mod tests {
             .0
             .unwrap();
         *plan_path_slot.lock().unwrap() = plan_ctx.path.clone();
-        std::fs::write(&plan_ctx.path, "1. 修改 note.txt\n").unwrap();
+        std::fs::write(&plan_ctx.path, "## 执行节点\n- [ ] 修改 note.txt\n").unwrap();
         {
             let mut record = plan_ctx.record.lock().await;
             record.title = "原计划".into();
@@ -2216,7 +2237,11 @@ mod tests {
             record.observed_body = record.submitted_body.clone();
         }
         // 模拟用户在执行前从外部编辑器补充一个执行节点。
-        std::fs::write(&plan_ctx.path, "1. 修改 note.txt\n2. 再读一遍结果\n").unwrap();
+        std::fs::write(
+            &plan_ctx.path,
+            "## 执行节点\n- [ ] 修改 note.txt\n- [ ] 再读一遍结果\n",
+        )
+        .unwrap();
         let plan_id = plan_ctx.record.lock().await.id.clone();
 
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2248,7 +2273,7 @@ mod tests {
             "changed\n"
         );
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 6);
         let messages: Vec<_> = requests.iter().map(request_messages).collect();
         for pair in messages.windows(2) {
             assert_eq!(&pair[1][..pair[0].len()], pair[0].as_slice());
@@ -2274,6 +2299,7 @@ mod tests {
             .collect();
         assert!(second_tools.contains(&"submit_plan"));
         assert!(!second_tools.contains(&"write_file"));
+        assert!(!second_tools.contains(&"update_plan_step"));
 
         let fourth: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
         let fourth_tools: Vec<_> = fourth["tools"]
@@ -2288,6 +2314,14 @@ mod tests {
         assert_eq!(completed.plan.status, PlanStatus::Completed);
         assert_eq!(completed.plan.title, "修改后的计划");
         assert_eq!(completed.plan.summary, "先更新摘要再执行");
+        assert_eq!(
+            completed.plan.progress,
+            Some(PlanProgressDto { done: 2, total: 2 })
+        );
+        assert_eq!(
+            std::fs::read_to_string(&plan_ctx.path).unwrap(),
+            "## 执行节点\n- [x] 修改 note.txt\n- [-] 再读一遍结果\n"
+        );
         assert!(events.lock().unwrap().iter().any(|event| matches!(
             event,
             AgentEventDto::PlanUpdated { plan, .. }
@@ -2299,7 +2333,7 @@ mod tests {
         assert!(!items.iter().any(|item| matches!(
             item,
             crate::services::llm::Item::ToolResult { output, .. }
-                if output.contains("再读一遍结果")
+                if output.contains("- [ ] 再读一遍结果")
         )));
     }
 
@@ -2328,7 +2362,7 @@ mod tests {
                         "write_file",
                         &serde_json::json!({
                             "path": plan_path,
-                            "content": "# 更新后的计划\n\n补充教育背景。\n"
+                            "content": "# 更新后的计划\n\n补充教育背景。\n\n## 执行节点\n\n- [ ] 补充教育背景\n"
                         })
                         .to_string(),
                     )]),
@@ -2409,7 +2443,7 @@ mod tests {
         assert_eq!(detail.plan.summary, "补充教育背景，暂不执行");
         assert_eq!(
             detail.body.as_deref(),
-            Some("# 更新后的计划\n\n补充教育背景。\n")
+            Some("# 更新后的计划\n\n补充教育背景。\n\n## 执行节点\n\n- [ ] 补充教育背景\n")
         );
         assert_eq!(
             std::fs::read_to_string(workspace_root.join("note.txt")).unwrap(),
@@ -2450,6 +2484,11 @@ mod tests {
                         "write_file",
                         r#"{"path":"note.txt","content":"changed\n"}"#,
                     )]),
+                    2 => tool_calls_sse(&[(
+                        "done-step",
+                        "update_plan_step",
+                        r#"{"step":1,"status":"done"}"#,
+                    )]),
                     _ => sse_hello(),
                 };
                 ResponseTemplate::new(200)
@@ -2476,7 +2515,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan_ctx.path, "1. 修改 note.txt\n").unwrap();
+        std::fs::write(&plan_ctx.path, "## 执行节点\n- [ ] 修改 note.txt\n").unwrap();
         {
             let mut record = plan_ctx.record.lock().await;
             record.title = "计划".into();
@@ -2531,6 +2570,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unfinished_steps_return_plan_to_pending_and_keep_progress_on_disk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        let step = Arc::new(AtomicUsize::new(0));
+        let response_step = step.clone();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_request: &wiremock::Request| {
+                let body = match response_step.fetch_add(1, Ordering::SeqCst) {
+                    0 => tool_calls_sse(&[("start-plan", "start_plan", "{}")]),
+                    1 => tool_calls_sse(&[(
+                        "write-note",
+                        "write_file",
+                        r#"{"path":"note.txt","content":"changed\n"}"#,
+                    )]),
+                    2 => tool_calls_sse(&[(
+                        "done-step",
+                        "update_plan_step",
+                        r#"{"step":1,"status":"done"}"#,
+                    )]),
+                    _ => sse_hello(),
+                };
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body)
+            })
+            .mount(&server)
+            .await;
+
+        let runtime = tempfile::tempdir().unwrap();
+        let workspaces = open_test_workspaces(runtime.path());
+        let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
+        let hub = AgentHub::new();
+        let plan_ctx = hub
+            .prepare_turn_plan(
+                "s-partial",
+                &workspace_id,
+                RunMode::Plan,
+                workspaces.plans_dir(),
+            )
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        std::fs::write(
+            &plan_ctx.path,
+            "## 执行节点\n- [ ] 修改 note.txt\n- [ ] 补测试\n",
+        )
+        .unwrap();
+        {
+            let mut record = plan_ctx.record.lock().await;
+            record.title = "计划".into();
+            record.summary = "两步".into();
+            record.submitted_body = Some(std::fs::read(&plan_ctx.path).unwrap());
+            record.observed_body = record.submitted_body.clone();
+        }
+        let plan_id = plan_ctx.record.lock().await.id.clone();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_clone = events.clone();
+
+        hub.start_with_mode(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: "s-partial".into(),
+                turn_id: 1,
+                input: "按计划执行".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id,
+            },
+            RunMode::Execute,
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(move |event| events_clone.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+
+        let expected = "## 执行节点\n- [x] 修改 note.txt\n- [ ] 补测试\n";
+        let detail = hub.get_plan("s-partial", &plan_id).await.unwrap();
+        assert_eq!(detail.plan.status, PlanStatus::Pending);
+        assert_eq!(
+            detail.plan.progress,
+            Some(PlanProgressDto { done: 1, total: 2 })
+        );
+        assert_eq!(detail.body.as_deref(), Some(expected));
+        {
+            let record = plan_ctx.record.lock().await;
+            assert_eq!(record.submitted_body.as_deref(), Some(expected.as_bytes()));
+            assert!(record.execution_body.is_none());
+        }
+        assert!(!plan::take_external_update(&plan_ctx.record).await);
+        let events = events.lock().unwrap();
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AgentEventDto::PlanUpdated { plan, .. } if plan.status == PlanStatus::Completed
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEventDto::PlanUpdated { plan, .. }
+                if plan.status == PlanStatus::Pending
+                    && plan.progress == Some(PlanProgressDto { done: 1, total: 2 })
+        )));
+    }
+
+    #[tokio::test]
     async fn execute_plan_without_start_or_write_stays_pending() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2558,7 +2711,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "1. 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -2593,20 +2746,27 @@ mod tests {
         assert!(plan.record.lock().await.execution_body.is_none());
     }
 
-    #[tokio::test]
-    async fn execute_plan_start_without_write_returns_to_pending() {
+    /// 点「执行」跑一轮只调用计划工具、不写工作区的执行，返回结束后的计划状态与推送的事件。
+    async fn run_plan_without_workspace_write(
+        session_id: &str,
+        body: &str,
+        tool_batches: &[&[(&str, &str, &str)]],
+    ) -> (PlanStatus, bool, Vec<AgentEventDto>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let server = MockServer::start().await;
+        let responses: Vec<String> = tool_batches
+            .iter()
+            .map(|calls| tool_calls_sse(calls))
+            .collect();
         let step = Arc::new(AtomicUsize::new(0));
-        let response_step = step.clone();
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(move |_request: &wiremock::Request| {
-                let body = match response_step.fetch_add(1, Ordering::SeqCst) {
-                    0 => tool_calls_sse(&[("start-plan", "start_plan", "{}")]),
-                    _ => sse_hello(),
-                };
+                let body = responses
+                    .get(step.fetch_add(1, Ordering::SeqCst))
+                    .cloned()
+                    .unwrap_or_else(sse_hello);
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
                     .set_body_string(body)
@@ -2620,7 +2780,7 @@ mod tests {
         let hub = AgentHub::new();
         let plan = hub
             .prepare_turn_plan(
-                "s-execute-start-only",
+                session_id,
                 &workspace_id,
                 RunMode::Plan,
                 workspaces.plans_dir(),
@@ -2629,7 +2789,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "1. 原步骤\n").unwrap();
+        std::fs::write(&plan.path, body).unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
@@ -2642,7 +2802,7 @@ mod tests {
         hub.execute_plan(
             &Client::new(),
             AgentExecutePlanRequestDto {
-                session_id: "s-execute-start-only".into(),
+                session_id: session_id.into(),
                 plan_id: plan_id.clone(),
                 turn_id: 1,
                 model_params: AgentModelParamsDto {
@@ -2661,25 +2821,75 @@ mod tests {
         .await
         .unwrap();
 
-        let detail = hub
-            .get_plan("s-execute-start-only", &plan_id)
+        let status = hub
+            .get_plan(session_id, &plan_id)
             .await
-            .unwrap();
-        assert_eq!(detail.plan.status, PlanStatus::Pending);
-        assert!(plan.record.lock().await.execution_body.is_none());
-        let events = events.lock().unwrap();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            AgentEventDto::PlanUpdated { plan, .. } if plan.status == PlanStatus::Running
-        )));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            AgentEventDto::PlanUpdated { plan, .. } if plan.status == PlanStatus::Pending
-        )));
-        assert!(!events.iter().any(|event| matches!(
-            event,
-            AgentEventDto::PlanUpdated { plan, .. } if plan.status == PlanStatus::Completed
-        )));
+            .unwrap()
+            .plan
+            .status;
+        let snapshot_cleared = plan.record.lock().await.execution_body.is_none();
+        let events = events.lock().unwrap().clone();
+        (status, snapshot_cleared, events)
+    }
+
+    fn has_plan_status(events: &[AgentEventDto], status: PlanStatus) -> bool {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                AgentEventDto::PlanUpdated { plan, .. } if plan.status == status
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn execute_plan_start_with_unfinished_steps_returns_to_pending() {
+        let (status, snapshot_cleared, events) = run_plan_without_workspace_write(
+            "s-execute-start-only",
+            "## 执行节点\n- [ ] 原步骤\n",
+            &[&[("start-plan", "start_plan", "{}")]],
+        )
+        .await;
+
+        assert_eq!(status, PlanStatus::Pending);
+        assert!(snapshot_cleared);
+        assert!(has_plan_status(&events, PlanStatus::Running));
+        assert!(has_plan_status(&events, PlanStatus::Pending));
+        assert!(!has_plan_status(&events, PlanStatus::Completed));
+    }
+
+    #[tokio::test]
+    async fn settling_remaining_steps_completes_plan_without_workspace_write() {
+        let (status, snapshot_cleared, events) = run_plan_without_workspace_write(
+            "s-execute-settle-only",
+            "## 执行节点\n- [x] 已改代码\n- [ ] 最后核对\n",
+            &[
+                &[("start-plan", "start_plan", "{}")],
+                &[(
+                    "settle",
+                    "update_plan_step",
+                    r#"{"step":2,"status":"done"}"#,
+                )],
+            ],
+        )
+        .await;
+
+        assert_eq!(status, PlanStatus::Completed);
+        assert!(snapshot_cleared);
+        assert!(has_plan_status(&events, PlanStatus::Completed));
+    }
+
+    #[tokio::test]
+    async fn already_settled_plan_completes_after_start_only() {
+        let (status, snapshot_cleared, events) = run_plan_without_workspace_write(
+            "s-execute-already-settled",
+            "## 执行节点\n- [x] 原步骤\n- [-] 不需要的步骤\n",
+            &[&[("start-plan", "start_plan", "{}")]],
+        )
+        .await;
+
+        assert_eq!(status, PlanStatus::Completed);
+        assert!(snapshot_cleared);
+        assert!(has_plan_status(&events, PlanStatus::Completed));
     }
 
     #[tokio::test]
@@ -2724,7 +2934,7 @@ mod tests {
             .unwrap()
             .0
             .unwrap();
-        std::fs::write(&plan.path, "1. 原步骤\n").unwrap();
+        std::fs::write(&plan.path, "## 执行节点\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
             record.submitted_body = Some(std::fs::read(&plan.path).unwrap());

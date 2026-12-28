@@ -5,6 +5,7 @@ pub mod context;
 pub mod events;
 pub mod permission;
 pub mod plan;
+pub mod plan_steps;
 pub mod runner;
 pub mod session;
 pub mod steer;
