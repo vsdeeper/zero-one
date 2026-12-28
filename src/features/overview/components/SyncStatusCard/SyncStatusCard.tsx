@@ -148,7 +148,7 @@ export default function SyncStatusCard() {
             <Typography.Text type="danger">{data.errorMessage}</Typography.Text>
           ) : null}
 
-          <Flex gap="var(--app-margin-sm)">
+          <Flex gap="var(--app-margin-sm)" justify="end">
             <Button
               type="primary"
               icon={<CloudUploadOutlined />}
