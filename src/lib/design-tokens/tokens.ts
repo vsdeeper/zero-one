@@ -7,6 +7,8 @@ const BRAND_INK = '#0A0A0A';
  * HSV 明度不能再低，antd 色板浅阶只在主色明度上递增，低于约 0.72 派生的浅底会发灰
  */
 const BRAND_PRIMARY = '#13C2A8';
+/** 暗色主色：同色相降明度，原主色在深底上实心块过亮；暗色色板与背景混合派生，不受上面的明度下限约束 */
+const BRAND_PRIMARY_DARK = '#0E9F8A';
 
 /**
  * 全局主题 Token（种子 + 别名级别）
@@ -49,10 +51,12 @@ export const seedTokens = {
 
 /**
  * 暗色种子 Token
- * 仅覆盖极性反转的背景/前景种子色，其余复用 light，别名 token 由 darkAlgorithm 派生
+ * 覆盖极性反转的背景/前景种子色与压暗的主色，其余复用 light，别名 token 由 darkAlgorithm 派生
  */
 export const darkSeedTokens = {
   ...seedTokens,
+  colorPrimary: BRAND_PRIMARY_DARK,
+  colorInfo: BRAND_PRIMARY_DARK,
   // 略亮于侧栏 BRAND_INK，内容区与侧栏保留层次
   colorBgBase: '#121212',
   colorTextBase: '#ffffff',
