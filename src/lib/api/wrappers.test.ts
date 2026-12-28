@@ -91,7 +91,7 @@ describe('类型化 api 封装', () => {
   });
 
   it('providers 列模型把缺省字段归一为 null', async () => {
-    const request = { providerId: 'deepseek', baseUrl: null, apiKey: 'sk-temp' };
+    const request = { providerId: 'deepseek', apiKey: 'sk-temp' };
     invokeMock.mockResolvedValue({
       models: [
         {

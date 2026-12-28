@@ -32,6 +32,7 @@ pub struct SteerState {
 /// 一个 agent 的插话队列
 pub type SteerQueue = Arc<Mutex<SteerState>>;
 
+#[cfg(test)]
 pub fn new_queue() -> SteerQueue {
     Arc::new(Mutex::new(SteerState::default()))
 }

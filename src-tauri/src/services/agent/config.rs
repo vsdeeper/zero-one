@@ -1,9 +1,8 @@
 //! 主 agent 与后续子 agent 共用的运行配置。
 
-use std::path::Path;
-
 use super::context::build_system_prompt;
-use super::tools::{agent_tool_names, ToolRegistry, ToolSet};
+use super::permission::{tool_names, RunState};
+use super::tools::{ToolRegistry, ToolSet};
 use crate::dto::agent::RunMode;
 use crate::services::llm::ToolDefinition;
 
@@ -37,13 +36,13 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// 主 agent：带上只读工具和工具使用准则。工作区路径由运行时说明注入，不写进 system prompt
-    pub fn main_agent(
+    /// 测试用的只读主 agent：只带只读工具，运行模式为执行，便于单测 runner 本身的循环行为
+    #[cfg(test)]
+    pub fn readonly_main_agent(
         provider_id: impl Into<String>,
         model: impl Into<String>,
         reasoning_enabled: bool,
         reasoning_effort: Option<String>,
-        _workspace_root: &Path,
     ) -> Self {
         Self {
             kind: AgentKind::Main,
@@ -61,8 +60,9 @@ impl AgentConfig {
         }
     }
 
-    /// M3 主 agent：按运行模式取工具，执行普通任务时不暴露计划工具。
-    pub fn main_agent_for_mode(
+    /// 主 agent：按运行模式与计划状态取工具，执行普通任务时不暴露计划工具。
+    /// 工作区路径由运行时说明注入，不写进 system prompt
+    pub fn main_agent(
         provider_id: impl Into<String>,
         model: impl Into<String>,
         reasoning_enabled: bool,
@@ -71,7 +71,11 @@ impl AgentConfig {
         has_plan: bool,
     ) -> Self {
         let registry = ToolRegistry::agent();
-        let names = agent_tool_names(mode, has_plan, false);
+        let names = tool_names(RunState {
+            mode,
+            plan_active: has_plan,
+            refresh_required: false,
+        });
         Self {
             kind: AgentKind::Main,
             system_prompt: build_system_prompt(),
@@ -98,14 +102,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn main_agent_has_readonly_tools_and_turn_limit() {
-        let config = AgentConfig::main_agent(
-            "deepseek",
-            DEFAULT_MODEL,
-            true,
-            Some("high".into()),
-            Path::new("workspace"),
-        );
+    fn readonly_main_agent_has_readonly_tools_and_turn_limit() {
+        let config =
+            AgentConfig::readonly_main_agent("deepseek", DEFAULT_MODEL, true, Some("high".into()));
         let names: Vec<_> = config
             .tool_definitions()
             .into_iter()
@@ -121,7 +120,7 @@ mod tests {
     #[test]
     fn m3_mode_tool_sets_are_minimal() {
         let names = |mode, has_plan| {
-            AgentConfig::main_agent_for_mode("deepseek", DEFAULT_MODEL, false, None, mode, has_plan)
+            AgentConfig::main_agent("deepseek", DEFAULT_MODEL, false, None, mode, has_plan)
                 .tool_definitions()
                 .into_iter()
                 .map(|tool| tool.name)

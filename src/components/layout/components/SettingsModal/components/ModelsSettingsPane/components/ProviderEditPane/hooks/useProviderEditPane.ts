@@ -103,7 +103,6 @@ export function useProviderEditPane({ editingId, onClose }: UseProviderEditPaneP
     try {
       const listed = await listProviderModels({
         providerId,
-        baseUrl: catalog?.baseUrl ?? null,
         apiKey: draftKey,
       });
       setListedModels(listed);

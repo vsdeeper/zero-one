@@ -5,7 +5,7 @@ use tauri::State;
 
 use crate::dto::agent::{
     AgentEventDto, AgentExecutePlanRequestDto, AgentStartRequestDto, AgentSteerOutcome,
-    AgentSteerRequestDto, PlanDetailDto, RunMode,
+    AgentSteerRequestDto, PlanDetailDto,
 };
 use crate::error::AppResult;
 use crate::state::AppState;
@@ -15,7 +15,6 @@ use crate::state::AppState;
 pub async fn agent_start(
     state: State<'_, AppState>,
     request: AgentStartRequestDto,
-    mode: Option<RunMode>,
     channel: Channel<AgentEventDto>,
 ) -> AppResult<()> {
     let emit = Arc::new(move |event| {
@@ -23,14 +22,7 @@ pub async fn agent_start(
     });
     state
         .agent
-        .start_with_mode(
-            &state.llm_http,
-            request,
-            mode.unwrap_or_default(),
-            None,
-            &state.workspaces,
-            emit,
-        )
+        .start(&state.llm_http, request, None, &state.workspaces, emit)
         .await
 }
 
@@ -39,7 +31,6 @@ pub async fn agent_start(
 pub async fn agent_steer(
     state: State<'_, AppState>,
     request: AgentSteerRequestDto,
-    mode: Option<RunMode>,
     channel: Channel<AgentEventDto>,
 ) -> AppResult<AgentSteerOutcome> {
     let emit = Arc::new(move |event| {
@@ -47,14 +38,7 @@ pub async fn agent_steer(
     });
     state
         .agent
-        .steer_with_mode(
-            &state.llm_http,
-            request,
-            mode.unwrap_or_default(),
-            None,
-            &state.workspaces,
-            emit,
-        )
+        .steer(&state.llm_http, request, None, &state.workspaces, emit)
         .await
 }
 

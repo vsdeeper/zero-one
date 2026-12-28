@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
-use crate::dto::agent::{PlanDetailDto, PlanDto, PlanStatus};
+use super::tools::{changed_files_notice, FileTarget, ToolContext};
+use crate::dto::agent::{PlanDetailDto, PlanDto, PlanStatus, RunMode};
 use crate::services::workspace::{clean_path, is_same_or_within};
 
 pub type SharedPlan = Arc<Mutex<PlanRecord>>;
@@ -114,6 +115,63 @@ pub fn begin_execution(record: &mut PlanRecord) -> Result<(), String> {
     record.refresh_required = record.submitted_body.as_deref() != Some(current.as_slice());
     record.refresh_read_body = None;
     Ok(())
+}
+
+/// 计划流程对一次写入的闸门：撤销、执行中锁定正文、先 start_plan、刷新阶段与变化文件提示。
+/// 在写工具的阻塞线程里调用；运行模式能否写这类目标已由放行决策判断过。
+pub fn write_gate(ctx: &ToolContext, target: FileTarget) -> Result<(), String> {
+    let Some(plan) = &ctx.current_plan else {
+        return Ok(());
+    };
+    let record = plan.record.blocking_lock();
+    if record.status == PlanStatus::Discarded
+        && (target == FileTarget::Plan || ctx.mode == RunMode::Plan)
+    {
+        return Err("当前计划已撤销，不能再修改计划文件".to_string());
+    }
+    if target == FileTarget::Plan && record.status == PlanStatus::Running {
+        return Err("计划已开始执行，当前正文已锁定，不能修改".to_string());
+    }
+    if ctx.mode == RunMode::Execute && target == FileTarget::Workspace {
+        match record.status {
+            PlanStatus::Pending => {
+                if ctx.plan_turn.requires_start_before_write() {
+                    return Err("当前计划尚未开始执行；请先调用 start_plan".to_string());
+                }
+            }
+            PlanStatus::Running => {
+                ctx.plan_turn.mark_attempted();
+                if record.refresh_required {
+                    return Err(
+                        "计划正文相对上次提交已变化；请先读取当前执行快照并调用 submit_plan 更新标题和摘要"
+                            .to_string(),
+                    );
+                }
+                if let Some(notice) = take_changed_files_notice(ctx) {
+                    return Err(notice);
+                }
+            }
+            PlanStatus::Completed | PlanStatus::Discarded => {}
+        }
+    }
+    Ok(())
+}
+
+/// 开始执行后把计划期间读过且已变化的工作区文件交回模型，同一轮只通知一次。
+pub fn take_changed_files_notice(ctx: &ToolContext) -> Option<String> {
+    if ctx.plan_turn.changes_notified() {
+        return None;
+    }
+    let changed = ctx.read_state.changed_files(&ctx.workspace_root);
+    ctx.plan_turn.mark_changes_notified();
+    if changed.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}\n请先重新读取这些文件后再继续",
+            changed_files_notice(&changed, &ctx.workspace_root)
+        ))
+    }
 }
 
 /// 确认工作区 id 只对应 plans 根下的一个普通目录名。

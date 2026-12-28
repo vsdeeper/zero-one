@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use super::{required_string, Access, Tool, ToolContext, ToolOutput};
 use crate::dto::agent::{PlanStatus, RunMode};
+use crate::services::agent::permission::{self, Capability};
 use crate::services::agent::plan;
 
 pub struct SubmitPlan;
@@ -47,8 +48,8 @@ impl Tool for SubmitPlan {
             return ToolOutput::error("当前任务没有计划，不能调用 submit_plan");
         };
         let mut record = plan_ctx.record.lock().await;
-        if ctx.mode != RunMode::Plan && ctx.mode != RunMode::Execute {
-            return ToolOutput::error("当前运行模式不能提交计划");
+        if let Err(message) = permission::check_capability(ctx.mode, Capability::SubmitPlan) {
+            return ToolOutput::error(message);
         }
         if ctx.mode == RunMode::Execute && record.status == PlanStatus::Completed {
             return ToolOutput::error("计划已完成，不能再次提交");

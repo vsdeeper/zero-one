@@ -10,6 +10,7 @@ import {
   steerAgent,
   toErrorMessage,
   type AgentEventDto,
+  type AgentModelParamsDto,
   type PlanDto,
   type RunMode,
 } from '@/lib/api';
@@ -25,7 +26,6 @@ import {
   pickDefaultModelValue,
   pickDefaultReasoningTier,
   resolveChatReasoning,
-  resolveProviderBaseUrl,
   toChatCascaderValue,
 } from '../utils';
 import { MAIN_AGENT_ID } from '../constants';
@@ -481,7 +481,7 @@ export function useAgentChat() {
     }
   };
 
-  const modelRequest = () => {
+  const modelRequest = (): AgentModelParamsDto | undefined => {
     const option = modelOptions.find((item) => item.value === modelValue);
     if (!option) return undefined;
     const model = findProviderModel(settings.items, option.providerId, option.modelId);
@@ -489,7 +489,6 @@ export function useAgentChat() {
     return {
       providerId: option.providerId,
       model: option.modelId,
-      baseUrl: resolveProviderBaseUrl(option.providerId),
       reasoningEnabled: reasoning.reasoningEnabled,
       reasoningEffort: reasoning.reasoningEffort,
       maxOutputTokens: model?.maxOutputTokens ?? null,
@@ -592,7 +591,7 @@ export function useAgentChat() {
           input,
           ...request,
           workspaceId: workspace,
-          ...(requestMode !== 'execute' ? { mode: requestMode } : {}),
+          mode: requestMode,
         },
         (event) => {
           if (event.kind === 'turnStarted') {
@@ -710,7 +709,7 @@ export function useAgentChat() {
           input,
           ...request,
           workspaceId: workspace,
-          ...(requestMode !== 'execute' ? { mode: requestMode } : {}),
+          mode: requestMode,
         },
         (event) => handleEvent(event, run),
       );

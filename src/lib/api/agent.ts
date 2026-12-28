@@ -1,6 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type { AgentEventDto } from './bindings/AgentEventDto';
 import type { AgentExecutePlanRequestDto } from './bindings/AgentExecutePlanRequestDto';
+import type { AgentModelParamsDto } from './bindings/AgentModelParamsDto';
 import type { AgentStartRequestDto } from './bindings/AgentStartRequestDto';
 import type { AgentSteerOutcome } from './bindings/AgentSteerOutcome';
 import type { AgentSteerRequestDto } from './bindings/AgentSteerRequestDto';
@@ -12,6 +13,7 @@ import { call, Command, IpcError, toErrorMessage } from './ipc';
 export type {
   AgentEventDto,
   AgentExecutePlanRequestDto,
+  AgentModelParamsDto,
   AgentStartRequestDto,
   AgentSteerOutcome,
   AgentSteerRequestDto,
@@ -19,9 +21,6 @@ export type {
   PlanDto,
   RunMode,
 };
-
-export type AgentTurnInput = AgentStartRequestDto & { mode?: RunMode };
-export type AgentSteerInput = AgentSteerRequestDto & { mode?: RunMode };
 
 function toIpcError(error: unknown): IpcError {
   if (error && typeof error === 'object' && 'code' in error) {
@@ -36,16 +35,12 @@ function toIpcError(error: unknown): IpcError {
 
 /** 启动一轮流式对话；事件经 Channel 回调，命令在本轮结束后返回 */
 export async function startAgent(
-  input: AgentTurnInput,
+  request: AgentStartRequestDto,
   onEvent: (event: AgentEventDto) => void,
 ): Promise<void> {
-  const { mode, ...request } = input;
   const channel = new Channel<AgentEventDto>(onEvent);
   try {
-    await invoke(
-      Command.AgentStart,
-      mode && mode !== 'execute' ? { request, channel, mode } : { request, channel },
-    );
+    await invoke(Command.AgentStart, { request, channel });
   } catch (error) {
     throw toIpcError(error);
   }
@@ -53,16 +48,12 @@ export async function startAgent(
 
 /** 执行中插话；本轮已结束时开始新的一轮，事件经 Channel 回调 */
 export async function steerAgent(
-  input: AgentSteerInput,
+  request: AgentSteerRequestDto,
   onEvent: (event: AgentEventDto) => void,
 ): Promise<AgentSteerOutcome> {
-  const { mode, ...request } = input;
   const channel = new Channel<AgentEventDto>(onEvent);
   try {
-    return await invoke<AgentSteerOutcome>(
-      Command.AgentSteer,
-      mode && mode !== 'execute' ? { request, channel, mode } : { request, channel },
-    );
+    return await invoke<AgentSteerOutcome>(Command.AgentSteer, { request, channel });
   } catch (error) {
     throw toIpcError(error);
   }

@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 use super::{Access, Tool, ToolContext, ToolOutput};
 use crate::dto::agent::PlanStatus;
+use crate::services::agent::permission::{self, Capability};
 
 pub struct DiscardPlan;
 
@@ -32,6 +33,9 @@ impl Tool for DiscardPlan {
         let Some(plan_ctx) = &ctx.current_plan else {
             return ToolOutput::error("当前任务没有计划，不能撤销计划");
         };
+        if let Err(message) = permission::check_capability(ctx.mode, Capability::DiscardPlan) {
+            return ToolOutput::error(message);
+        }
         let mut record = plan_ctx.record.lock().await;
         if record.status == PlanStatus::Discarded {
             return ToolOutput::error("当前计划已经撤销");

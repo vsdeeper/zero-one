@@ -46,7 +46,31 @@ pub struct PlanDetailDto {
     pub body: Option<String>,
 }
 
-/// 启动一轮对话的入参；供应商元数据由前端传入，密钥仍由 Rust 读凭据库
+/// 开始一轮时使用的模型与推理参数；供应商元数据由前端传入，密钥仍由 Rust 读凭据库。
+/// 各请求平铺嵌入，序列化后仍是同一层字段。
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(
+    export,
+    export_to = "../../src/lib/api/bindings/AgentModelParamsDto.ts"
+)]
+pub struct AgentModelParamsDto {
+    pub provider_id: String,
+    pub model: String,
+    /// 只供测试指向本地 mock；IPC 不接收，避免把凭据库里的密钥发到前端给的任意地址
+    #[serde(skip_deserializing)]
+    #[ts(skip)]
+    pub base_url: Option<String>,
+    pub reasoning_enabled: bool,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// 当前模型配置的最大输出 token；空则不向上游发送
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub max_output_tokens: Option<u64>,
+}
+
+/// 启动一轮对话的入参
 #[derive(Debug, Clone, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(
@@ -58,19 +82,13 @@ pub struct AgentStartRequestDto {
     /// 前端本轮序号；取消必须对上同一轮，避免启动前的停止被丢掉或迟到取消误伤下一轮
     pub turn_id: u32,
     pub input: String,
-    pub provider_id: String,
-    pub model: String,
-    #[serde(default)]
-    pub base_url: Option<String>,
-    pub reasoning_enabled: bool,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-    /// 当前模型配置的最大输出 token；空则不向上游发送
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub max_output_tokens: Option<u64>,
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub model_params: AgentModelParamsDto,
     /// 本轮使用的工作区；会话绑定该工作区
     pub workspace_id: String,
+    #[serde(default)]
+    pub mode: RunMode,
 }
 
 /// 执行中插话的入参。本轮已结束时，用其中的模型与工作区参数开始新的一轮
@@ -90,17 +108,13 @@ pub struct AgentSteerRequestDto {
     #[serde(default)]
     pub expect_running: bool,
     pub input: String,
-    pub provider_id: String,
-    pub model: String,
-    #[serde(default)]
-    pub base_url: Option<String>,
-    pub reasoning_enabled: bool,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub max_output_tokens: Option<u64>,
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub model_params: AgentModelParamsDto,
     pub workspace_id: String,
+    /// 只作用于另开的新一轮；进入当前循环的插话沿用原轮次的模式
+    #[serde(default)]
+    pub mode: RunMode,
 }
 
 /// 用户显式执行计划；模型与推理参数沿用当前输入区设置。
@@ -114,16 +128,9 @@ pub struct AgentExecutePlanRequestDto {
     pub session_id: String,
     pub plan_id: String,
     pub turn_id: u32,
-    pub provider_id: String,
-    pub model: String,
-    #[serde(default)]
-    pub base_url: Option<String>,
-    pub reasoning_enabled: bool,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub max_output_tokens: Option<u64>,
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub model_params: AgentModelParamsDto,
 }
 
 /// 插话的处理结果
@@ -263,19 +270,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn requests_read_flat_model_params_and_default_to_execute() {
+        let start: AgentStartRequestDto = serde_json::from_value(serde_json::json!({
+            "sessionId": "s",
+            "turnId": 1,
+            "input": "hi",
+            "providerId": "deepseek",
+            "model": "deepseek-flash",
+            "reasoningEnabled": true,
+            "reasoningEffort": "high",
+            "maxOutputTokens": 8192,
+            "workspaceId": "w",
+        }))
+        .unwrap();
+        assert_eq!(start.model_params.provider_id, "deepseek");
+        assert_eq!(start.model_params.model, "deepseek-flash");
+        assert_eq!(start.model_params.base_url, None);
+        assert_eq!(start.model_params.max_output_tokens, Some(8192));
+        assert_eq!(start.mode, RunMode::Execute);
+
+        let steer: AgentSteerRequestDto = serde_json::from_value(serde_json::json!({
+            "sessionId": "s",
+            "steerId": "st",
+            "turnId": 1,
+            "input": "hi",
+            "providerId": "deepseek",
+            "model": "deepseek-flash",
+            "reasoningEnabled": false,
+            "workspaceId": "w",
+            "mode": "plan",
+        }))
+        .unwrap();
+        assert_eq!(steer.mode, RunMode::Plan);
+        assert!(!steer.expect_running);
+
+        let execute: AgentExecutePlanRequestDto = serde_json::from_value(serde_json::json!({
+            "sessionId": "s",
+            "planId": "p",
+            "turnId": 2,
+            "providerId": "deepseek",
+            "model": "deepseek-flash",
+            "baseUrl": "http://127.0.0.1:1",
+            "reasoningEnabled": false,
+        }))
+        .unwrap();
+        assert_eq!(execute.model_params.base_url, None);
+    }
+
+    #[test]
     fn export_agent_dtos() {
-        let _ = AgentStartRequestDto {
-            session_id: "s".into(),
-            turn_id: 1,
-            input: "hi".into(),
-            provider_id: "deepseek".into(),
-            model: "deepseek-flash".into(),
-            base_url: None,
-            reasoning_enabled: true,
-            reasoning_effort: Some("high".into()),
-            max_output_tokens: Some(8192),
-            workspace_id: "w".into(),
-        };
         let event = AgentEventDto::TextDelta {
             session_id: "s".into(),
             agent_id: "main".into(),

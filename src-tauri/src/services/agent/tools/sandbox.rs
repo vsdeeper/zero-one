@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::ToolContext;
 use crate::dto::agent::PlanStatus;
-use crate::services::agent::plan;
+use crate::services::agent::{permission, plan};
 use crate::services::workspace::{
     clean_path, is_same_or_within, normalize_for_compare, paths_equal,
 };
@@ -75,15 +75,14 @@ pub async fn resolve_for_read(
     }
 }
 
-/// 写工具先识别当前计划文件，再按运行模式决定是否允许普通工作区目标。
+/// 写工具先识别当前计划文件，再由放行决策判断该类目标能否写入，最后才解析工作区路径。
 pub async fn resolve_for_write(
     ctx: &ToolContext,
     raw: &str,
 ) -> Result<(PathBuf, FileTarget), String> {
     if let Some(plan) = &ctx.current_plan {
         if matches_plan(raw, &plan.path)
-            && (ctx.mode == crate::dto::agent::RunMode::Plan
-                || ctx.mode == crate::dto::agent::RunMode::Execute)
+            && permission::check_write_kind(ctx.mode, FileTarget::Plan).is_ok()
         {
             let record = plan.record.lock().await;
             if record.status == PlanStatus::Running {
@@ -93,13 +92,7 @@ pub async fn resolve_for_write(
             return Ok((plan.path.clone(), FileTarget::Plan));
         }
     }
-    if ctx.mode != crate::dto::agent::RunMode::Execute {
-        return Err(if ctx.mode == crate::dto::agent::RunMode::Plan {
-            "计划模式只能修改当前计划文件".to_string()
-        } else {
-            "询问模式不能修改文件".to_string()
-        });
-    }
+    permission::check_write_kind(ctx.mode, FileTarget::Workspace)?;
     let path = resolve_in_workspace(ctx, raw)?;
     Ok((path, FileTarget::Workspace))
 }

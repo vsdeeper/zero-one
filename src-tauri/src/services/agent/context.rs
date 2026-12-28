@@ -4,8 +4,8 @@ use std::path::Path;
 
 use chrono::Local;
 
+use super::permission::{tool_names, RunState};
 use super::plan::{self, PlanRecord};
-use super::tools::agent_tool_names;
 use crate::dto::agent::{PlanStatus, RunMode};
 
 pub const ENVIRONMENT_CONTEXT_PREFIX: &str = "<environment-context>";
@@ -116,7 +116,11 @@ pub fn build_current_mode(mode: RunMode) -> String {
 
 /// 模式与权限说明；工具名单直接取本轮策略，避免提示与真实请求不一致。
 pub fn build_mode_context(mode: RunMode, has_plan: bool, refresh_required: bool) -> String {
-    let allowed = agent_tool_names(mode, has_plan, refresh_required);
+    let allowed = tool_names(RunState {
+        mode,
+        plan_active: has_plan,
+        refresh_required,
+    });
     let unavailable: Vec<_> = OPTIONAL_AGENT_TOOLS
         .into_iter()
         .filter(|name| !allowed.contains(name))

@@ -44,11 +44,11 @@ describe('agent api', () => {
         input: '在吗',
         providerId: 'deepseek',
         model: 'deepseek-flash',
-        baseUrl: 'https://api.deepseek.com',
         reasoningEnabled: true,
         reasoningEffort: 'high',
         maxOutputTokens: 8192,
         workspaceId: 'w1',
+        mode: 'execute',
       },
       onEvent,
     );
@@ -72,11 +72,11 @@ describe('agent api', () => {
         input: '在吗',
         providerId: 'deepseek',
         model: 'deepseek-flash',
-        baseUrl: null,
         reasoningEnabled: false,
         reasoningEffort: null,
         maxOutputTokens: null,
         workspaceId: 'w1',
+        mode: 'execute',
       },
       vi.fn(),
     ).catch((item: unknown) => item);
@@ -93,11 +93,11 @@ describe('agent api', () => {
         input: '在吗',
         providerId: 'deepseek',
         model: 'deepseek-flash',
-        baseUrl: null,
         reasoningEnabled: false,
         reasoningEffort: null,
         maxOutputTokens: null,
         workspaceId: 'w1',
+        mode: 'execute',
       },
       vi.fn(),
     ).catch((item: unknown) => item);
@@ -111,7 +111,7 @@ describe('agent api', () => {
     expect(invokeMock).toHaveBeenCalledWith('agent_cancel', { sessionId: 's1', turnId: 1 });
   });
 
-  it('把询问和计划模式作为独立参数传给后端', async () => {
+  it('运行模式随 request 一起传给后端', async () => {
     invokeMock.mockResolvedValue(undefined);
     await startAgent(
       {
@@ -120,7 +120,6 @@ describe('agent api', () => {
         input: '先做计划',
         providerId: 'deepseek',
         model: 'deepseek-flash',
-        baseUrl: null,
         reasoningEnabled: false,
         reasoningEffort: null,
         maxOutputTokens: null,
@@ -129,13 +128,10 @@ describe('agent api', () => {
       },
       vi.fn(),
     );
-    expect(invokeMock).toHaveBeenCalledWith(
-      'agent_start',
-      expect.objectContaining({
-        mode: 'plan',
-        request: expect.not.objectContaining({ mode: expect.anything() }),
-      }),
-    );
+    expect(invokeMock).toHaveBeenCalledWith('agent_start', {
+      request: expect.objectContaining({ mode: 'plan', model: 'deepseek-flash' }),
+      channel: expect.any(ChannelMock),
+    });
   });
 
   it('读取计划并用 Channel 执行计划', async () => {
@@ -157,7 +153,6 @@ describe('agent api', () => {
         turnId: 2,
         providerId: 'deepseek',
         model: 'deepseek-flash',
-        baseUrl: null,
         reasoningEnabled: false,
         reasoningEffort: null,
         maxOutputTokens: null,
@@ -194,11 +189,11 @@ describe('agent api', () => {
         input: '补充',
         providerId: 'deepseek',
         model: 'deepseek-flash',
-        baseUrl: null,
         reasoningEnabled: false,
         reasoningEffort: null,
         maxOutputTokens: null,
         workspaceId: 'w1',
+        mode: 'execute',
       },
       onEvent,
     );
@@ -224,11 +219,11 @@ describe('agent api', () => {
         input: '补充',
         providerId: 'deepseek',
         model: 'deepseek-flash',
-        baseUrl: null,
         reasoningEnabled: false,
         reasoningEffort: null,
         maxOutputTokens: null,
         workspaceId: 'w1',
+        mode: 'execute',
       },
       vi.fn(),
     ).catch((item: unknown) => item);

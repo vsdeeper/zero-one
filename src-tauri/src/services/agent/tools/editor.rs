@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::sandbox::{reject_git_write, resolve_for_write, FileTarget};
 use super::{cancelled_output, required_string, Access, Tool, ToolContext, ToolOutput};
 use crate::dto::agent::{PlanStatus, RunMode};
+use crate::services::agent::plan;
 
 pub struct EditFile;
 pub struct WriteFile;
@@ -199,41 +200,8 @@ fn write_sync(
 }
 
 fn authorize_write(ctx: &ToolContext, target: FileTarget, path: &Path) -> Result<(), String> {
-    if let Some(plan) = &ctx.current_plan {
-        let record = plan.record.blocking_lock();
-        if record.status == PlanStatus::Discarded
-            && (target == FileTarget::Plan || ctx.mode == RunMode::Plan)
-        {
-            return Err("当前计划已撤销，不能再修改计划文件".to_string());
-        }
-        if target == FileTarget::Plan && record.status == PlanStatus::Running {
-            return Err("计划已开始执行，当前正文已锁定，不能修改".to_string());
-        }
-        if ctx.mode == RunMode::Execute && target == FileTarget::Workspace {
-            match record.status {
-                PlanStatus::Pending => {
-                    if ctx.plan_turn.requires_start_before_write() {
-                        return Err("当前计划尚未开始执行；请先调用 start_plan".to_string());
-                    }
-                }
-                PlanStatus::Running => {
-                    ctx.plan_turn.mark_attempted();
-                    if record.refresh_required {
-                        return Err(
-                            "计划正文相对上次提交已变化；请先读取当前执行快照并调用 submit_plan 更新标题和摘要"
-                                .to_string(),
-                        );
-                    }
-                    if let Some(notice) = pending_changed_files_notice(ctx) {
-                        return Err(notice);
-                    }
-                }
-                PlanStatus::Completed | PlanStatus::Discarded => {}
-            }
-        }
-    }
-    reject_git_write(path)?;
-    Ok(())
+    plan::write_gate(ctx, target)?;
+    reject_git_write(path)
 }
 
 fn persist(
@@ -282,23 +250,6 @@ fn decode_text(bytes: &[u8], display: &str) -> Result<String, ToolOutput> {
     }
     String::from_utf8(bytes.to_vec())
         .map_err(|_| ToolOutput::error(format!("{display} 不是 UTF-8 编码，无法编辑")))
-}
-
-/// 消息驱动开始执行前，若计划期间读过的文件已变化，先把清单交回模型。
-fn pending_changed_files_notice(ctx: &ToolContext) -> Option<String> {
-    if ctx.plan_turn.changes_notified() {
-        return None;
-    }
-    let changed = ctx.read_state.changed_files(&ctx.workspace_root);
-    ctx.plan_turn.mark_changes_notified();
-    if changed.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{}\n请先重新读取这些文件后再继续",
-            super::changed_files_notice(&changed, &ctx.workspace_root)
-        ))
-    }
 }
 
 fn normalize_newlines(text: &str) -> String {

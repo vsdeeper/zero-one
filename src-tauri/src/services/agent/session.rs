@@ -1,4 +1,4 @@
-//! 进程内会话：M5 之前不落库，重启即丢。同一 session 同时只允许一个顶层循环。
+//! 进程内会话：M5 之前不落库，重启即丢。同一 agent 同时只允许一个顶层循环。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,24 +8,25 @@ use reqwest::Client;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::config::AgentConfig;
+use super::config::{AgentConfig, MAIN_AGENT_ID};
 use super::events::EventSink;
 use super::plan::{self, PlanRecord, SharedPlan};
 use super::runner::{self, RunContext, SteerEntry, SteerQueue, SteerSource};
-use super::steer::new_queue;
 use super::tools::{PlanContext, PlanTurnState, ReadState};
 use crate::dto::agent::{
-    AgentEventDto, AgentExecutePlanRequestDto, AgentStartRequestDto, AgentSteerOutcome,
-    AgentSteerRequestDto, PlanDetailDto, PlanDto, PlanStatus, RunMode,
+    AgentEventDto, AgentExecutePlanRequestDto, AgentModelParamsDto, AgentStartRequestDto,
+    AgentSteerOutcome, AgentSteerRequestDto, PlanDetailDto, PlanDto, PlanStatus, RunMode,
 };
 use crate::error::{AppError, AppResult};
 use crate::services::llm::{Item, OpenAiChatAdapter};
+use crate::services::providers::resolve_base_url;
 use crate::services::secrets;
 use crate::services::workspace::WorkspaceService;
 
-const DEEPSEEK_DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
-
-struct Session {
+/// 一个 agent 的对话历史与运行状态。M2～M6 每个会话只登记主 agent，M7 起同一会话按 agent_id 登记多个，
+/// 取消、插话与轮次判断都只作用于各自的登记。
+#[derive(Default)]
+struct AgentSlot {
     items: Vec<Item>,
     cancel: Option<CancellationToken>,
     steer: SteerQueue,
@@ -43,32 +44,49 @@ struct Session {
     pending_steers: Vec<(u32, SteerEntry)>,
     /// 启动失败或本轮循环失败的轮次；之后迟到的运行中插话不能再进 pending_steers，也不能按空闲路径开新一轮
     failed_start_turn: u32,
-    /// 会话绑定的工作区
-    workspace_id: Option<String>,
     runtime: Option<RunContext>,
     mode: RunMode,
-    current_plan_ids: HashMap<String, String>,
+    /// 按工作区记录本 agent 读过的文件，写前校验用
     read_states: HashMap<String, Arc<ReadState>>,
 }
 
-fn empty_session() -> Session {
-    Session {
-        items: Vec::new(),
-        cancel: None,
-        steer: new_queue(),
-        active_turn: None,
-        starting: false,
-        last_turn: 0,
-        last_cancelled_turn: 0,
-        pending_cancel_turn: None,
-        pending_steers: Vec::new(),
-        failed_start_turn: 0,
-        workspace_id: None,
-        runtime: None,
-        mode: RunMode::Execute,
-        current_plan_ids: HashMap::new(),
-        read_states: HashMap::new(),
+/// 会话：工作区与当前计划按会话共享，运行状态按 agent 分开登记
+#[derive(Default)]
+struct Session {
+    /// 会话绑定的工作区
+    workspace_id: Option<String>,
+    current_plan_ids: HashMap<String, String>,
+    agents: HashMap<String, AgentSlot>,
+}
+
+impl Session {
+    fn main(&self) -> Option<&AgentSlot> {
+        self.agents.get(MAIN_AGENT_ID)
     }
+
+    fn main_mut(&mut self) -> &mut AgentSlot {
+        self.agents.entry(MAIN_AGENT_ID.to_string()).or_default()
+    }
+}
+
+type Sessions = HashMap<String, Session>;
+
+fn main_slot<'a>(sessions: &'a Sessions, session_id: &str) -> Option<&'a AgentSlot> {
+    sessions.get(session_id).and_then(Session::main)
+}
+
+fn main_slot_mut<'a>(sessions: &'a mut Sessions, session_id: &str) -> Option<&'a mut AgentSlot> {
+    sessions
+        .get_mut(session_id)
+        .and_then(|session| session.agents.get_mut(MAIN_AGENT_ID))
+}
+
+/// 取主 agent 的登记，会话或登记不存在时先建空的
+fn ensure_main_slot<'a>(sessions: &'a mut Sessions, session_id: &str) -> &'a mut AgentSlot {
+    sessions
+        .entry(session_id.to_string())
+        .or_default()
+        .main_mut()
 }
 
 /// 一次模型循环所需的模型与工作区参数
@@ -76,12 +94,7 @@ struct TurnParams {
     session_id: String,
     turn_id: u32,
     input: String,
-    provider_id: String,
-    model: String,
-    base_url: Option<String>,
-    reasoning_enabled: bool,
-    reasoning_effort: Option<String>,
-    max_output_tokens: Option<u64>,
+    model_params: AgentModelParamsDto,
     workspace_id: String,
     mode: RunMode,
     explicit_plan_execution: bool,
@@ -93,33 +106,23 @@ impl From<AgentStartRequestDto> for TurnParams {
             session_id: request.session_id,
             turn_id: request.turn_id,
             input: request.input,
-            provider_id: request.provider_id,
-            model: request.model,
-            base_url: request.base_url,
-            reasoning_enabled: request.reasoning_enabled,
-            reasoning_effort: request.reasoning_effort,
-            max_output_tokens: request.max_output_tokens,
+            model_params: request.model_params,
             workspace_id: request.workspace_id,
-            mode: RunMode::Execute,
+            mode: request.mode,
             explicit_plan_execution: false,
         }
     }
 }
 
-impl From<&AgentSteerRequestDto> for TurnParams {
-    fn from(request: &AgentSteerRequestDto) -> Self {
+impl From<AgentSteerRequestDto> for TurnParams {
+    fn from(request: AgentSteerRequestDto) -> Self {
         Self {
-            session_id: request.session_id.clone(),
+            session_id: request.session_id,
             turn_id: request.turn_id,
-            input: request.input.clone(),
-            provider_id: request.provider_id.clone(),
-            model: request.model.clone(),
-            base_url: request.base_url.clone(),
-            reasoning_enabled: request.reasoning_enabled,
-            reasoning_effort: request.reasoning_effort.clone(),
-            max_output_tokens: request.max_output_tokens,
-            workspace_id: request.workspace_id.clone(),
-            mode: RunMode::Execute,
+            input: request.input,
+            model_params: request.model_params,
+            workspace_id: request.workspace_id,
+            mode: request.mode,
             explicit_plan_execution: false,
         }
     }
@@ -127,7 +130,7 @@ impl From<&AgentSteerRequestDto> for TurnParams {
 
 /// 内存会话表，挂在 AppState 上
 pub struct AgentHub {
-    sessions: Mutex<HashMap<String, Session>>,
+    sessions: Mutex<Sessions>,
     plans: Mutex<HashMap<String, SharedPlan>>,
 }
 
@@ -161,13 +164,12 @@ impl AgentHub {
             path.clone(),
         );
         let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .entry(session_id.to_string())
-            .or_insert_with(empty_session);
+        let session = sessions.entry(session_id.to_string()).or_default();
         session
             .current_plan_ids
             .insert(workspace_id.to_string(), id.clone());
         session
+            .main_mut()
             .read_states
             .insert(workspace_id.to_string(), Arc::new(ReadState::new()));
         let shared = Arc::new(tokio::sync::Mutex::new(record));
@@ -287,8 +289,24 @@ impl AgentHub {
         false
     }
 
+    /// 移除工作区登记，并清理该工作区的计划状态与本机计划目录。
+    /// 先校验计划目录再删登记，校验不过时不移除；登记删除后清理失败只记日志，不阻断移除。
+    pub async fn remove_workspace(
+        &self,
+        workspaces: &WorkspaceService,
+        workspace_id: &str,
+        plans_dir: &std::path::Path,
+    ) -> AppResult<()> {
+        let target = self.workspace_plan_cleanup_target(workspace_id, plans_dir)?;
+        workspaces.remove(workspace_id).await?;
+        if let Err(err) = self.remove_workspace_plans(workspace_id, target).await {
+            tracing::warn!("工作区 {workspace_id} 已移除，但清理本机计划目录失败: {err}");
+        }
+        Ok(())
+    }
+
     /// 校验并返回工作区计划目录的待删除目标，不执行删除。
-    pub fn workspace_plan_cleanup_target(
+    fn workspace_plan_cleanup_target(
         &self,
         workspace_id: &str,
         plans_dir: &std::path::Path,
@@ -298,7 +316,7 @@ impl AgentHub {
     }
 
     /// 工作区登记移除后先清计划状态，再删除此前校验过的本机正文目录。
-    pub async fn remove_workspace_plans(
+    async fn remove_workspace_plans(
         &self,
         workspace_id: &str,
         target: Option<PathBuf>,
@@ -327,7 +345,9 @@ impl AgentHub {
             session
                 .current_plan_ids
                 .retain(|workspace, _| workspace != workspace_id);
-            session.read_states.remove(workspace_id);
+            for agent in session.agents.values_mut() {
+                agent.read_states.remove(workspace_id);
+            }
         }
         drop(sessions);
         if let Some(target) = target {
@@ -348,62 +368,62 @@ impl AgentHub {
             return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
         }
         let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .entry(session_id.to_string())
-            .or_insert_with(empty_session);
-        if session.active_turn == Some(turn_id) {
-            if let Some(cancel) = &session.cancel {
+        let agent = ensure_main_slot(&mut sessions, session_id);
+        if agent.active_turn == Some(turn_id) {
+            if let Some(cancel) = &agent.cancel {
                 cancel.cancel();
             }
-            session.last_cancelled_turn = turn_id;
+            agent.last_cancelled_turn = turn_id;
             return Ok(());
         }
         // 正在跑别的轮次，或本轮已经结束：迟到取消不能记到下一轮
-        if session.active_turn.is_some() || turn_id <= session.last_turn {
+        if agent.active_turn.is_some() || turn_id <= agent.last_turn {
             return Ok(());
         }
-        session.pending_cancel_turn = Some(turn_id);
-        session.last_cancelled_turn = turn_id;
+        agent.pending_cancel_turn = Some(turn_id);
+        agent.last_cancelled_turn = turn_id;
         Ok(())
     }
 
     /// 退出应用时打断所有进行中的循环
     pub async fn cancel_all(&self) {
         let sessions = self.sessions.lock().await;
-        for session in sessions.values() {
-            if let Some(cancel) = &session.cancel {
+        for agent in sessions
+            .values()
+            .flat_map(|session| session.agents.values())
+        {
+            if let Some(cancel) = &agent.cancel {
                 cancel.cancel();
             }
         }
     }
 
-    /// 是否有会话正在跑一轮；拉取换库前用来拒绝打断运行中的循环
+    /// 是否有 agent 正在跑一轮；拉取换库前用来拒绝打断运行中的循环
     pub async fn is_busy(&self) -> bool {
         let sessions = self.sessions.lock().await;
         sessions
             .values()
-            .any(|session| session.active_turn.is_some() || session.starting)
+            .flat_map(|session| session.agents.values())
+            .any(|agent| agent.active_turn.is_some() || agent.starting)
     }
 
     /// 启动登记前先标忙碌，避免与拉取关池抢窗口
     async fn begin_starting(&self, session_id: &str) -> AppResult<()> {
         let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .entry(session_id.to_string())
-            .or_insert_with(empty_session);
-        if session.cancel.is_some() || session.starting {
+        let agent = ensure_main_slot(&mut sessions, session_id);
+        if agent.cancel.is_some() || agent.starting {
             return Err(AppError::InvalidArgument("当前会话已有任务在运行".into()));
         }
-        session.starting = true;
+        agent.starting = true;
         Ok(())
     }
 
     /// 启动尚未登记成功时清掉忙碌标记
     async fn end_starting(&self, session_id: &str) {
         let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(session_id) {
-            if session.cancel.is_none() {
-                session.starting = false;
+        if let Some(agent) = main_slot_mut(&mut sessions, session_id) {
+            if agent.cancel.is_none() {
+                agent.starting = false;
             }
         }
     }
@@ -416,17 +436,15 @@ impl AgentHub {
         emit: &Arc<dyn Fn(AgentEventDto) + Send + Sync>,
     ) {
         let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .entry(session_id.to_string())
-            .or_insert_with(empty_session);
-        session.failed_start_turn = turn_id;
-        let ids: Vec<String> = session
+        let agent = ensure_main_slot(&mut sessions, session_id);
+        agent.failed_start_turn = turn_id;
+        let ids: Vec<String> = agent
             .pending_steers
             .iter()
             .filter(|(target, _)| *target == turn_id)
             .map(|(_, entry)| entry.id.clone())
             .collect();
-        session
+        agent
             .pending_steers
             .retain(|(target, _)| *target != turn_id);
         if !ids.is_empty() {
@@ -445,12 +463,12 @@ impl AgentHub {
         let pending = {
             let mut sessions = self.sessions.lock().await;
             let pending = steer.lock().await.close_and_discard();
-            if let Some(session) = sessions.get_mut(session_id) {
-                session.failed_start_turn = turn_id;
-                session.cancel = None;
-                session.active_turn = None;
-                session.starting = false;
-                session.runtime = None;
+            if let Some(agent) = main_slot_mut(&mut sessions, session_id) {
+                agent.failed_start_turn = turn_id;
+                agent.cancel = None;
+                agent.active_turn = None;
+                agent.starting = false;
+                agent.runtime = None;
             }
             pending
         };
@@ -461,16 +479,14 @@ impl AgentHub {
     /// 启动尚未登记时记下界面已展示的提问，供下一轮上下文使用
     async fn remember_unstarted_user_message(&self, session_id: &str, input: String) {
         let mut sessions = self.sessions.lock().await;
-        let session = sessions
-            .entry(session_id.to_string())
-            .or_insert_with(empty_session);
-        if session.cancel.is_some() {
+        let agent = ensure_main_slot(&mut sessions, session_id);
+        if agent.cancel.is_some() {
             return;
         }
-        session.items.push(Item::User { text: input });
+        agent.items.push(Item::User { text: input });
     }
 
-    /// 启动一轮对话。`api_key` 仅测试传入；生产路径读凭据库。
+    /// 按请求中的运行模式启动一轮对话。`api_key` 仅测试传入；生产路径读凭据库。
     pub async fn start(
         &self,
         http: &Client,
@@ -479,45 +495,16 @@ impl AgentHub {
         workspaces: &WorkspaceService,
         emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
     ) -> AppResult<()> {
-        self.start_with_mode(http, request, RunMode::Execute, api_key, workspaces, emit)
+        self.run_turn(http, request.into(), api_key, workspaces, emit, false)
             .await
     }
 
-    /// 带运行模式的普通一轮；模式只作用于新开始的一轮。
-    pub async fn start_with_mode(
-        &self,
-        http: &Client,
-        request: AgentStartRequestDto,
-        mode: RunMode,
-        api_key: Option<&str>,
-        workspaces: &WorkspaceService,
-        emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
-    ) -> AppResult<()> {
-        let mut params: TurnParams = request.into();
-        params.mode = mode;
-        self.run_turn(http, params, api_key, workspaces, emit, false)
-            .await
-    }
-
-    /// 执行中插话：循环仍在接收插话时入队；本轮已结束时作为普通用户消息开始新的一轮
+    /// 执行中插话：循环仍在接收插话时进入原轮次的队列；本轮已结束时作为普通用户消息，
+    /// 按请求中的运行模式开始新的一轮
     pub async fn steer(
         &self,
         http: &Client,
         request: AgentSteerRequestDto,
-        api_key: Option<&str>,
-        workspaces: &WorkspaceService,
-        emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
-    ) -> AppResult<AgentSteerOutcome> {
-        self.steer_with_mode(http, request, RunMode::Execute, api_key, workspaces, emit)
-            .await
-    }
-
-    /// 插话在运行中只进入原轮次；若已空闲而另开一轮，则按传入模式开始。
-    pub async fn steer_with_mode(
-        &self,
-        http: &Client,
-        request: AgentSteerRequestDto,
-        mode: RunMode,
         api_key: Option<&str>,
         workspaces: &WorkspaceService,
         emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
@@ -544,17 +531,16 @@ impl AgentHub {
         loop {
             {
                 let mut sessions = self.sessions.lock().await;
-                let running = sessions
-                    .get(&session_id)
-                    .is_some_and(|session| session.cancel.is_some());
+                let running =
+                    main_slot(&sessions, &session_id).is_some_and(|agent| agent.cancel.is_some());
                 if running {
-                    let session = sessions.get(&session_id).expect("会话已存在");
+                    let agent = main_slot(&sessions, &session_id).expect("主 agent 已登记");
                     // 当前已是别的轮次：旧轮插话不能写入新一轮队列，也不能等新轮结束后再用旧轮次开跑
-                    if session.active_turn != Some(request.turn_id) {
+                    if agent.active_turn != Some(request.turn_id) {
                         if request.expect_running
                             && request.turn_id != 0
-                            && (session.last_cancelled_turn == request.turn_id
-                                || request.turn_id <= session.last_turn)
+                            && (agent.last_cancelled_turn == request.turn_id
+                                || request.turn_id <= agent.last_turn)
                         {
                             EventSink::main(session_id.clone(), emit.clone())
                                 .steer_discarded(vec![steer_id]);
@@ -562,11 +548,11 @@ impl AgentHub {
                         }
                         // 非运行中插话仍等当前轮释放，再按空闲路径决定是否开新一轮
                     } else {
-                        let mut queue = session.steer.lock().await;
+                        let mut queue = agent.steer.lock().await;
                         if queue.is_accepting() {
                             queue.push(entry);
                             // 仍握着队列再通知：runner 若已把这条抽进当前请求，随后 drain 后的清理会吃掉这次通知
-                            if let Some(runtime) = session.runtime.as_ref() {
+                            if let Some(runtime) = agent.runtime.as_ref() {
                                 if runtime.allows_steer_interrupt() {
                                     runtime.generation_interrupt.notify_one();
                                 }
@@ -579,9 +565,10 @@ impl AgentHub {
                         // 循环已停止接收插话但会话尚未释放运行状态，等它结束后再决定丢弃或开新一轮
                     }
                 } else {
+                    let agent = main_slot(&sessions, &session_id);
                     if request.expect_running
-                        && sessions.get(&session_id).is_some_and(|session| {
-                            session.last_cancelled_turn == request.turn_id && request.turn_id != 0
+                        && agent.is_some_and(|agent| {
+                            agent.last_cancelled_turn == request.turn_id && request.turn_id != 0
                         })
                     {
                         EventSink::main(session_id.clone(), emit.clone())
@@ -590,9 +577,7 @@ impl AgentHub {
                     }
                     // 已登记过更新轮次：过期插话丢弃，避免用旧 turn_id 开轮并把 last_turn 写回去
                     if request.expect_running
-                        && sessions
-                            .get(&session_id)
-                            .is_some_and(|session| request.turn_id < session.last_turn)
+                        && agent.is_some_and(|agent| request.turn_id < agent.last_turn)
                     {
                         EventSink::main(session_id.clone(), emit.clone())
                             .steer_discarded(vec![steer_id]);
@@ -600,23 +585,22 @@ impl AgentHub {
                     }
                     // 启动已经失败：迟到的运行中插话不能再暂存，也不能按空闲路径开新一轮
                     if request.expect_running
-                        && sessions.get(&session_id).is_some_and(|session| {
-                            session.failed_start_turn == request.turn_id && request.turn_id != 0
+                        && agent.is_some_and(|agent| {
+                            agent.failed_start_turn == request.turn_id && request.turn_id != 0
                         })
                     {
                         EventSink::main(session_id.clone(), emit.clone())
                             .steer_discarded(vec![steer_id]);
                         return Ok(AgentSteerOutcome::Queued);
                     }
-                    let not_started = match sessions.get(&session_id) {
-                        Some(session) => request.turn_id > session.last_turn,
+                    let not_started = match agent {
+                        Some(agent) => request.turn_id > agent.last_turn,
                         None => true,
                     };
                     if request.expect_running && not_started {
-                        let session = sessions
-                            .entry(session_id.clone())
-                            .or_insert_with(empty_session);
-                        session.pending_steers.push((request.turn_id, entry));
+                        ensure_main_slot(&mut sessions, &session_id)
+                            .pending_steers
+                            .push((request.turn_id, entry));
                         return Ok(AgentSteerOutcome::Queued);
                     }
                     break;
@@ -625,9 +609,7 @@ impl AgentHub {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        let mut params: TurnParams = (&request).into();
-        params.mode = mode;
-        self.run_turn(http, params, api_key, workspaces, emit, true)
+        self.run_turn(http, request.into(), api_key, workspaces, emit, true)
             .await?;
         Ok(AgentSteerOutcome::Started)
     }
@@ -669,16 +651,14 @@ impl AgentHub {
         };
         {
             let mut sessions = self.sessions.lock().await;
-            if sessions
-                .get(&session_id)
-                .is_some_and(|session| session.cancel.is_some() || session.starting)
+            if main_slot(&sessions, &session_id)
+                .is_some_and(|agent| agent.cancel.is_some() || agent.starting)
             {
                 return Err(AppError::InvalidArgument("当前会话已有任务在运行".into()));
             }
-            let session = sessions
+            sessions
                 .entry(session_id.clone())
-                .or_insert_with(empty_session);
-            session
+                .or_default()
                 .current_plan_ids
                 .insert(workspace_id.clone(), plan_id);
         }
@@ -686,12 +666,7 @@ impl AgentHub {
             session_id,
             turn_id: request.turn_id,
             input: "执行当前计划".to_string(),
-            provider_id: request.provider_id,
-            model: request.model,
-            base_url: request.base_url,
-            reasoning_enabled: request.reasoning_enabled,
-            reasoning_effort: request.reasoning_effort,
-            max_output_tokens: request.max_output_tokens,
+            model_params: request.model_params,
             workspace_id,
             mode: RunMode::Execute,
             explicit_plan_execution: true,
@@ -712,8 +687,8 @@ impl AgentHub {
         let session_id = request.session_id.trim().to_string();
         let mut turn_id = request.turn_id;
         let input = request.input.trim().to_string();
-        let provider_id = request.provider_id.trim().to_string();
-        let model = request.model.trim().to_string();
+        let provider_id = request.model_params.provider_id.trim().to_string();
+        let model = request.model_params.model.trim().to_string();
         if session_id.is_empty() {
             return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
         }
@@ -779,9 +754,7 @@ impl AgentHub {
         let cancel = CancellationToken::new();
         let read_state = {
             let mut sessions = self.sessions.lock().await;
-            sessions
-                .entry(session_id.clone())
-                .or_insert_with(empty_session)
+            ensure_main_slot(&mut sessions, &session_id)
                 .read_states
                 .entry(request.workspace_id.clone())
                 .or_insert_with(|| Arc::new(ReadState::new()))
@@ -797,65 +770,74 @@ impl AgentHub {
         let steer;
         {
             let mut sessions = self.sessions.lock().await;
-            let session = sessions
-                .entry(session_id.clone())
-                .or_insert_with(empty_session);
-            if session.cancel.is_some() {
-                session.starting = false;
+            let session = sessions.entry(session_id.clone()).or_default();
+            let agent = session.main_mut();
+            if agent.cancel.is_some() {
+                agent.starting = false;
                 return Err(AppError::InvalidArgument("当前会话已有任务在运行".into()));
             }
             // 插话开新一轮时请求仍带着已结束的旧轮次，必须换成新轮次，迟到取消才不会误伤
-            if new_round_from_steer && turn_id <= session.last_turn {
-                turn_id = session.last_turn + 1;
+            if new_round_from_steer && turn_id <= agent.last_turn {
+                turn_id = agent.last_turn + 1;
             }
-            if turn_id < session.last_turn {
-                session.starting = false;
+            if turn_id < agent.last_turn {
+                agent.starting = false;
                 return Err(AppError::InvalidArgument("轮次已过期".into()));
             }
             // 目标轮次不是本轮的暂存插话不会进入本轮，标记为未生效
-            let stale: Vec<String> = session
+            let stale: Vec<String> = agent
                 .pending_steers
                 .iter()
                 .filter(|(target, _)| *target != turn_id)
                 .map(|(_, entry)| entry.id.clone())
                 .collect();
-            session
+            agent
                 .pending_steers
                 .retain(|(target, _)| *target == turn_id);
             EventSink::main(session_id.clone(), emit.clone()).steer_discarded(stale);
-            session.cancel = Some(cancel.clone());
-            session.active_turn = Some(turn_id);
-            session.starting = false;
-            session.last_turn = turn_id;
-            if session.pending_cancel_turn == Some(turn_id) {
+            agent.cancel = Some(cancel.clone());
+            agent.active_turn = Some(turn_id);
+            agent.starting = false;
+            agent.last_turn = turn_id;
+            if agent.pending_cancel_turn == Some(turn_id) {
                 cancel.cancel();
-                session.last_cancelled_turn = turn_id;
+                agent.last_cancelled_turn = turn_id;
             }
-            session.pending_cancel_turn = None;
-            if session.failed_start_turn == turn_id {
-                session.failed_start_turn = 0;
+            agent.pending_cancel_turn = None;
+            if agent.failed_start_turn == turn_id {
+                agent.failed_start_turn = 0;
             }
-            session.workspace_id = Some(request.workspace_id.trim().to_string());
-            session.mode = request.mode;
-            session.runtime = Some(runtime.clone());
-            steer = session.steer.clone();
+            agent.mode = request.mode;
+            agent.runtime = Some(runtime.clone());
+            steer = agent.steer.clone();
             {
                 let mut queue = steer.lock().await;
                 queue.open();
-                let pending = std::mem::take(&mut session.pending_steers);
+                let pending = std::mem::take(&mut agent.pending_steers);
                 for (target_turn, entry) in pending {
                     if target_turn == turn_id {
                         queue.push(entry);
                     }
                 }
             }
-            // 先写入用户消息：后续读密钥或解析地址失败时，界面上的提问仍能进入下一轮上下文
-            session.items.push(Item::User { text: input });
+            // 先写入用户消息：后续解析地址或读密钥失败时，界面上的提问仍能进入下一轮上下文
+            agent.items.push(Item::User { text: input });
+            session.workspace_id = Some(request.workspace_id.trim().to_string());
         }
         if new_round_from_steer {
             EventSink::main(session_id.clone(), emit.clone()).turn_started(turn_id);
         }
 
+        // 先校验供应商再读密钥：不支持的供应商应报「暂不支持」，而不是误报未配置密钥
+        let base_url =
+            match resolve_base_url(&provider_id, request.model_params.base_url.as_deref()) {
+                Ok(url) => url,
+                Err(err) => {
+                    self.abort_setup_failure(&session_id, turn_id, &steer, &emit)
+                        .await;
+                    return Err(err);
+                }
+            };
         let secret = match api_key.map(str::trim).filter(|s| !s.is_empty()) {
             Some(key) => key.to_string(),
             None => match secrets::get_provider_secret(&provider_id) {
@@ -867,36 +849,31 @@ impl AgentHub {
                 }
             },
         };
-        let base_url = match resolve_base_url(&provider_id, request.base_url.as_deref()) {
-            Ok(url) => url,
-            Err(err) => {
-                self.abort_setup_failure(&session_id, turn_id, &steer, &emit)
-                    .await;
-                return Err(err);
-            }
-        };
 
         let history = {
             let sessions = self.sessions.lock().await;
-            let Some(session) = sessions.get(&session_id) else {
+            let Some(agent) = main_slot(&sessions, &session_id) else {
                 drop(sessions);
                 self.abort_setup_failure(&session_id, turn_id, &steer, &emit)
                     .await;
                 return Err(AppError::InvalidArgument("会话不存在".into()));
             };
-            session.items.clone()
+            agent.items.clone()
         };
 
         let adapter = Arc::new(OpenAiChatAdapter::new(http.clone(), base_url, secret));
-        let mut config = AgentConfig::main_agent_for_mode(
+        let mut config = AgentConfig::main_agent(
             provider_id,
             model,
-            request.reasoning_enabled,
-            request.reasoning_effort.clone(),
+            request.model_params.reasoning_enabled,
+            request.model_params.reasoning_effort.clone(),
             request.mode,
             runtime.current_plan.is_some(),
         );
-        config.max_output_tokens = request.max_output_tokens.filter(|value| *value > 0);
+        config.max_output_tokens = request
+            .model_params
+            .max_output_tokens
+            .filter(|value| *value > 0);
         let events = EventSink::main(session_id.clone(), emit.clone());
         let run_plan = runtime.current_plan.clone();
         let result = runner::run(
@@ -947,22 +924,22 @@ impl AgentHub {
         let leftover = {
             let mut sessions = self.sessions.lock().await;
             let leftover = steer.lock().await.close_and_discard();
-            if let Some(session) = sessions.get_mut(&session_id) {
-                session.cancel = None;
-                session.active_turn = None;
-                session.starting = false;
-                session.runtime = None;
+            if let Some(agent) = main_slot_mut(&mut sessions, &session_id) {
+                agent.cancel = None;
+                agent.active_turn = None;
+                agent.starting = false;
+                agent.runtime = None;
                 match &result {
                     Ok(outcome) => {
-                        session.items = outcome.items.clone();
+                        agent.items = outcome.items.clone();
                         if outcome.cancelled {
-                            session.last_cancelled_turn = turn_id;
+                            agent.last_cancelled_turn = turn_id;
                         }
                     }
                     Err(failure) => {
-                        session.items = failure.items.clone();
+                        agent.items = failure.items.clone();
                         // 流失败、长度截断等循环错误与取消一样：迟到的运行中插话不能按空闲路径开新一轮
-                        session.failed_start_turn = turn_id;
+                        agent.failed_start_turn = turn_id;
                     }
                 }
             }
@@ -981,7 +958,7 @@ impl AgentHub {
             Err(failure) => {
                 emit(AgentEventDto::Error {
                     session_id,
-                    agent_id: super::config::MAIN_AGENT_ID.to_string(),
+                    agent_id: MAIN_AGENT_ID.to_string(),
                     parent_agent_id: None,
                     message: failure.error.to_string(),
                 });
@@ -1048,18 +1025,6 @@ fn redact_plan_history(
                 *output = placeholder.clone();
             }
         }
-    }
-}
-
-fn resolve_base_url(provider_id: &str, override_url: Option<&str>) -> AppResult<String> {
-    if let Some(url) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(url.trim_end_matches('/').to_string());
-    }
-    match provider_id {
-        "deepseek" => Ok(DEEPSEEK_DEFAULT_BASE_URL.to_string()),
-        _ => Err(AppError::InvalidArgument(format!(
-            "暂不支持供应商 {provider_id}"
-        ))),
     }
 }
 
@@ -1134,15 +1099,18 @@ mod tests {
             .start(
                 &Client::new(),
                 AgentStartRequestDto {
+                    mode: RunMode::Execute,
                     session_id: " ".into(),
                     turn_id: 1,
                     input: "hi".into(),
-                    provider_id: "deepseek".into(),
-                    model: "deepseek-flash".into(),
-                    base_url: None,
-                    reasoning_enabled: false,
-                    reasoning_effort: None,
-                    max_output_tokens: None,
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: None,
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
                     workspace_id: test_workspace_id(),
                 },
                 Some("sk-test"),
@@ -1221,6 +1189,37 @@ mod tests {
         hub.remove_workspace_plans("w-plan", target).await.unwrap();
         assert!(hub.get_plan("s-plan", &plan_id).await.is_err());
         assert!(!plans_dir.join("w-plan").exists());
+    }
+
+    #[tokio::test]
+    async fn removing_a_workspace_drops_its_registration_and_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = open_test_workspaces(dir.path());
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let added = workspaces.add(&project.to_string_lossy()).await.unwrap();
+        let plans_dir = dir.path().join("plans");
+        let hub = AgentHub::new();
+        let plan = hub
+            .prepare_turn_plan("s-remove", &added.id, RunMode::Plan, &plans_dir)
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        let plan_id = plan.record.lock().await.id.clone();
+
+        hub.remove_workspace(&workspaces, &added.id, &plans_dir)
+            .await
+            .unwrap();
+
+        assert!(workspaces
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .all(|workspace| workspace.id != added.id));
+        assert!(hub.get_plan("s-remove", &plan_id).await.is_err());
+        assert!(!plans_dir.join(&added.id).exists());
     }
 
     #[tokio::test]
@@ -1319,14 +1318,16 @@ mod tests {
                     session_id: "s-setup-plan".into(),
                     plan_id: plan_id.clone(),
                     turn_id: 1,
-                    provider_id: "unknown".into(),
-                    model: "deepseek-flash".into(),
-                    base_url: None,
-                    reasoning_enabled: false,
-                    reasoning_effort: None,
-                    max_output_tokens: None,
+                    model_params: AgentModelParamsDto {
+                        provider_id: "unknown".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: None,
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
                 },
-                Some("sk-test"),
+                None,
                 test_workspaces(),
                 Arc::new(|_| {}),
             )
@@ -1390,15 +1391,18 @@ mod tests {
         hub.start_with_mode(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s-plan-run".into(),
                 turn_id: 1,
                 input: "先整理方案".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             RunMode::Plan,
@@ -1655,12 +1659,14 @@ mod tests {
                     session_id: "s-missing-plan-body".into(),
                     plan_id,
                     turn_id: 1,
-                    provider_id: "deepseek".into(),
-                    model: "deepseek-flash".into(),
-                    base_url: Some("http://127.0.0.1:1".into()),
-                    reasoning_enabled: false,
-                    reasoning_effort: None,
-                    max_output_tokens: None,
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some("http://127.0.0.1:1".into()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
                 },
                 Some("sk-test"),
                 &workspaces,
@@ -1824,12 +1830,14 @@ mod tests {
                 session_id: "s-changed-files".into(),
                 plan_id,
                 turn_id: 3,
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
             },
             Some("sk-test"),
             &workspaces,
@@ -1898,12 +1906,14 @@ mod tests {
                 session_id: "s-failed-plan".into(),
                 plan_id: plan_id.clone(),
                 turn_id: 1,
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
             },
             Some("sk-test"),
             &workspaces,
@@ -1996,12 +2006,14 @@ mod tests {
                 session_id: "s-ignore-external".into(),
                 plan_id: plan_id.clone(),
                 turn_id: 1,
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
             },
             Some("sk-test"),
             &workspaces,
@@ -2215,12 +2227,14 @@ mod tests {
                 session_id: "s-execute-plan".into(),
                 plan_id: plan_id.clone(),
                 turn_id: 1,
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
             },
             Some("sk-test"),
             &workspaces,
@@ -2281,7 +2295,7 @@ mod tests {
         )));
 
         let sessions = hub.sessions.lock().await;
-        let items = &sessions["s-execute-plan"].items;
+        let items = &main_slot(&sessions, "s-execute-plan").unwrap().items;
         assert!(!items.iter().any(|item| matches!(
             item,
             crate::services::llm::Item::ToolResult { output, .. }
@@ -2367,15 +2381,18 @@ mod tests {
         hub.start_with_mode(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s-update-plan".into(),
                 turn_id: 1,
                 input: "增加教育背景，暂不执行".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id,
             },
             RunMode::Execute,
@@ -2474,15 +2491,18 @@ mod tests {
         hub.start_with_mode(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s-execute-message".into(),
                 turn_id: 1,
                 input: "按计划执行".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id,
             },
             RunMode::Execute,
@@ -2552,12 +2572,14 @@ mod tests {
                 session_id: "s-execute-idle".into(),
                 plan_id: plan_id.clone(),
                 turn_id: 1,
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
             },
             Some("sk-test"),
             &workspaces,
@@ -2623,12 +2645,14 @@ mod tests {
                 session_id: "s-execute-start-only".into(),
                 plan_id: plan_id.clone(),
                 turn_id: 1,
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
             },
             Some("sk-test"),
             &workspaces,
@@ -2711,15 +2735,18 @@ mod tests {
         hub.start_with_mode(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s-ordinary-write".into(),
                 turn_id: 1,
                 input: "把 note.txt 改一下".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id,
             },
             RunMode::Execute,
@@ -2757,15 +2784,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 1,
                 input: "在吗".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -2793,31 +2823,28 @@ mod tests {
         let hub = AgentHub::new();
         {
             let mut sessions = hub.sessions.lock().await;
-            sessions.insert(
-                "s1".into(),
-                Session {
-                    cancel: Some(CancellationToken::new()),
-                    active_turn: Some(1),
-                    last_turn: 1,
-                    last_cancelled_turn: 0,
-                    ..empty_session()
-                },
-            );
+            let agent = ensure_main_slot(&mut sessions, "s1");
+            agent.cancel = Some(CancellationToken::new());
+            agent.active_turn = Some(1);
+            agent.last_turn = 1;
         }
 
         let err = hub
             .start(
                 &Client::new(),
                 AgentStartRequestDto {
+                    mode: RunMode::Execute,
                     session_id: s1_id(),
                     turn_id: 1,
                     input: "hi".into(),
-                    provider_id: "deepseek".into(),
-                    model: "deepseek-flash".into(),
-                    base_url: Some("http://127.0.0.1:1".into()),
-                    reasoning_enabled: false,
-                    reasoning_effort: None,
-                    max_output_tokens: None,
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some("http://127.0.0.1:1".into()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
                     workspace_id: test_workspace_id(),
                 },
                 Some("sk-test"),
@@ -2851,15 +2878,18 @@ mod tests {
             .start(
                 &Client::new(),
                 AgentStartRequestDto {
+                    mode: RunMode::Execute,
                     session_id: "s1".into(),
                     turn_id: 1,
                     input: "hi".into(),
-                    provider_id: "deepseek".into(),
-                    model: "deepseek-flash".into(),
-                    base_url: Some("http://127.0.0.1:1".into()),
-                    reasoning_enabled: false,
-                    reasoning_effort: None,
-                    max_output_tokens: None,
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some("http://127.0.0.1:1".into()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
                     workspace_id,
                 },
                 Some("sk-test"),
@@ -2891,15 +2921,18 @@ mod tests {
             .start(
                 &Client::new(),
                 AgentStartRequestDto {
+                    mode: RunMode::Execute,
                     session_id: "s1".into(),
                     turn_id: 1,
                     input: "hi".into(),
-                    provider_id: "unknown".into(),
-                    model: "deepseek-flash".into(),
-                    base_url: None,
-                    reasoning_enabled: false,
-                    reasoning_effort: None,
-                    max_output_tokens: None,
+                    model_params: AgentModelParamsDto {
+                        provider_id: "unknown".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: None,
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
                     workspace_id: test_workspace_id(),
                 },
                 Some("sk-test"),
@@ -2924,15 +2957,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 1,
                 input: "再试".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -2968,15 +3004,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 1,
                 input: "先问一句".into(),
-                provider_id: "unknown".into(),
-                model: "deepseek-flash".into(),
-                base_url: None,
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "unknown".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: None,
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -3000,15 +3039,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 1,
                 input: "再试".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -3036,15 +3078,18 @@ mod tests {
             .start_with_mode(
                 &Client::new(),
                 AgentStartRequestDto {
+                    mode: RunMode::Execute,
                     session_id: "s-plan-failed".into(),
                     turn_id: 1,
                     input: "先记住这句".into(),
-                    provider_id: "deepseek".into(),
-                    model: "deepseek-flash".into(),
-                    base_url: None,
-                    reasoning_enabled: false,
-                    reasoning_effort: None,
-                    max_output_tokens: None,
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: None,
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
                     workspace_id: workspace_id.clone(),
                 },
                 RunMode::Plan,
@@ -3071,15 +3116,18 @@ mod tests {
         hub.start_with_mode(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s-plan-failed".into(),
                 turn_id: 1,
                 input: "再试".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id,
             },
             RunMode::Plan,
@@ -3125,15 +3173,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 1,
                 input: "在吗".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -3146,15 +3197,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 1,
                 input: "继续".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -3203,15 +3257,18 @@ mod tests {
             .start(
                 &Client::new(),
                 AgentStartRequestDto {
+                    mode: RunMode::Execute,
                     session_id: "s1".into(),
                     turn_id: 1,
                     input: "写长文".into(),
-                    provider_id: "deepseek".into(),
-                    model: "deepseek-flash".into(),
-                    base_url: Some(server.uri()),
-                    reasoning_enabled: false,
-                    reasoning_effort: None,
-                    max_output_tokens: None,
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some(server.uri()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
                     workspace_id: test_workspace_id(),
                 },
                 Some("sk-test"),
@@ -3231,15 +3288,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 1,
                 input: "接着写".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -3286,15 +3346,18 @@ mod tests {
             .start(
                 &Client::new(),
                 AgentStartRequestDto {
+                    mode: RunMode::Execute,
                     session_id: "s1".into(),
                     turn_id: 1,
                     input: "在吗".into(),
-                    provider_id: "deepseek".into(),
-                    model: "deepseek-flash".into(),
-                    base_url: Some(server.uri()),
-                    reasoning_enabled: false,
-                    reasoning_effort: None,
-                    max_output_tokens: Some(4096),
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some(server.uri()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: Some(4096),
+                    },
                     workspace_id: test_workspace_id(),
                 },
                 Some("sk-test"),
@@ -3308,15 +3371,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 1,
                 input: "继续".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: Some(4096),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: Some(4096),
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -3358,15 +3424,18 @@ mod tests {
                 .start(
                     &Client::new(),
                     AgentStartRequestDto {
+                        mode: RunMode::Execute,
                         session_id: "s1".into(),
                         turn_id: 1,
                         input: "在吗".into(),
-                        provider_id: "deepseek".into(),
-                        model: "deepseek-flash".into(),
-                        base_url: Some(server.uri()),
-                        reasoning_enabled: false,
-                        reasoning_effort: None,
-                        max_output_tokens: None,
+                        model_params: AgentModelParamsDto {
+                            provider_id: "deepseek".into(),
+                            model: "deepseek-flash".into(),
+                            base_url: Some(server.uri()),
+                            reasoning_enabled: false,
+                            reasoning_effort: None,
+                            max_output_tokens: None,
+                        },
                         workspace_id: test_workspace_id(),
                     },
                     Some("sk-test"),
@@ -3408,15 +3477,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 1,
                 input: "在吗".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -3454,15 +3526,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 1,
                 input: "先问".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -3479,15 +3554,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "s1".into(),
                 turn_id: 2,
                 input: "再问".into(),
-                provider_id: "deepseek".into(),
-                model: "deepseek-flash".into(),
-                base_url: Some(server.uri()),
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -3527,17 +3605,35 @@ mod tests {
         format!("data: {chunk}\n\ndata: [DONE]\n\n")
     }
 
+    impl AgentHub {
+        async fn start_with_mode(
+            &self,
+            http: &Client,
+            mut request: AgentStartRequestDto,
+            mode: RunMode,
+            api_key: Option<&str>,
+            workspaces: &WorkspaceService,
+            emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
+        ) -> AppResult<()> {
+            request.mode = mode;
+            self.start(http, request, api_key, workspaces, emit).await
+        }
+    }
+
     fn start_request(session: &str, turn: u32, input: &str, base: &str) -> AgentStartRequestDto {
         AgentStartRequestDto {
+            mode: RunMode::Execute,
             session_id: session.into(),
             turn_id: turn,
             input: input.into(),
-            provider_id: "deepseek".into(),
-            model: "deepseek-flash".into(),
-            base_url: Some(base.into()),
-            reasoning_enabled: false,
-            reasoning_effort: None,
-            max_output_tokens: None,
+            model_params: AgentModelParamsDto {
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                base_url: Some(base.into()),
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: None,
+            },
             workspace_id: test_workspace_id(),
         }
     }
@@ -3550,16 +3646,19 @@ mod tests {
         base: &str,
     ) -> AgentSteerRequestDto {
         AgentSteerRequestDto {
+            mode: RunMode::Execute,
             session_id: session.into(),
             steer_id: id.into(),
             turn_id: turn,
             input: input.into(),
-            provider_id: "deepseek".into(),
-            model: "deepseek-flash".into(),
-            base_url: Some(base.into()),
-            reasoning_enabled: false,
-            reasoning_effort: None,
-            max_output_tokens: None,
+            model_params: AgentModelParamsDto {
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                base_url: Some(base.into()),
+                reasoning_enabled: false,
+                reasoning_effort: None,
+                max_output_tokens: None,
+            },
             workspace_id: test_workspace_id(),
             expect_running: true,
         }
@@ -3864,7 +3963,7 @@ mod tests {
             .iter()
             .any(|event| matches!(event, AgentEventDto::LimitReached { .. })));
         let sessions = hub.sessions.lock().await;
-        let items = &sessions.get("limit").unwrap().items;
+        let items = &main_slot(&sessions, "limit").unwrap().items;
         let calls = items
             .iter()
             .filter(|item| matches!(item, Item::ToolCall { .. }))
@@ -4055,7 +4154,7 @@ mod tests {
         }
 
         let sessions = hub.sessions.lock().await;
-        assert_eq!(sessions.get("steer-cancel").unwrap().last_turn, 2);
+        assert_eq!(main_slot(&sessions, "steer-cancel").unwrap().last_turn, 2);
     }
 
     #[tokio::test]
@@ -4331,7 +4430,7 @@ mod tests {
         assert!(last.contains("第三问"));
         assert!(!last.contains("不要带入"));
         let sessions = hub.sessions.lock().await;
-        assert_eq!(sessions.get("stale-steer").unwrap().last_turn, 3);
+        assert_eq!(main_slot(&sessions, "stale-steer").unwrap().last_turn, 3);
     }
 
     #[tokio::test]
@@ -4481,9 +4580,8 @@ mod tests {
             AgentEventDto::SteerDiscarded { steer_ids, .. } if steer_ids.contains(&"st-late".to_string())
         )));
         let sessions = hub.sessions.lock().await;
-        assert!(sessions
-            .get("fail-before")
-            .is_some_and(|session| session.pending_steers.is_empty()));
+        assert!(main_slot(&sessions, "fail-before")
+            .is_some_and(|agent| agent.pending_steers.is_empty()));
     }
 
     #[tokio::test]
@@ -4492,15 +4590,18 @@ mod tests {
         hub.start(
             &Client::new(),
             AgentStartRequestDto {
+                mode: RunMode::Execute,
                 session_id: "fail-after".into(),
                 turn_id: 1,
                 input: "问".into(),
-                provider_id: "unknown".into(),
-                model: "deepseek-flash".into(),
-                base_url: None,
-                reasoning_enabled: false,
-                reasoning_effort: None,
-                max_output_tokens: None,
+                model_params: AgentModelParamsDto {
+                    provider_id: "unknown".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: None,
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
                 workspace_id: test_workspace_id(),
             },
             Some("sk-test"),
@@ -4540,8 +4641,13 @@ mod tests {
             AgentEventDto::SteerDiscarded { steer_ids, .. } if steer_ids.contains(&"st-late".to_string())
         )));
         let sessions = hub.sessions.lock().await;
-        assert_eq!(sessions.get("fail-after").unwrap().last_turn, 1);
-        assert_eq!(sessions.get("fail-after").unwrap().failed_start_turn, 1);
+        assert_eq!(main_slot(&sessions, "fail-after").unwrap().last_turn, 1);
+        assert_eq!(
+            main_slot(&sessions, "fail-after")
+                .unwrap()
+                .failed_start_turn,
+            1
+        );
     }
 
     #[tokio::test]
@@ -4589,8 +4695,11 @@ mod tests {
             AgentEventDto::SteerDiscarded { steer_ids, .. } if steer_ids.contains(&"st-late".to_string())
         )));
         let sessions = hub.sessions.lock().await;
-        assert_eq!(sessions.get("fail-loop").unwrap().last_turn, 1);
-        assert_eq!(sessions.get("fail-loop").unwrap().failed_start_turn, 1);
+        assert_eq!(main_slot(&sessions, "fail-loop").unwrap().last_turn, 1);
+        assert_eq!(
+            main_slot(&sessions, "fail-loop").unwrap().failed_start_turn,
+            1
+        );
     }
 
     #[tokio::test]
@@ -4642,10 +4751,7 @@ mod tests {
         let hub = Arc::new(AgentHub::new());
         let queue = {
             let mut sessions = hub.sessions.lock().await;
-            let session = sessions
-                .entry("fail-order".into())
-                .or_insert_with(empty_session);
-            session.steer.clone()
+            ensure_main_slot(&mut sessions, "fail-order").steer.clone()
         };
 
         // 先卡住队列，等启动停在 open；再让接手任务排进等待队列，打开后由它握住，失败收尾便停在关队列
@@ -4656,15 +4762,18 @@ mod tests {
                 .start(
                     &Client::new(),
                     AgentStartRequestDto {
+                        mode: RunMode::Execute,
                         session_id: "fail-order".into(),
                         turn_id: 1,
                         input: "hi".into(),
-                        provider_id: "unknown".into(),
-                        model: "deepseek-flash".into(),
-                        base_url: None,
-                        reasoning_enabled: false,
-                        reasoning_effort: None,
-                        max_output_tokens: None,
+                        model_params: AgentModelParamsDto {
+                            provider_id: "unknown".into(),
+                            model: "deepseek-flash".into(),
+                            base_url: None,
+                            reasoning_enabled: false,
+                            reasoning_effort: None,
+                            max_output_tokens: None,
+                        },
                         workspace_id: test_workspace_id(),
                     },
                     Some("sk-test"),
@@ -4720,9 +4829,7 @@ mod tests {
         drop(held);
         assert!(start.await.unwrap().is_err());
         let sessions = hub.sessions.lock().await;
-        assert!(sessions
-            .get("fail-order")
-            .is_some_and(|session| session.cancel.is_none()));
+        assert!(main_slot(&sessions, "fail-order").is_some_and(|agent| agent.cancel.is_none()));
     }
 
     #[tokio::test]
@@ -4758,7 +4865,7 @@ mod tests {
 
         let queue = {
             let sessions = hub.sessions.lock().await;
-            sessions.get("deadlock").unwrap().steer.clone()
+            main_slot(&sessions, "deadlock").unwrap().steer.clone()
         };
         let held = queue.lock_owned().await;
         let steer_hub = hub.clone();

@@ -1,4 +1,3 @@
-import { getProviderCatalogItem } from '@/constants/provider-catalog';
 import type { ProviderEntry, ProviderModel, ReasoningTier } from '@/types/provider';
 import { DEFAULT_MODEL_ID, DEFAULT_PROVIDER_ID } from './constants';
 import type {
@@ -116,10 +115,6 @@ export function resolveChatReasoning(
     reasoningEnabled: true,
     reasoningEffort: selected.apiValue,
   };
-}
-
-export function resolveProviderBaseUrl(providerId: string): string | null {
-  return getProviderCatalogItem(providerId)?.baseUrl ?? null;
 }
 
 export function createChatId(): string {

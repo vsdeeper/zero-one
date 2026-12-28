@@ -1,6 +1,19 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// 前端可见的内置供应商目录项；请求地址只在后端解析，不下发
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(
+    export,
+    export_to = "../../src/lib/api/bindings/ProviderCatalogItemDto.ts"
+)]
+pub struct ProviderCatalogItemDto {
+    pub id: String,
+    pub label: String,
+    pub supports_list_models: bool,
+}
+
 /// 列模型请求：默认从凭据库取密钥；表单未保存时可传临时 apiKey
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -10,9 +23,6 @@ use ts_rs::TS;
 )]
 pub struct ListProviderModelsRequestDto {
     pub provider_id: String,
-    /// 可选覆盖目录默认 baseUrl
-    #[serde(default)]
-    pub base_url: Option<String>,
     /// 表单内未保存的临时密钥；有值时优先于凭据库
     #[serde(default)]
     pub api_key: Option<String>,
@@ -62,7 +72,6 @@ mod tests {
         // 触发 ts-rs 写出绑定
         let _ = ListProviderModelsRequestDto {
             provider_id: "deepseek".into(),
-            base_url: None,
             api_key: None,
         };
         let _ = ListedProviderModelDto {
@@ -75,5 +84,10 @@ mod tests {
             effort_default_level: None,
         };
         let _ = ListProviderModelsResultDto { models: vec![] };
+        let _ = ProviderCatalogItemDto {
+            id: "deepseek".into(),
+            label: "DeepSeek API".into(),
+            supports_list_models: true,
+        };
     }
 }

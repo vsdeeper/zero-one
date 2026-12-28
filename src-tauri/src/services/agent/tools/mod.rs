@@ -26,7 +26,7 @@ use crate::services::agent::events::EventSink;
 use crate::services::agent::plan::SharedPlan;
 use crate::services::llm::ToolDefinition;
 
-pub use sandbox::{resolve_for_read, resolve_in_workspace, FileTarget};
+pub use sandbox::{resolve_for_read, resolve_for_write, resolve_in_workspace, FileTarget};
 
 /// 一次顶层轮次里是否尝试过计划任务、是否已真正执行工作区写入。
 #[derive(Debug, Default)]
@@ -92,59 +92,6 @@ pub fn changed_files_notice(changed: &[ChangedFile], root: &Path) -> String {
         }
     }
     text
-}
-
-/// 所有主 agent 都提供的基础只读工具，顺序也是请求中的固定顺序。
-pub const READONLY_TOOL_NAMES: [&str; 4] = ["read_file", "list_dir", "glob", "grep"];
-/// 计划刷新阶段必须先重新读取并提交计划，因此暂时隐藏写工具。
-pub const REFRESH_HIDDEN_TOOLS: [&str; 2] = ["write_file", "edit_file"];
-
-/// 计划模式仍用通用写工具维护计划文件，但其他目标在广播工具事件前直接拒绝。
-pub async fn plan_write_precheck(
-    ctx: &ToolContext,
-    name: &str,
-    arguments: &str,
-) -> Option<ToolOutput> {
-    if ctx.mode != RunMode::Plan || !matches!(name, "write_file" | "edit_file") {
-        return None;
-    }
-    let Ok(Value::Object(args)) = serde_json::from_str::<Value>(arguments) else {
-        return None;
-    };
-    let path = args.get("path")?.as_str()?;
-    match sandbox::resolve_for_write(ctx, path).await {
-        Ok((_, sandbox::FileTarget::Plan)) => None,
-        Ok((_, sandbox::FileTarget::Workspace)) => {
-            Some(ToolOutput::error("计划模式只能修改当前计划文件"))
-        }
-        Err(message) => Some(ToolOutput::error(message)),
-    }
-}
-
-/// 按运行模式、是否存在当前计划及刷新阶段计算本轮允许的工具名单。
-pub fn agent_tool_names(
-    mode: RunMode,
-    has_plan: bool,
-    refresh_required: bool,
-) -> Vec<&'static str> {
-    let mut names = READONLY_TOOL_NAMES.to_vec();
-    match mode {
-        RunMode::Ask => {}
-        RunMode::Plan if has_plan => {
-            names.extend(["edit_file", "write_file", "submit_plan", "discard_plan"])
-        }
-        RunMode::Plan => {}
-        RunMode::Execute => {
-            names.extend(["edit_file", "write_file"]);
-            if has_plan {
-                names.extend(["submit_plan", "discard_plan", "start_plan"]);
-            }
-        }
-    }
-    if refresh_required {
-        names.retain(|name| !REFRESH_HIDDEN_TOOLS.contains(name));
-    }
-    names
 }
 
 /// 工具访问级别，供权限策略和子 agent 取子集
@@ -456,12 +403,13 @@ impl ToolSet {
             .all(|tool| tool.access() == Access::ReadOnly)
     }
 
-    pub fn without(&self, names: &[&str]) -> Self {
+    /// 按工具名筛选，保持原顺序
+    pub fn filter(&self, keep: impl Fn(&str) -> bool) -> Self {
         Self {
             tools: self
                 .tools
                 .iter()
-                .filter(|tool| !names.contains(&tool.name()))
+                .filter(|tool| keep(tool.name()))
                 .cloned()
                 .collect(),
         }
@@ -535,64 +483,6 @@ mod tests {
             .map(|tool| tool.name)
             .collect();
         assert_eq!(names, vec!["read_file", "grep"]);
-    }
-
-    #[test]
-    fn mode_tool_names_follow_mode_plan_and_refresh_restrictions() {
-        assert_eq!(
-            agent_tool_names(RunMode::Ask, true, false),
-            vec!["read_file", "list_dir", "glob", "grep"]
-        );
-        assert_eq!(
-            agent_tool_names(RunMode::Plan, true, false),
-            vec![
-                "read_file",
-                "list_dir",
-                "glob",
-                "grep",
-                "edit_file",
-                "write_file",
-                "submit_plan",
-                "discard_plan"
-            ]
-        );
-        assert_eq!(
-            agent_tool_names(RunMode::Execute, false, false),
-            vec![
-                "read_file",
-                "list_dir",
-                "glob",
-                "grep",
-                "edit_file",
-                "write_file"
-            ]
-        );
-        assert_eq!(
-            agent_tool_names(RunMode::Execute, true, false),
-            vec![
-                "read_file",
-                "list_dir",
-                "glob",
-                "grep",
-                "edit_file",
-                "write_file",
-                "submit_plan",
-                "discard_plan",
-                "start_plan"
-            ]
-        );
-        assert_eq!(
-            agent_tool_names(RunMode::Execute, true, true),
-            vec![
-                "read_file",
-                "list_dir",
-                "glob",
-                "grep",
-                "submit_plan",
-                "discard_plan",
-                "start_plan"
-            ]
-        );
     }
 
     fn context(root: &std::path::Path) -> ToolContext {

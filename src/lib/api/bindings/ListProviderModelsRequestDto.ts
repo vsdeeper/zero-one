@@ -5,10 +5,6 @@
  */
 export type ListProviderModelsRequestDto = { providerId: string, 
 /**
- * 可选覆盖目录默认 baseUrl
- */
-baseUrl: string | null, 
-/**
  * 表单内未保存的临时密钥；有值时优先于凭据库
  */
 apiKey: string | null, };

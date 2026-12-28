@@ -3,11 +3,52 @@
 use reqwest::Client;
 use serde::Deserialize;
 
-use crate::dto::providers::{ListProviderModelsResultDto, ListedProviderModelDto};
+use crate::dto::providers::{
+    ListProviderModelsResultDto, ListedProviderModelDto, ProviderCatalogItemDto,
+};
 use crate::error::{AppError, AppResult};
 use crate::services::secrets;
 
-const DEEPSEEK_DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
+/// 内置供应商：默认请求地址与能力的唯一来源，前端目录由此生成
+struct ProviderSpec {
+    id: &'static str,
+    label: &'static str,
+    default_base_url: &'static str,
+    supports_list_models: bool,
+}
+
+const PROVIDERS: &[ProviderSpec] = &[ProviderSpec {
+    id: "deepseek",
+    label: "DeepSeek API",
+    default_base_url: "https://api.deepseek.com",
+    supports_list_models: true,
+}];
+
+fn find_provider(id: &str) -> Option<&'static ProviderSpec> {
+    PROVIDERS.iter().find(|provider| provider.id == id)
+}
+
+/// 前端展示用的供应商目录，不含请求地址
+pub fn catalog_items() -> Vec<ProviderCatalogItemDto> {
+    PROVIDERS
+        .iter()
+        .map(|provider| ProviderCatalogItemDto {
+            id: provider.id.to_string(),
+            label: provider.label.to_string(),
+            supports_list_models: provider.supports_list_models,
+        })
+        .collect()
+}
+
+/// 解析供应商请求地址：显式给出时用它（目前只有测试指向本地 mock），否则取目录默认地址
+pub fn resolve_base_url(provider_id: &str, override_url: Option<&str>) -> AppResult<String> {
+    if let Some(url) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(url.trim_end_matches('/').to_string());
+    }
+    find_provider(provider_id)
+        .map(|provider| provider.default_base_url.to_string())
+        .ok_or_else(|| AppError::InvalidArgument(format!("暂不支持供应商 {provider_id}")))
+}
 
 #[derive(Debug, Deserialize)]
 struct UpstreamModelsResponse {
@@ -36,18 +77,6 @@ struct UpstreamEffort {
     default_level: Option<String>,
 }
 
-fn resolve_base_url(provider_id: &str, override_url: Option<&str>) -> AppResult<String> {
-    if let Some(url) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(url.trim_end_matches('/').to_string());
-    }
-    match provider_id {
-        "deepseek" => Ok(DEEPSEEK_DEFAULT_BASE_URL.to_string()),
-        _ => Err(AppError::InvalidArgument(format!(
-            "暂不支持列出供应商 {provider_id} 的模型"
-        ))),
-    }
-}
-
 /// 请求供应商 `/models`：优先用临时 api_key，否则读凭据库
 pub async fn list_provider_models(
     http: &Client,
@@ -59,7 +88,7 @@ pub async fn list_provider_models(
     if id.is_empty() {
         return Err(AppError::InvalidArgument("供应商 id 不能为空".into()));
     }
-    if id != "deepseek" {
+    if !find_provider(id).is_some_and(|provider| provider.supports_list_models) {
         return Err(AppError::InvalidArgument(format!(
             "暂不支持列出供应商 {id} 的模型"
         )));
@@ -125,7 +154,26 @@ mod tests {
     #[test]
     fn blank_base_url_falls_back_to_default() {
         let url = resolve_base_url("deepseek", Some("   ")).unwrap();
-        assert_eq!(url, DEEPSEEK_DEFAULT_BASE_URL);
+        assert_eq!(url, "https://api.deepseek.com");
+        let url = resolve_base_url("deepseek", None).unwrap();
+        assert_eq!(url, "https://api.deepseek.com");
+    }
+
+    #[test]
+    fn unknown_provider_without_override_is_rejected() {
+        let err = resolve_base_url("openai", None).unwrap_err();
+        assert!(matches!(err, AppError::InvalidArgument(ref msg) if msg.contains("openai")));
+    }
+
+    /// 供应商目录以 Rust 为唯一来源：随 cargo test 生成到前端，CI 校验无漂移
+    #[test]
+    fn export_provider_catalog() {
+        let json = serde_json::to_string(&catalog_items()).unwrap();
+        let body = format!(
+            "import type {{ ProviderCatalogItemDto }} from '@/lib/api/bindings/ProviderCatalogItemDto';\n\n\
+             export const PROVIDER_CATALOG: ProviderCatalogItemDto[] = {json};\n"
+        );
+        crate::codegen::write_generated_constants("providerCatalog.ts", &body);
     }
 
     #[test]

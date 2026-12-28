@@ -16,12 +16,10 @@ use super::context::{
     MODE_CONTEXT_PREFIX, PLAN_CONTEXT_PREFIX, WORKSPACE_CONTEXT_PREFIX,
 };
 use super::events::EventSink;
+use super::permission::{self, Decision, RunState};
 use super::plan;
 pub use super::steer::{SteerEntry, SteerQueue, SteerSource};
-use super::tools::{
-    plan_write_precheck, PlanContext, PlanTurnState, ReadState, ToolContext, ToolOutput, ToolSet,
-    REFRESH_HIDDEN_TOOLS,
-};
+use super::tools::{PlanContext, PlanTurnState, ReadState, ToolContext, ToolOutput, ToolSet};
 use crate::dto::agent::{PlanStatus, RunMode};
 use crate::error::AppError;
 use crate::services::llm::{Item, ModelAdapter, ModelRequest, StopReason, StreamEvent};
@@ -172,10 +170,10 @@ pub async fn run(
         if !pending.is_empty() {
             push_steer(&mut items, pending, &events);
         }
-        let refresh_required =
+        let turn_state =
             prepare_turn_context(&mut items, &config, &tool_context, first_model_request).await;
         first_model_request = false;
-        let tool_set = turn_tool_set(&config, refresh_required, &tool_context).await;
+        let tool_set = turn_tool_set(&config, turn_state);
         let definitions = tool_set.definitions();
 
         let request = ModelRequest {
@@ -539,13 +537,8 @@ pub async fn run(
     })
 }
 
-/// 按变化频率补齐当前运行上下文，并返回本轮是否处于计划刷新阶段。
-async fn prepare_turn_context(
-    items: &mut Vec<Item>,
-    config: &AgentConfig,
-    ctx: &ToolContext,
-    before_latest_user: bool,
-) -> bool {
+/// 从当前计划记录推导本轮放行状态；已完成、已撤销的计划按没有计划处理。
+async fn run_state(mode: RunMode, ctx: &ToolContext) -> RunState {
     let (plan_active, refresh_required) = match &ctx.current_plan {
         Some(plan) => {
             let record = plan.record.lock().await;
@@ -554,6 +547,26 @@ async fn prepare_turn_context(
         }
         None => (false, false),
     };
+    RunState {
+        mode,
+        plan_active,
+        refresh_required,
+    }
+}
+
+/// 按变化频率补齐当前运行上下文，并返回本轮放行状态。
+async fn prepare_turn_context(
+    items: &mut Vec<Item>,
+    config: &AgentConfig,
+    ctx: &ToolContext,
+    before_latest_user: bool,
+) -> RunState {
+    let state = run_state(config.mode, ctx).await;
+    let RunState {
+        plan_active,
+        refresh_required,
+        ..
+    } = state;
     let external_plan_updated = if !plan_active || refresh_required {
         false
     } else if let Some(plan) = &ctx.current_plan {
@@ -592,28 +605,14 @@ async fn prepare_turn_context(
     if before_latest_user {
         insert_context_block(items, &build_current_mode(config.mode), true);
     }
-    refresh_required
+    state
 }
 
-/// 本轮允许执行的工具集：计划刷新阶段先隐藏写工具，校验和执行共用这份列表。
-async fn turn_tool_set(config: &AgentConfig, refresh_required: bool, ctx: &ToolContext) -> ToolSet {
-    let plan_discarded = match &ctx.current_plan {
-        Some(plan) => plan.record.lock().await.status == PlanStatus::Discarded,
-        None => false,
-    };
-    if plan_discarded {
-        let mut tools = config
-            .tool_set
-            .without(&["submit_plan", "discard_plan", "start_plan"]);
-        if config.mode == RunMode::Plan {
-            tools = tools.without(&REFRESH_HIDDEN_TOOLS);
-        }
-        return tools;
-    }
-    if refresh_required {
-        return config.tool_set.without(&REFRESH_HIDDEN_TOOLS);
-    }
-    config.tool_set.clone()
+/// 本轮允许执行的工具集：从配置的工具集中去掉当前状态不放行的工具，校验和执行共用这份列表。
+fn turn_tool_set(config: &AgentConfig, state: RunState) -> ToolSet {
+    config
+        .tool_set
+        .filter(|name| permission::tool_allowed(state, name))
 }
 
 /// 工具尚未开始时队列里已有插话，则本批不执行
@@ -621,83 +620,87 @@ async fn skip_tools_for_steer(steer: &SteerQueue) -> bool {
     !steer.lock().await.is_empty()
 }
 
-/// 同一批只读工具并发执行，结果按调用顺序返回。
-/// 模型返回本轮未提供的工具时，只把错误作为工具结果交回模型，不在界面展示成已尝试的工具调用。
+/// 先按调用顺序逐个做放行判断，再执行放行的调用；同一批只读工具并发执行，结果按调用顺序返回。
+/// 被拒绝的调用只把错误作为工具结果交回模型，不在界面展示成已尝试的工具调用。
 async fn execute_batch(
     ctx: &ToolContext,
     tool_set: &ToolSet,
     tool_calls: &[Item],
     events: &EventSink,
 ) -> Vec<ToolOutput> {
-    let all_readonly = tool_calls.iter().all(|call| {
-        let Item::ToolCall { name, .. } = call else {
-            return true;
-        };
+    let calls: Vec<(&String, &String, &String)> = tool_calls
+        .iter()
+        .filter_map(|call| match call {
+            Item::ToolCall {
+                id,
+                name,
+                arguments,
+            } => Some((id, name, arguments)),
+            _ => None,
+        })
+        .collect();
+    let all_readonly = calls.iter().all(|(_, name, _)| {
         tool_set
             .get(name)
             .is_some_and(|tool| tool.access() == super::tools::Access::ReadOnly)
     });
-    if !all_readonly {
-        let mut outputs = Vec::with_capacity(tool_calls.len());
-        for call in tool_calls {
-            let Item::ToolCall {
-                id,
-                name,
-                arguments,
-            } = call
-            else {
-                continue;
-            };
-            if tool_set.get(name).is_none() {
-                outputs.push(ToolOutput::error(format!(
-                    "本轮不提供工具 {name}，请只使用当前可用工具"
-                )));
-                continue;
-            }
-            if let Some(output) = plan_write_precheck(ctx, name, arguments).await {
-                outputs.push(output);
-                continue;
-            }
-            events.tool_started(
-                id.clone(),
-                name.clone(),
-                arguments.clone(),
-                ctx.workspace_root.to_string_lossy().into_owned(),
-            );
-            let output = tool_set.execute(ctx, name, arguments).await;
-            events.tool_finished(id.clone(), output.output.clone(), output.is_error);
-            outputs.push(output);
-        }
-        return outputs;
+    let mut outputs: Vec<Option<ToolOutput>> = Vec::with_capacity(calls.len());
+    for (_, name, arguments) in &calls {
+        outputs.push(
+            match permission::check_call(ctx, tool_set, name, arguments).await {
+                Decision::Allow => None,
+                Decision::Deny(message) => Some(ToolOutput::error(message)),
+            },
+        );
     }
-    let mut tasks = Vec::new();
-    for call in tool_calls {
-        if let Item::ToolCall {
-            id,
-            name,
-            arguments,
-        } = call
-        {
-            events.tool_started(
-                id.clone(),
-                name.clone(),
-                arguments.clone(),
-                ctx.workspace_root.to_string_lossy().into_owned(),
-            );
+
+    let start = |id: &String, name: &String, arguments: &String| {
+        events.tool_started(
+            id.clone(),
+            name.clone(),
+            arguments.clone(),
+            ctx.workspace_root.to_string_lossy().into_owned(),
+        );
+    };
+    if all_readonly {
+        let mut indices = Vec::new();
+        let mut tasks = Vec::new();
+        for (index, (id, name, arguments)) in calls.iter().enumerate() {
+            if outputs[index].is_some() {
+                continue;
+            }
+            start(id, name, arguments);
             let tools = (*tool_set).clone();
             let ctx = ctx.clone();
-            let name = name.clone();
-            let arguments = arguments.clone();
-            let id = id.clone();
+            let name = (*name).clone();
+            let arguments = (*arguments).clone();
+            let id = (*id).clone();
             let events = events.clone();
+            indices.push(index);
             tasks.push(async move {
                 let output = tools.execute(&ctx, &name, &arguments).await;
                 events.tool_finished(id, output.output.clone(), output.is_error);
                 output
             });
         }
+        for (index, output) in indices.into_iter().zip(join_all(tasks).await) {
+            outputs[index] = Some(output);
+        }
+    } else {
+        for (index, (id, name, arguments)) in calls.iter().enumerate() {
+            if outputs[index].is_some() {
+                continue;
+            }
+            start(id, name, arguments);
+            let output = tool_set.execute(ctx, name, arguments).await;
+            events.tool_finished((*id).clone(), output.output.clone(), output.is_error);
+            outputs[index] = Some(output);
+        }
     }
-    join_all(tasks).await
+    outputs
+        .into_iter()
+        .map(|output| output.expect("每个调用都已放行执行或被拒绝"))
+        .collect()
 }
 
 /// 基础提示固定放在首位，后续运行上下文只追加，保证历史前缀可复用。
@@ -952,7 +955,7 @@ mod tests {
             plan_turn: Arc::new(PlanTurnState::default()),
             events: None,
         };
-        let config = AgentConfig::main_agent_for_mode(
+        let config = AgentConfig::main_agent(
             "deepseek",
             "deepseek-flash",
             false,
@@ -961,8 +964,7 @@ mod tests {
             true,
         );
 
-        let names: Vec<_> = turn_tool_set(&config, false, &ctx)
-            .await
+        let names: Vec<_> = turn_tool_set(&config, run_state(config.mode, &ctx).await)
             .definitions()
             .into_iter()
             .map(|tool| tool.name)
@@ -985,13 +987,7 @@ mod tests {
         });
         let (events, log) = sink();
         let outcome = run(
-            AgentConfig::main_agent(
-                "deepseek",
-                "deepseek-flash",
-                true,
-                None,
-                std::path::Path::new("."),
-            ),
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", true, None),
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
@@ -1032,13 +1028,8 @@ mod tests {
             });
             queue
         };
-        let mut config = AgentConfig::main_agent(
-            "deepseek",
-            "deepseek-flash",
-            false,
-            None,
-            std::path::Path::new("."),
-        );
+        let mut config =
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None);
         config.max_turns = 4;
         let (events, _) = sink();
         let outcome = run(
@@ -1070,13 +1061,7 @@ mod tests {
         cancel.cancel();
         let (events, _) = sink();
         let outcome = run(
-            AgentConfig::main_agent(
-                "deepseek",
-                "deepseek-flash",
-                false,
-                None,
-                std::path::Path::new("."),
-            ),
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
             vec![Item::User { text: "问".into() }],
             adapter,
             cancel,
@@ -1105,13 +1090,8 @@ mod tests {
             seen_users: StdMutex::new(Vec::new()),
         });
         let (events, _) = sink();
-        let mut config = AgentConfig::main_agent(
-            "deepseek",
-            "deepseek-flash",
-            false,
-            None,
-            std::path::Path::new("."),
-        );
+        let mut config =
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None);
         config.tool_set = Default::default();
         let outcome = run(
             config,
@@ -1184,13 +1164,7 @@ mod tests {
         });
         let (events, _) = sink();
         let failure = run(
-            AgentConfig::main_agent(
-                "deepseek",
-                "deepseek-flash",
-                false,
-                None,
-                std::path::Path::new("."),
-            ),
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
@@ -1218,13 +1192,7 @@ mod tests {
         });
         let (events, _) = sink();
         let failure = run(
-            AgentConfig::main_agent(
-                "deepseek",
-                "deepseek-flash",
-                false,
-                None,
-                std::path::Path::new("."),
-            ),
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
@@ -1260,13 +1228,7 @@ mod tests {
     async fn stream_error_keeps_partial_assistant_text() {
         let (events, _) = sink();
         let failure = run(
-            AgentConfig::main_agent(
-                "deepseek",
-                "deepseek-flash",
-                false,
-                None,
-                std::path::Path::new("."),
-            ),
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
             vec![Item::User { text: "问".into() }],
             Arc::new(MidFailAdapter),
             CancellationToken::new(),
@@ -1335,13 +1297,7 @@ mod tests {
         });
         let (events, _) = sink();
         let failure = run(
-            AgentConfig::main_agent(
-                "deepseek",
-                "deepseek-flash",
-                false,
-                None,
-                std::path::Path::new("."),
-            ),
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
@@ -1369,13 +1325,7 @@ mod tests {
         });
         let (events, _) = sink();
         let outcome = run(
-            AgentConfig::main_agent(
-                "deepseek",
-                "deepseek-flash",
-                false,
-                None,
-                std::path::Path::new("."),
-            ),
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
             vec![Item::User { text: "问".into() }],
             adapter,
             CancellationToken::new(),
@@ -1412,13 +1362,7 @@ mod tests {
     async fn stream_error_pairs_tool_calls() {
         let (events, _) = sink();
         let failure = run(
-            AgentConfig::main_agent(
-                "deepseek",
-                "deepseek-flash",
-                false,
-                None,
-                std::path::Path::new("."),
-            ),
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
             vec![Item::User { text: "问".into() }],
             Arc::new(ToolThenFailAdapter),
             CancellationToken::new(),
@@ -1500,13 +1444,7 @@ mod tests {
         let run_runtime = runtime.clone();
         let handle = tokio::spawn(async move {
             run(
-                AgentConfig::main_agent(
-                    "deepseek",
-                    "deepseek-flash",
-                    false,
-                    None,
-                    std::path::Path::new("."),
-                ),
+                AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
                 vec![Item::User { text: "问".into() }],
                 run_adapter,
                 CancellationToken::new(),
@@ -1602,13 +1540,7 @@ mod tests {
         let run_runtime = runtime.clone();
         let handle = tokio::spawn(async move {
             run(
-                AgentConfig::main_agent(
-                    "deepseek",
-                    "deepseek-flash",
-                    false,
-                    None,
-                    std::path::Path::new("."),
-                ),
+                AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
                 vec![Item::User { text: "问".into() }],
                 run_adapter,
                 CancellationToken::new(),
@@ -1708,13 +1640,8 @@ mod tests {
             seen_users: StdMutex::new(Vec::new()),
         });
         let started = Arc::new(tokio::sync::Notify::new());
-        let mut config = AgentConfig::main_agent(
-            "deepseek",
-            "deepseek-flash",
-            false,
-            None,
-            std::path::Path::new("."),
-        );
+        let mut config =
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None);
         config.tool_set =
             crate::services::agent::tools::ToolSet::from_tools(vec![Arc::new(SlowTool {
                 started: started.clone(),
@@ -1772,13 +1699,7 @@ mod tests {
         let run_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
             run(
-                AgentConfig::main_agent(
-                    "deepseek",
-                    "deepseek-flash",
-                    false,
-                    None,
-                    std::path::Path::new("."),
-                ),
+                AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
                 vec![Item::User { text: "问".into() }],
                 run_adapter,
                 run_cancel,
@@ -1828,13 +1749,8 @@ mod tests {
             seen_users: StdMutex::new(Vec::new()),
         });
         let started = Arc::new(tokio::sync::Notify::new());
-        let mut config = AgentConfig::main_agent(
-            "deepseek",
-            "deepseek-flash",
-            false,
-            None,
-            std::path::Path::new("."),
-        );
+        let mut config =
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None);
         config.tool_set =
             crate::services::agent::tools::ToolSet::from_tools(vec![Arc::new(SlowTool {
                 started: started.clone(),
@@ -1919,13 +1835,7 @@ mod tests {
         let run_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
             run(
-                AgentConfig::main_agent(
-                    "deepseek",
-                    "deepseek-flash",
-                    false,
-                    None,
-                    std::path::Path::new("."),
-                ),
+                AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
                 vec![Item::User { text: "问".into() }],
                 adapter,
                 run_cancel,
@@ -2021,13 +1931,8 @@ mod tests {
             rounds: StdMutex::new(0),
             seen_users: StdMutex::new(Vec::new()),
         });
-        let mut config = AgentConfig::main_agent(
-            "deepseek",
-            "deepseek-flash",
-            false,
-            None,
-            std::path::Path::new("."),
-        );
+        let mut config =
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None);
         config.max_turns = 1;
         let steer = super::super::steer::new_queue();
         let runtime = RunContext::new(std::path::PathBuf::from("."));
@@ -2122,13 +2027,8 @@ mod tests {
             seen_users: StdMutex::new(Vec::new()),
         });
         let ran = Arc::new(AtomicBool::new(false));
-        let mut config = AgentConfig::main_agent(
-            "deepseek",
-            "deepseek-flash",
-            false,
-            None,
-            std::path::Path::new("."),
-        );
+        let mut config =
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None);
         config.tool_set =
             crate::services::agent::tools::ToolSet::from_tools(vec![Arc::new(RecordingTool {
                 ran: ran.clone(),
@@ -2262,13 +2162,7 @@ mod tests {
         let run_runtime = runtime.clone();
         let handle = tokio::spawn(async move {
             run(
-                AgentConfig::main_agent(
-                    "deepseek",
-                    "deepseek-flash",
-                    false,
-                    None,
-                    std::path::Path::new("."),
-                ),
+                AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
                 vec![Item::User { text: "问".into() }],
                 run_adapter,
                 CancellationToken::new(),
@@ -2326,13 +2220,7 @@ mod tests {
         let run_runtime = runtime.clone();
         let handle = tokio::spawn(async move {
             run(
-                AgentConfig::main_agent(
-                    "deepseek",
-                    "deepseek-flash",
-                    false,
-                    None,
-                    std::path::Path::new("."),
-                ),
+                AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
                 vec![Item::User { text: "问".into() }],
                 run_adapter,
                 CancellationToken::new(),
@@ -2387,13 +2275,7 @@ mod tests {
         let run_runtime = runtime.clone();
         let handle = tokio::spawn(async move {
             run(
-                AgentConfig::main_agent(
-                    "deepseek",
-                    "deepseek-flash",
-                    false,
-                    None,
-                    std::path::Path::new("."),
-                ),
+                AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None),
                 vec![Item::User { text: "问".into() }],
                 run_adapter,
                 CancellationToken::new(),

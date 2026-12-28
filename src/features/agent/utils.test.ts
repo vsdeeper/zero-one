@@ -12,7 +12,6 @@ import {
   toChatCascaderValue,
   pickDefaultReasoningTier,
   resolveChatReasoning,
-  resolveProviderBaseUrl,
 } from './utils';
 
 const flash = {
@@ -95,8 +94,6 @@ describe('agent utils', () => {
       reasoningEnabled: true,
       reasoningEffort: null,
     });
-    expect(resolveProviderBaseUrl('deepseek')).toBe('https://api.deepseek.com');
-    expect(resolveProviderBaseUrl('unknown')).toBeNull();
   });
 
   it('同类增量留在当前段，类型切换时新开一段', () => {

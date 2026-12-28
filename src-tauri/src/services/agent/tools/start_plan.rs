@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::{Access, Tool, ToolContext, ToolOutput};
-use crate::dto::agent::RunMode;
+use crate::services::agent::permission::{self, Capability};
 use crate::services::agent::plan;
 
 pub struct StartPlan;
@@ -31,8 +31,8 @@ impl Tool for StartPlan {
     }
 
     async fn run(&self, ctx: &ToolContext, _args: Value) -> ToolOutput {
-        if ctx.mode != RunMode::Execute {
-            return ToolOutput::error("当前运行模式不能开始执行计划");
+        if let Err(message) = permission::check_capability(ctx.mode, Capability::StartPlan) {
+            return ToolOutput::error(message);
         }
         let Some(plan_ctx) = &ctx.current_plan else {
             return ToolOutput::error("当前任务没有计划，不能调用 start_plan");
@@ -55,7 +55,7 @@ impl Tool for StartPlan {
                 "计划正文相对上次提交已变化；请先读取执行快照并调用 submit_plan 更新标题与摘要，完成前不要修改工作区。",
             );
         }
-        if let Some(notice) = changed_files_notice(ctx) {
+        if let Some(notice) = plan::take_changed_files_notice(ctx) {
             output.push('\n');
             output.push_str(&notice);
         }
@@ -63,27 +63,10 @@ impl Tool for StartPlan {
     }
 }
 
-/// 开始执行时把计划期间已变化的工作区文件交回模型，同一轮只通知一次。
-fn changed_files_notice(ctx: &ToolContext) -> Option<String> {
-    if ctx.plan_turn.changes_notified() {
-        return None;
-    }
-    let changed = ctx.read_state.changed_files(&ctx.workspace_root);
-    ctx.plan_turn.mark_changes_notified();
-    if changed.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{}\n请先重新读取这些文件后再继续",
-            super::changed_files_notice(&changed, &ctx.workspace_root)
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::agent::{AgentEventDto, PlanStatus};
+    use crate::dto::agent::{AgentEventDto, PlanStatus, RunMode};
     use crate::services::agent::plan::PlanRecord;
     use crate::services::agent::tools::{PlanContext, PlanTurnState, ReadState};
     use std::sync::{Arc, Mutex};

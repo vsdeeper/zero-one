@@ -32,7 +32,7 @@ pub async fn list_provider_models(
     providers::list_provider_models(
         &state.http,
         &request.provider_id,
-        request.base_url.as_deref(),
+        None,
         request.api_key.as_deref(),
     )
     .await

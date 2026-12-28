@@ -1,8 +1,33 @@
 use std::path::Path;
 
 use crate::error::{AppError, AppResult};
-use crate::services::agent::plan;
-use crate::services::workspace::{is_same_or_within, normalize_for_compare};
+use crate::services::agent::{plan, AgentHub};
+use crate::services::workspace::{is_same_or_within, normalize_for_compare, WorkspaceService};
+
+/// 打开界面上的路径：先按当前工作区内的路径校验；工作区不可用或路径不在工作区内时，
+/// 只有当前进程登记过的计划文件才改按本机计划目录打开。
+pub async fn open_requested(
+    agent: &AgentHub,
+    workspaces: &WorkspaceService,
+    plans_dir: &Path,
+    path: String,
+    workspace_root: &str,
+) -> AppResult<()> {
+    let known_plan = agent.knows_plan_path(&path).await;
+    let root = workspaces.require_available_root(workspace_root).await;
+    let plans_dir = plans_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || match root {
+        Ok(root) => match open_path(&path, &root) {
+            Ok(()) => Ok(()),
+            Err(_) if known_plan => open_plan_path(&path, &plans_dir),
+            Err(workspace_error) => Err(workspace_error),
+        },
+        Err(_) if known_plan => open_plan_path(&path, &plans_dir),
+        Err(error) => Err(error),
+    })
+    .await
+    .map_err(|err| AppError::InvalidArgument(format!("打开路径失败: {err}")))?
+}
 
 /// 用系统默认程序打开已存在的本地文件或目录。
 ///

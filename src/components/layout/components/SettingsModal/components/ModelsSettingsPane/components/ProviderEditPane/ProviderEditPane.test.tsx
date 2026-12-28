@@ -84,7 +84,6 @@ describe('ProviderEditPane', () => {
 
     expect(api.listProviderModels).toHaveBeenCalledWith({
       providerId: 'deepseek',
-      baseUrl: 'https://api.deepseek.com',
       apiKey: 'sk-temp',
     });
     expect(await screen.findByRole('checkbox', { name: 'deepseek-chat' })).toBeChecked();
