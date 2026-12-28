@@ -4,7 +4,7 @@ import type { PlanDto } from "./PlanDto";
 /**
  * 经 Channel 推给前端的运行事件；M1 不会发工具相关变体，但先占好字段
  */
-export type AgentEventDto = { "kind": "planUpdated", sessionId: string, agentId: string, parentAgentId: string | null, plan: PlanDto, } | { "kind": "textDelta", sessionId: string, agentId: string, parentAgentId: string | null, text: string, } | { "kind": "reasoningDelta", sessionId: string, agentId: string, parentAgentId: string | null, text: string, } | { "kind": "toolStarted", sessionId: string, agentId: string, parentAgentId: string | null, callId: string, name: string, arguments: string,
+export type AgentEventDto = { "kind": "planUpdated", sessionId: string, agentId: string, parentAgentId: string | null, plan: PlanDto, } | { "kind": "textDelta", sessionId: string, agentId: string, parentAgentId: string | null, text: string, } | { "kind": "reasoningDelta", sessionId: string, agentId: string, parentAgentId: string | null, text: string, } | { "kind": "toolStarted", sessionId: string, agentId: string, parentAgentId: string | null, callId: string, name: string, arguments: string, 
 /**
  * 这次工具调用执行时使用的工作区根路径
  */
