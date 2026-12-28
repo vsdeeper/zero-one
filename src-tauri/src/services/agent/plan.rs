@@ -118,13 +118,20 @@ pub fn begin_execution(record: &mut PlanRecord) -> Result<(), String> {
 
 /// 确认工作区 id 只对应 plans 根下的一个普通目录名。
 pub fn validate_workspace_id(workspace_id: &str) -> Result<(), String> {
+    let rejected = || {
+        Err(format!(
+            "工作区 id {workspace_id:?} 不能作为计划目录名，已拒绝访问"
+        ))
+    };
+    // 数据目录跨设备同步，Unix 上合法的 `\`、`:` 到 Windows 会变成路径分隔或盘符
+    if workspace_id.contains(['/', '\\', ':']) {
+        return rejected();
+    }
     let path = Path::new(workspace_id);
     let mut components = path.components();
     match (components.next(), components.next()) {
         (Some(Component::Normal(part)), None) if part == workspace_id => Ok(()),
-        _ => Err(format!(
-            "工作区 id {workspace_id:?} 不能作为计划目录名，已拒绝访问"
-        )),
+        _ => rejected(),
     }
 }
 
@@ -366,7 +373,16 @@ mod tests {
     #[test]
     fn workspace_ids_must_be_single_normal_components() {
         assert!(validate_workspace_id("workspace-1").is_ok());
-        for invalid in ["", ".", "..", "../escape", "a/b", r"C:\outside"] {
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            r"a\b",
+            "C:",
+            r"C:\outside",
+        ] {
             assert!(validate_workspace_id(invalid).is_err(), "{invalid}");
         }
     }
