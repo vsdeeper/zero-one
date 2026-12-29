@@ -33,6 +33,29 @@ afterEach(() => {
 });
 
 describe('ToolResult', () => {
+  it('截断提示只体现在说明里，不作为结果条目', () => {
+    const hint = '[结果已截断] 请缩小范围';
+    const listed = content({
+      name: 'list_dir',
+      arguments: '{}',
+      output: `main.rs\nlib.rs\n${hint}`,
+    });
+    expect(listed.items).toHaveLength(2);
+    expect(listed.summary.map((segment) => segment.text).join('')).toContain(
+      '结果过多，只返回 2 个结果。',
+    );
+
+    const searched = content({
+      name: 'grep',
+      arguments: '{"pattern":"a"}',
+      output: `main.rs:1:a\n${hint}`,
+    });
+    expect(searched.grep?.unparsed).toEqual([]);
+    expect(searched.summary.map((segment) => segment.text).join('')).toContain(
+      '结果过多，只返回前 1 个结果，涉及 1 个文件。',
+    );
+  });
+
   it('路径类结果用 Listy 逐条展示', () => {
     const { container } = render(
       <ToolResult

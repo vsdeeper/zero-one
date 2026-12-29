@@ -1,10 +1,8 @@
 import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import GrepResult from './GrepResult';
 import styles from './GrepResult.module.css';
 import type { GrepResultProps } from './types';
-import { sliceGrepRows } from './utils';
 
 function searchFixture(): GrepResultProps['search'] {
   return {
@@ -33,38 +31,17 @@ function searchFixture(): GrepResultProps['search'] {
 }
 
 describe('GrepResult', () => {
-  it('大量匹配不展开整个数组计算行号宽度', () => {
-    const matches = Array.from({ length: 200_000 }, (_, index) => ({
-      line: index + 1,
-      text: 'match',
-    }));
-
-    const sliced = sliceGrepRows([{ path: 'src/large.rs', matches }], 100);
-
-    expect(sliced.rows).toHaveLength(100);
-    expect(sliced.rows[0]?.lineWidth).toBe('6ch');
-    expect(sliced.remaining).toBe(199_900);
-  });
-
-  it('按文件分组并每批渲染 100 条匹配', async () => {
-    const user = userEvent.setup();
+  it('按文件分组一次渲染全部匹配', () => {
     const { container } = render(
       <GrepResult search={searchFixture()} workspaceRoot="D:\\work\\zero-one" />,
     );
 
     expect(container.querySelector('.ant-listy')).not.toBeNull();
-    expect(container.querySelectorAll('.ant-listy-item')).toHaveLength(100);
-    expect(container.querySelectorAll('.ant-listy-group-header')).toHaveLength(1);
     expect(screen.getByText('103 处')).toBeInTheDocument();
     expect(container.querySelector(`.${styles.line}`)?.getAttribute('style')).toContain(
       'width: 3ch',
     );
-    expect(container.querySelectorAll('mark')).toHaveLength(200);
     expect(screen.getByText('docs/broken.md: [无法搜索: denied]')).toBeInTheDocument();
-    expect(container.querySelectorAll('a')).toHaveLength(1);
-
-    await user.click(screen.getByRole('button', { name: '显示更多（剩余 5 条）' }));
-
     expect(container.querySelectorAll('.ant-listy-item')).toHaveLength(105);
     expect(container.querySelectorAll('.ant-listy-group-header')).toHaveLength(2);
     expect(container.querySelectorAll('mark')).toHaveLength(208);

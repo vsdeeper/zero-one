@@ -12,6 +12,9 @@ export const TOOL_DISPLAY_NAMES: Record<string, string> = {
   update_plan_step: '更新待办',
 };
 
+/** 后端在结果末尾追加的截断提示前缀，与 tools/mod.rs 保持一致 */
+export const TRUNCATED_RESULT_PREFIX = '[结果已截断] ';
+
 /** 待办状态在卡片上显示的中文名称 */
 export const PLAN_STEP_STATUS_LABELS: Record<string, string> = {
   pending: '待处理',

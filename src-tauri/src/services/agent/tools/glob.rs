@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 
 use super::sandbox::{ensure_exists, resolve_in_workspace};
 use super::{
-    cancelled_output, relative_display, required_string, string_arg, Access, Tool, ToolContext,
-    ToolOutput,
+    cancelled_output, join_results, relative_display, required_string, string_arg, Access, Tool,
+    ToolContext, ToolOutput, PATH_RESULT_LIMIT,
 };
 
 pub struct GlobTool;
@@ -20,7 +20,7 @@ impl Tool for GlobTool {
     }
 
     fn description(&self) -> &'static str {
-        "按文件名模式查找工作区内的文件，结果按修改时间从新到旧排序，遵守 .gitignore。不限制返回的路径数量。模式不含 / 时匹配任意目录下的文件名，例如 *.rs；包含 / 时匹配相对于搜索目录的路径，例如 src/**/*.ts。path 省略时从工作区根目录查找。"
+        "按文件名模式查找工作区内的文件，结果按修改时间从新到旧排序，遵守 .gitignore。最多返回最新的 1000 条，超出时提示缩小范围。模式不含 / 时匹配任意目录下的文件名，例如 *.rs；包含 / 时匹配相对于搜索目录的路径，例如 src/**/*.ts。path 省略时从工作区根目录查找。"
     }
 
     fn parameters(&self) -> Value {
@@ -140,11 +140,14 @@ fn find(
     if found.is_empty() {
         return ToolOutput::ok(format!("没有匹配 {pattern} 的文件"));
     }
-    ToolOutput::ok(
-        found
-            .into_iter()
-            .map(|(_, path)| path)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    let total = found.len();
+    let hint = (total > PATH_RESULT_LIMIT).then(|| {
+        format!("共 {total} 条，只返回最近修改的 {PATH_RESULT_LIMIT} 条。请缩小搜索目录或换更精确的文件名模式后重新查找。")
+    });
+    let paths = found
+        .into_iter()
+        .take(PATH_RESULT_LIMIT)
+        .map(|(_, path)| path)
+        .collect();
+    ToolOutput::ok(join_results(paths, hint.as_deref()))
 }

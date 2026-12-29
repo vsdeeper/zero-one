@@ -1,24 +1,19 @@
-import { Button, Card, Flex, Listy } from 'antd';
-import { useMemo, useState } from 'react';
+import { Card, Flex, Listy } from 'antd';
+import { useMemo } from 'react';
 import ToolText from '../../../ToolText';
 import { useAutoHideScrollbar } from '../../../../../../hooks/use-auto-hide-scrollbar';
 import { useCardBodyRef } from '../../../../../../hooks/use-card-body-ref';
 import { useToolResultBodyHeight } from '../../../../../../hooks/use-tool-result-body-height';
-import { GREP_BATCH_SIZE } from './constants';
 import styles from './GrepResult.module.css';
 import type { GrepResultProps } from './types';
-import { highlightGrepText, sliceGrepRows } from './utils';
+import { highlightGrepText, toGrepRows } from './utils';
 
 /** grep 结果按文件分组，在普通文档流中完整展示可变高度内容。 */
 export default function GrepResult({ search, workspaceRoot }: GrepResultProps) {
-  const [visibleCount, setVisibleCount] = useState(GREP_BATCH_SIZE);
   const bodyHeight = useToolResultBodyHeight();
   const scrollbar = useAutoHideScrollbar();
   const cardRef = useCardBodyRef(bodyHeight.ref, scrollbar);
-  const sliced = useMemo(
-    () => sliceGrepRows(search.groups, visibleCount),
-    [search.groups, visibleCount],
-  );
+  const rows = useMemo(() => toGrepRows(search.groups), [search.groups]);
   const bodyClassName = [styles.body, scrollbar.visible ? styles.visible : undefined]
     .filter(Boolean)
     .join(' ');
@@ -40,7 +35,7 @@ export default function GrepResult({ search, workspaceRoot }: GrepResultProps) {
       <Flex vertical>
         <Listy
           classNames={{ root: styles.list }}
-          items={sliced.rows}
+          items={rows}
           rowKey="key"
           group={{
             key: (row) => row.path,
@@ -101,16 +96,6 @@ export default function GrepResult({ search, workspaceRoot }: GrepResultProps) {
               workspaceRoot={workspaceRoot}
             />
           </div>
-        )}
-        {sliced.remaining > 0 && (
-          <Button
-            type="text"
-            size="small"
-            className={styles.loadMore}
-            onClick={() => setVisibleCount((current) => current + GREP_BATCH_SIZE)}
-          >
-            显示更多（剩余 {sliced.remaining} 条）
-          </Button>
         )}
       </Flex>
     </Card>

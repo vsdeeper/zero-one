@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use globset::{Glob, GlobMatcher};
+use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::WalkBuilder;
@@ -7,9 +8,12 @@ use serde_json::{json, Value};
 
 use super::sandbox::{ensure_exists, resolve_in_workspace};
 use super::{
-    cancelled_output, relative_display, required_string, string_arg, Access, Tool, ToolContext,
-    ToolOutput,
+    cancelled_output, join_results, relative_display, required_string, string_arg, Access, Tool,
+    ToolContext, ToolOutput,
 };
+
+const MATCH_LIMIT: usize = 200;
+const LINE_CHAR_LIMIT: usize = 500;
 
 pub struct GrepTool;
 
@@ -20,7 +24,7 @@ impl Tool for GrepTool {
     }
 
     fn description(&self) -> &'static str {
-        "在工作区内按正则表达式搜索文件内容，输出 路径:行号:匹配行，遵守 .gitignore。可用 glob 按文件名过滤，例如 *.rs。不限制匹配条数，不截断匹配行。查找特定内容时，先用 grep 定位，再用 read_file 指定行范围读取附近内容；需要了解整个文件时，再读取整个文件。"
+        "在工作区内按正则表达式搜索文件内容，输出 路径:行号:匹配行，遵守 .gitignore。可用 glob 按文件名过滤，例如 *.rs。最多返回 200 处匹配，超出时停止搜索并提示缩小范围；单行超过 500 个字符时只保留匹配附近的内容。查找特定内容时，先用 grep 定位，再用 read_file 指定行范围读取附近内容；需要了解整个文件时，再读取整个文件。"
     }
 
     fn parameters(&self) -> Value {
@@ -103,9 +107,40 @@ fn build_glob(pattern: &str) -> Result<(GlobMatcher, bool), String> {
         .map_err(|err| format!("文件过滤模式 {pattern} 无效: {err}"))
 }
 
+/// 过长的匹配行截取匹配位置附近的一段，截掉的一侧用省略号标出
+fn clip_line(text: &str, matcher: &grep_regex::RegexMatcher) -> String {
+    if text.len() <= LINE_CHAR_LIMIT {
+        return text.to_string();
+    }
+    let total = text.chars().count();
+    if total <= LINE_CHAR_LIMIT {
+        return text.to_string();
+    }
+    let match_at = matcher
+        .find(text.as_bytes())
+        .ok()
+        .flatten()
+        .and_then(|found| text.get(..found.start()))
+        .map_or(0, |before| before.chars().count());
+    let start = match_at
+        .saturating_sub(LINE_CHAR_LIMIT / 4)
+        .min(total - LINE_CHAR_LIMIT);
+    let body: String = text.chars().skip(start).take(LINE_CHAR_LIMIT).collect();
+    let head = if start > 0 { "…" } else { "" };
+    let tail = if start + LINE_CHAR_LIMIT < total {
+        "…"
+    } else {
+        ""
+    };
+    format!("{head}{body}{tail}")
+}
+
 struct MatchSink<'a> {
     display: &'a str,
+    matcher: &'a grep_regex::RegexMatcher,
     lines: &'a mut Vec<String>,
+    matches: &'a mut usize,
+    truncated: &'a mut bool,
     cancel: &'a tokio_util::sync::CancellationToken,
     cancelled: bool,
 }
@@ -118,8 +153,14 @@ impl Sink for MatchSink<'_> {
             self.cancelled = true;
             return Ok(false);
         }
+        // 多遇到一处才算截断，恰好达到上限时不提示
+        if *self.matches >= MATCH_LIMIT {
+            *self.truncated = true;
+            return Ok(false);
+        }
+        *self.matches += 1;
         let text = String::from_utf8_lossy(mat.bytes());
-        let text = text.trim_end_matches(['\n', '\r']);
+        let text = clip_line(text.trim_end_matches(['\n', '\r']), self.matcher);
         let line = mat.line_number().unwrap_or(0);
         self.lines.push(format!("{}:{line}:{text}", self.display));
         Ok(true)
@@ -199,7 +240,12 @@ fn search(
         }
     }
 
+    let mut matches = 0;
+    let mut truncated = false;
     for file in files {
+        if truncated {
+            break;
+        }
         if ctx.cancel.is_cancelled() {
             return cancelled_output();
         }
@@ -214,7 +260,10 @@ fn search(
         let (search_error, was_cancelled) = {
             let mut sink = MatchSink {
                 display: &display,
+                matcher,
                 lines: &mut lines,
+                matches: &mut matches,
+                truncated: &mut truncated,
                 cancel: &ctx.cancel,
                 cancelled: false,
             };
@@ -235,5 +284,8 @@ fn search(
             .unwrap_or_default();
         return ToolOutput::ok(format!("没有找到匹配 {pattern} 的内容{filter}"));
     }
-    ToolOutput::ok(lines.join("\n"))
+    let hint = truncated.then(|| {
+        format!("匹配超过 {MATCH_LIMIT} 处，只返回前 {MATCH_LIMIT} 处。请缩小搜索目录、用 glob 限定文件类型或换更精确的关键词后重新搜索。")
+    });
+    ToolOutput::ok(join_results(lines, hint.as_deref()))
 }

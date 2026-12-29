@@ -61,9 +61,3 @@
 .unparsed {
   padding: var(--app-padding-xxs) var(--app-padding-sm);
 }
-
-.loadMore {
-  align-self: flex-start;
-  margin-block: var(--app-padding-xxs);
-  margin-inline: var(--app-padding-xs);
-}

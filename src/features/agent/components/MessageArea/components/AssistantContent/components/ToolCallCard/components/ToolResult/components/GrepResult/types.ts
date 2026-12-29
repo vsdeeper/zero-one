@@ -14,8 +14,3 @@ export type GrepListRow = {
   line: number;
   text: string;
 };
-
-export type SlicedGrepRows = {
-  rows: GrepListRow[];
-  remaining: number;
-};

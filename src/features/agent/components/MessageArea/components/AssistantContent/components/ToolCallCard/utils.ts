@@ -5,6 +5,7 @@ import {
   TOOL_ARGUMENT_LABELS,
   TOOL_ARGUMENT_LABELS_BY_TOOL,
   TOOL_DISPLAY_NAMES,
+  TRUNCATED_RESULT_PREFIX,
 } from './constants';
 import type {
   ToolContent,
@@ -187,6 +188,12 @@ function resultLines(output: string): string[] {
     .replace(/\r?\n$/, '')
     .split(/\r?\n/)
     .filter((line) => line.length > 0);
+}
+
+/** 去掉末尾给模型的截断提示，避免它被当成一条结果 */
+function splitTruncated(lines: string[]): { lines: string[]; truncated: boolean } {
+  if (!lines.at(-1)?.startsWith(TRUNCATED_RESULT_PREFIX)) return { lines, truncated: false };
+  return { lines: lines.slice(0, -1), truncated: true };
 }
 
 function isEmptyResult(toolName: string, output: string): boolean {
@@ -616,7 +623,7 @@ function formatGrepContent(
   }
 
   const empty = isEmptyResult('grep', output);
-  const lines = empty ? [] : resultLines(output);
+  const { lines, truncated } = splitTruncated(empty ? [] : resultLines(output));
   if (empty) {
     summary = appendText(summary, `，共 ${lines.length} 个结果。`);
     return {
@@ -629,7 +636,10 @@ function formatGrepContent(
     return { summary: appendText(summary, '，共 0 个结果。'), items: [] };
   }
   const grep = parseGrepContent(lines, workspaceRoot, pattern, caseInsensitive);
-  summary = appendText(summary, `，共 ${lines.length} 个结果，涉及 ${grep.groups.length} 个文件。`);
+  const count = truncated
+    ? `结果过多，只返回前 ${lines.length} 个结果`
+    : `共 ${lines.length} 个结果`;
+  summary = appendText(summary, `，${count}，涉及 ${grep.groups.length} 个文件。`);
   return {
     summary,
     items: [],
@@ -715,9 +725,15 @@ export function formatToolContent({
   }
 
   const empty = isEmptyResult(name, output);
-  const lines = empty ? [] : resultLines(output);
+  const rawLines = empty ? [] : resultLines(output);
+  const { lines, truncated } = list
+    ? splitTruncated(rawLines)
+    : { lines: rawLines, truncated: false };
   const unit = name === 'read_file' ? '行' : '个结果';
-  summary = appendText(summary, `，共 ${lines.length} ${unit}。`);
+  summary = appendText(
+    summary,
+    truncated ? `，结果过多，只返回 ${lines.length} 个结果。` : `，共 ${lines.length} ${unit}。`,
+  );
 
   if (empty) {
     return {

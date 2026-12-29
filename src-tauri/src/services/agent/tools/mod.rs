@@ -449,6 +449,17 @@ fn relative_display(root: &std::path::Path, path: &std::path::Path) -> String {
         .replace('\\', "/")
 }
 
+/// `list_dir` 与 `glob` 单次返回的条目上限
+const PATH_RESULT_LIMIT: usize = 1000;
+
+/// 拼接结果行；超出上限时在末尾追加截断提示，前缀供界面识别
+fn join_results(mut lines: Vec<String>, truncated_hint: Option<&str>) -> String {
+    if let Some(hint) = truncated_hint {
+        lines.push(format!("[结果已截断] {hint}"));
+    }
+    lines.join("\n")
+}
+
 fn cancelled_output() -> ToolOutput {
     ToolOutput::error("本轮已中断，工具执行已停止")
 }
@@ -556,7 +567,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grep_returns_all_matches_with_file_filter_and_full_lines() {
+    async fn glob_keeps_newest_matches_over_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let oldest = dir.path().join("a-old.txt");
+        std::fs::write(&oldest, "").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&oldest)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        for index in 0..PATH_RESULT_LIMIT {
+            std::fs::write(dir.path().join(format!("f{index}.txt")), "").unwrap();
+        }
+        let output = ToolRegistry::readonly()
+            .all()
+            .execute(&context(dir.path()), "glob", r#"{"pattern":"*.txt"}"#)
+            .await;
+        assert!(!output.is_error, "{}", output.output);
+        let lines: Vec<_> = output.output.lines().collect();
+        assert_eq!(lines.len(), PATH_RESULT_LIMIT + 1);
+        assert!(!lines.contains(&"a-old.txt"));
+        assert!(lines[PATH_RESULT_LIMIT].starts_with("[结果已截断]"));
+    }
+
+    #[tokio::test]
+    async fn grep_caps_matches_and_supports_file_filter() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join(".gitignore"), "ignored.txt\n").unwrap();
@@ -576,10 +612,39 @@ mod tests {
             .execute(&context(dir.path()), "grep", r#"{"pattern":"needle"}"#)
             .await;
         assert!(!output.is_error, "{}", output.output);
-        assert_eq!(output.output.lines().count(), 401);
+        let lines: Vec<_> = output.output.lines().collect();
+        assert_eq!(lines.len(), 201);
         assert!(output.output.contains("src/a.rs:1:needle 0"));
-        assert!(output.output.contains(&long));
+        assert!(lines[200].starts_with("[结果已截断]"));
         assert!(!output.output.contains("ignored"));
+
+        std::fs::write(
+            dir.path().join("src/long.rs"),
+            format!("{}needle{}\n", "前".repeat(2000), "后".repeat(2000)),
+        )
+        .unwrap();
+        let clipped = tools
+            .execute(
+                &context(dir.path()),
+                "grep",
+                r#"{"pattern":"needle","path":"src/long.rs"}"#,
+            )
+            .await;
+        let text = clipped.output.strip_prefix("src/long.rs:1:").unwrap();
+        assert!(text.contains("needle"));
+        assert!(text.starts_with('…') && text.ends_with('…'));
+        assert_eq!(text.chars().count(), 502);
+
+        std::fs::write(dir.path().join("src/exact.rs"), "needle\n".repeat(200)).unwrap();
+        let exact = tools
+            .execute(
+                &context(dir.path()),
+                "grep",
+                r#"{"pattern":"needle","path":"src/exact.rs"}"#,
+            )
+            .await;
+        assert_eq!(exact.output.lines().count(), 200);
+        assert!(!exact.output.contains("[结果已截断]"));
 
         let filtered = tools
             .execute(

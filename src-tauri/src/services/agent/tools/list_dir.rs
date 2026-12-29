@@ -4,7 +4,8 @@ use serde_json::{json, Value};
 
 use super::sandbox::{ensure_exists, resolve_in_workspace};
 use super::{
-    cancelled_output, relative_display, string_arg, Access, Tool, ToolContext, ToolOutput,
+    cancelled_output, join_results, relative_display, string_arg, Access, Tool, ToolContext,
+    ToolOutput, PATH_RESULT_LIMIT,
 };
 
 pub struct ListDir;
@@ -16,7 +17,7 @@ impl Tool for ListDir {
     }
 
     fn description(&self) -> &'static str {
-        "列出工作区内某个目录下的全部层级和条目，遵守 .gitignore。不限制深度和条目数。目录以 / 结尾。path 省略时列出工作区根目录。"
+        "列出工作区内某个目录下的全部层级和条目，遵守 .gitignore。不限制深度，最多返回 1000 条，超出时优先保留浅层条目并提示缩小目录。目录以 / 结尾。path 省略时列出工作区根目录。"
     }
 
     fn parameters(&self) -> Value {
@@ -57,7 +58,7 @@ impl Tool for ListDir {
 
 fn list(ctx: &ToolContext, path: &std::path::Path, display: &str) -> ToolOutput {
     let root = crate::services::workspace::normalize_for_compare(&ctx.workspace_root);
-    let mut entries = Vec::new();
+    let mut entries: Vec<(usize, String)> = Vec::new();
     let walker = WalkBuilder::new(path)
         .hidden(false)
         .follow_links(false)
@@ -77,7 +78,7 @@ fn list(ctx: &ToolContext, path: &std::path::Path, display: &str) -> ToolOutput 
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
-                entries.push(format!("[无法读取: {err}]"));
+                entries.push((err.depth().unwrap_or(1), format!("[无法读取: {err}]")));
                 continue;
             }
         };
@@ -88,14 +89,33 @@ fn list(ctx: &ToolContext, path: &std::path::Path, display: &str) -> ToolOutput 
         if entry.file_type().is_some_and(|kind| kind.is_dir()) {
             shown.push('/');
         }
-        entries.push(shown);
+        entries.push((entry.depth(), shown));
     }
     if entries.is_empty() {
         return ToolOutput::ok(format!(
             "{display} 是空目录，或其中的条目都被 .gitignore 忽略"
         ));
     }
-    ToolOutput::ok(entries.join("\n"))
+    let total = entries.len();
+    if total <= PATH_RESULT_LIMIT {
+        return ToolOutput::ok(join_results(
+            entries.into_iter().map(|(_, shown)| shown).collect(),
+            None,
+        ));
+    }
+    // 深度优先遍历直接截断会只剩靠前的子树，按层级挑选后再恢复原顺序
+    let mut picked: Vec<usize> = (0..total).collect();
+    picked.sort_by_key(|&index| entries[index].0);
+    picked.truncate(PATH_RESULT_LIMIT);
+    picked.sort_unstable();
+    let kept = picked
+        .into_iter()
+        .map(|index| std::mem::take(&mut entries[index].1))
+        .collect();
+    let hint = format!(
+        "共 {total} 条，只返回较浅层级的 {PATH_RESULT_LIMIT} 条。请指定更具体的子目录重新列出，或改用 glob 查找。"
+    );
+    ToolOutput::ok(join_results(kept, Some(&hint)))
 }
 
 #[cfg(test)]
@@ -133,5 +153,31 @@ mod tests {
         assert!(!output.output.contains("ignored/"));
         assert!(!output.output.contains("debug.log"));
         assert!(output.output.contains(".gitignore"));
+    }
+
+    #[tokio::test]
+    async fn keeps_shallow_entries_over_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        for index in 0..PATH_RESULT_LIMIT {
+            std::fs::write(dir.path().join(format!("a/f{index}.txt")), "").unwrap();
+        }
+        std::fs::write(dir.path().join("z.txt"), "").unwrap();
+        let ctx = ToolContext {
+            workspace_root: dir.path().to_path_buf(),
+            extra_read_roots: Vec::new(),
+            cancel: CancellationToken::new(),
+            mode: crate::dto::agent::RunMode::Execute,
+            current_plan: None,
+            read_state: std::sync::Arc::new(crate::services::agent::tools::ReadState::new()),
+            plan_turn: std::sync::Arc::new(crate::services::agent::tools::PlanTurnState::default()),
+            events: None,
+        };
+        let output = ListDir.run(&ctx, json!({})).await;
+        let lines: Vec<_> = output.output.lines().collect();
+        assert_eq!(lines.len(), PATH_RESULT_LIMIT + 1);
+        assert_eq!(lines[0], "a/");
+        assert_eq!(lines[PATH_RESULT_LIMIT - 1], "z.txt");
+        assert!(lines[PATH_RESULT_LIMIT].starts_with("[结果已截断]"));
     }
 }
