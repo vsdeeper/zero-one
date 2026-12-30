@@ -15,7 +15,6 @@ vi.mock('@/components/theme', () => ({
   }),
 }));
 
-import { APP_NAME } from '@/constants/app';
 import AppLayout from './AppLayout';
 import { DEFAULT_MENU_KEY, MENU_ITEMS } from './constants';
 import type { MenuKey } from './types';
@@ -33,9 +32,8 @@ function renderLayout() {
 }
 
 describe('AppLayout', () => {
-  it('渲染品牌、菜单、当前页标题与设置入口', () => {
+  it('渲染菜单、当前页标题与设置入口', () => {
     renderLayout();
-    expect(screen.getByText(APP_NAME)).toBeInTheDocument();
     expect(screen.getByRole('menu')).toHaveTextContent('工作台');
     expect(screen.getByRole('banner')).toHaveTextContent('工作台');
     expect(screen.getByText('设置')).toBeInTheDocument();
@@ -44,11 +42,11 @@ describe('AppLayout', () => {
   it('点击菜单切换页头标题与主内容区', async () => {
     const user = userEvent.setup();
     renderLayout();
-    expect(screen.getByRole('heading', { level: 4, name: '工作台' })).toBeInTheDocument();
+    expect(screen.getByRole('banner')).toHaveTextContent('工作台');
     expect(screen.getByText('工作台内容')).toBeInTheDocument();
     await user.click(screen.getByText('对话'));
     expect(await screen.findByText('对话内容')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { level: 4, name: '对话' })).toBeInTheDocument();
+    expect(screen.getByRole('banner')).toHaveTextContent('对话');
   });
 
   it('点击设置入口打开弹窗', async () => {

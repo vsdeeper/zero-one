@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::sandbox::{reject_git_write, resolve_for_write, FileTarget};
 use super::{cancelled_output, required_string, Access, Tool, ToolContext, ToolOutput};
-use crate::services::agent::plan;
+use crate::services::agent::{permission, plan};
 
 pub struct EditFile;
 pub struct WriteFile;
@@ -22,7 +22,7 @@ impl Tool for EditFile {
     }
 
     fn description(&self) -> &'static str {
-        "精确替换文本文件中的一段内容。old_text 必须在文件中唯一出现；不存在或出现多次都会失败。编辑前必须先读取文件，读取后文件发生变化时也要重新读取。计划模式下只能修改当前计划文件。"
+        "精确替换文本文件中的一段内容。old_text 必须在文件中唯一出现；不存在或出现多次都会失败。编辑前必须先读取文件，读取后文件发生变化时也要重新读取。计划模式下只能修改当前计划文件；区外文件每次修改都需要用户审批。"
     }
 
     fn parameters(&self) -> Value {
@@ -58,12 +58,29 @@ impl Tool for EditFile {
             Ok(value) => value,
             Err(message) => return ToolOutput::error(message),
         };
-        let ctx = ctx.clone();
-        tokio::task::spawn_blocking(move || {
-            edit_sync(&ctx, &path, target, &path_arg, &old_text, &new_text)
+        let prepare_ctx = ToolContext::clone(ctx);
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_edit(&prepare_ctx, &path, target, &path_arg, &old_text, &new_text)
         })
-        .await
-        .unwrap_or_else(|err| ToolOutput::error(format!("编辑文件失败: {err}")))
+        .await;
+        let prepared = match prepared {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(output)) => return output,
+            Err(err) => return ToolOutput::error(format!("编辑文件失败: {err}")),
+        };
+        if prepared.target == FileTarget::Outside {
+            if let Err(output) = permission::authorize_outside_write(
+                ctx,
+                &prepared.path,
+                prepared.old_text.clone(),
+                prepared.new_text.clone(),
+            )
+            .await
+            {
+                return output;
+            }
+        }
+        persist_async(ToolContext::clone(ctx), prepared).await
     }
 }
 
@@ -74,7 +91,7 @@ impl Tool for WriteFile {
     }
 
     fn description(&self) -> &'static str {
-        "新建文本文件，或整体重写已有文件。重写已有文件前必须先读取，读取后发生变化时也要重新读取。计划模式下只能写当前计划文件。"
+        "新建文本文件，或整体重写已有文件。重写已有文件前必须先读取，读取后发生变化时也要重新读取。计划模式下只能写当前计划文件；区外文件每次修改都需要用户审批。"
     }
 
     fn parameters(&self) -> Value {
@@ -105,122 +122,173 @@ impl Tool for WriteFile {
             Ok(value) => value,
             Err(message) => return ToolOutput::error(message),
         };
-        let ctx = ctx.clone();
-        tokio::task::spawn_blocking(move || write_sync(&ctx, &path, target, &path_arg, content))
+        let prepare_ctx = ToolContext::clone(ctx);
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_write(&prepare_ctx, &path, target, &path_arg, content)
+        })
+        .await;
+        let prepared = match prepared {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(output)) => return output,
+            Err(err) => return ToolOutput::error(format!("写入文件失败: {err}")),
+        };
+        if prepared.target == FileTarget::Outside {
+            if let Err(output) = permission::authorize_outside_write(
+                ctx,
+                &prepared.path,
+                prepared.old_text.clone(),
+                prepared.new_text.clone(),
+            )
             .await
-            .unwrap_or_else(|err| ToolOutput::error(format!("写入文件失败: {err}")))
+            {
+                return output;
+            }
+        }
+        persist_async(ToolContext::clone(ctx), prepared).await
     }
 }
 
-fn edit_sync(
+struct PreparedWrite {
+    target: FileTarget,
+    path: PathBuf,
+    display: String,
+    old_bytes: Option<Vec<u8>>,
+    new_bytes: Vec<u8>,
+    old_text: Option<String>,
+    new_text: String,
+}
+
+fn prepare_edit(
     ctx: &ToolContext,
     path: &Path,
     target: FileTarget,
     display: &str,
     old_text: &str,
     new_text: &str,
-) -> ToolOutput {
+) -> Result<PreparedWrite, ToolOutput> {
     if ctx.cancel.is_cancelled() {
-        return cancelled_output();
+        return Err(cancelled_output());
     }
-    if let Err(message) = authorize_write(ctx, target, path) {
-        return ToolOutput::error(message);
-    }
-    let old_bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => return ToolOutput::error(format!("无法读取 {display}: {err}")),
-    };
+    authorize_write(ctx, target, path).map_err(ToolOutput::error)?;
+    let old_bytes =
+        fs::read(path).map_err(|err| ToolOutput::error(format!("无法读取 {display}: {err}")))?;
     if !ctx.read_state.is_fresh(path, &old_bytes) {
-        return ToolOutput::error(format!(
+        return Err(ToolOutput::error(format!(
             "{display} 尚未读取，或读取后已被修改；请重新读取后再编辑"
-        ));
+        )));
     }
-    let text = match decode_text(&old_bytes, display) {
-        Ok(value) => value,
-        Err(output) => return output,
-    };
+    let text = decode_text(&old_bytes, display)?;
     let output = match replace_preserving_newlines(&text, old_text, new_text) {
         Ok(value) => value,
         Err(ReplaceError::Missing) => {
-            return ToolOutput::error(format!("{display} 中没有找到要替换的内容"));
+            return Err(ToolOutput::error(format!(
+                "{display} 中没有找到要替换的内容"
+            )));
         }
         Err(ReplaceError::Ambiguous(matches)) => {
-            return ToolOutput::error(format!(
+            return Err(ToolOutput::error(format!(
                 "{display} 中匹配到 {matches} 处相同内容；请补充上下文使其唯一"
-            ));
+            )));
         }
     };
-    persist(ctx, target, path, display, &old_bytes, output.as_bytes())
+    Ok(PreparedWrite {
+        target,
+        path: path.to_path_buf(),
+        display: display.to_string(),
+        old_bytes: Some(old_bytes),
+        new_bytes: output.as_bytes().to_vec(),
+        old_text: Some(text),
+        new_text: output,
+    })
 }
 
-fn write_sync(
+fn prepare_write(
     ctx: &ToolContext,
     path: &Path,
     target: FileTarget,
     display: &str,
     content: String,
-) -> ToolOutput {
+) -> Result<PreparedWrite, ToolOutput> {
     if ctx.cancel.is_cancelled() {
-        return cancelled_output();
+        return Err(cancelled_output());
     }
-    if let Err(message) = authorize_write(ctx, target, path) {
-        return ToolOutput::error(message);
-    }
-    let old_bytes = match fs::read(path) {
+    authorize_write(ctx, target, path).map_err(ToolOutput::error)?;
+    let (old_bytes, old_text) = match fs::read(path) {
         Ok(bytes) => {
             if !ctx.read_state.is_fresh(path, &bytes) {
-                return ToolOutput::error(format!(
+                return Err(ToolOutput::error(format!(
                     "{display} 尚未读取，或读取后已被修改；请重新读取后再重写"
-                ));
+                )));
             }
-            if let Err(output) = decode_text(&bytes, display) {
-                return output;
-            }
-            Some(bytes)
+            let text = decode_text(&bytes, display)?;
+            (Some(bytes), Some(text))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if ctx.read_state.has_record(path) {
-                return ToolOutput::error(format!(
+                return Err(ToolOutput::error(format!(
                     "{display} 读取后已被删除；请先重新读取或核对是否重新创建"
-                ));
+                )));
             }
-            None
+            (None, None)
         }
-        Err(err) => return ToolOutput::error(format!("无法读取 {display}: {err}")),
+        Err(err) => return Err(ToolOutput::error(format!("无法读取 {display}: {err}"))),
     };
-    persist(
-        ctx,
+    Ok(PreparedWrite {
         target,
-        path,
-        display,
-        old_bytes.as_deref().unwrap_or_default(),
-        content.as_bytes(),
-    )
+        path: path.to_path_buf(),
+        display: display.to_string(),
+        old_bytes,
+        new_bytes: content.as_bytes().to_vec(),
+        old_text,
+        new_text: content,
+    })
 }
 
 fn authorize_write(ctx: &ToolContext, target: FileTarget, path: &Path) -> Result<(), String> {
-    plan::write_gate(ctx, target)?;
+    let gate_target = if target == FileTarget::Outside {
+        FileTarget::Workspace
+    } else {
+        target
+    };
+    plan::write_gate(ctx, gate_target)?;
     reject_git_write(path)
 }
 
-fn persist(
-    ctx: &ToolContext,
-    target: FileTarget,
-    path: &Path,
-    display: &str,
-    old: &[u8],
-    new: &[u8],
-) -> ToolOutput {
-    if let Err(err) = atomic_write(path, new) {
-        return ToolOutput::error(format!("写入 {display} 失败: {err}"));
-    }
-    ctx.read_state.record(path, new);
-    if target == FileTarget::Plan {
-        if let Some(plan) = &ctx.current_plan {
-            plan.record.blocking_lock().observed_body = Some(new.to_vec());
+async fn persist_async(ctx: ToolContext, prepared: PreparedWrite) -> ToolOutput {
+    let task = tokio::task::spawn_blocking(move || persist(&ctx, prepared)).await;
+    task.unwrap_or_else(|err| ToolOutput::error(format!("保存文件失败: {err}")))
+}
+
+fn persist(ctx: &ToolContext, prepared: PreparedWrite) -> ToolOutput {
+    if prepared.target == FileTarget::Outside {
+        let current = fs::read(&prepared.path);
+        let unchanged = match (&prepared.old_bytes, current) {
+            (None, Err(err)) if err.kind() == std::io::ErrorKind::NotFound => true,
+            (Some(old), Ok(bytes)) => *old == bytes,
+            _ => false,
+        };
+        if !unchanged {
+            return ToolOutput::error(format!(
+                "{} 在审批期间已变化，请重新读取后再修改",
+                prepared.display
+            ));
         }
     }
-    ToolOutput::ok(format!("已写入 {display}（{}）", diff_summary(old, new)))
+    let old = prepared.old_bytes.as_deref().unwrap_or_default();
+    if let Err(err) = atomic_write(&prepared.path, &prepared.new_bytes) {
+        return ToolOutput::error(format!("写入 {} 失败: {err}", prepared.display));
+    }
+    ctx.read_state.record(&prepared.path, &prepared.new_bytes);
+    if prepared.target == FileTarget::Plan {
+        if let Some(plan) = &ctx.current_plan {
+            plan.record.blocking_lock().observed_body = Some(prepared.new_bytes.clone());
+        }
+    }
+    ToolOutput::ok(format!(
+        "已写入 {}（{}）",
+        prepared.display,
+        diff_summary(old, &prepared.new_bytes)
+    ))
 }
 
 fn decode_text(bytes: &[u8], display: &str) -> Result<String, ToolOutput> {
@@ -472,6 +540,14 @@ mod tests {
 
     fn context(root: &Path, mode: RunMode, plan: Option<PlanContext>) -> ToolContext {
         ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: root.to_path_buf(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),
@@ -900,6 +976,14 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = events.clone();
         let ctx = ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: workspace,
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),
@@ -1044,6 +1128,14 @@ mod tests {
         record.submitted_body = Some(b"old".to_vec());
         let turn_state = Arc::new(crate::services::agent::tools::PlanTurnState::default());
         let ctx = ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: workspace,
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),
@@ -1221,6 +1313,14 @@ mod tests {
         let turn = Arc::new(crate::services::agent::tools::PlanTurnState::default());
         turn.require_start_before_write();
         let ctx = ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: workspace.clone(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),

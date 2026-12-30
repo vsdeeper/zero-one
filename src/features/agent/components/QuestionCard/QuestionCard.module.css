@@ -1,0 +1,38 @@
+.wrap {
+  flex: none;
+  margin-bottom: var(--app-margin-xs);
+}
+
+.card {
+  width: 100%;
+}
+
+.otherRow {
+  width: 100%;
+}
+
+.choice {
+  gap: var(--app-margin-xxs);
+}
+
+.otherChoice {
+  width: 100%;
+  margin-inline-end: 0;
+  align-items: center;
+  gap: var(--app-margin-xxs);
+}
+
+/* 输入框放进选项标签里，沿用单选/多选自己的文字间距，才能和上面的选项对齐 */
+.otherChoice > span:last-child {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+}
+
+.otherInput {
+  width: 100%;
+}
+
+.actions {
+  margin-left: auto;
+}

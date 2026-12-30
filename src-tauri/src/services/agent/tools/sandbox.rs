@@ -1,9 +1,10 @@
-//! 工具路径沙箱：解析后的路径必须位于允许的根目录内。
+//! 工具路径沙箱：解析工作区、计划文件与区外目标，并先做涉密与受保护位置检查。
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use super::sensitive::{self, Intent};
 use super::ToolContext;
 use crate::dto::agent::PlanStatus;
 use crate::services::agent::{permission, plan};
@@ -15,12 +16,14 @@ use crate::services::workspace::{
 pub enum FileTarget {
     Workspace,
     Plan,
+    Outside,
 }
 
-/// 把工具参数中的路径解析到工作区内。拒绝 `..` 逃逸和符号链接逃逸。
+/// 严格限制在工作区内，供仍只需工作区范围的内部调用。
 pub fn resolve_in_workspace(ctx: &ToolContext, raw: &str) -> Result<PathBuf, String> {
     let raw = raw.trim();
     let input = if raw.is_empty() { "." } else { raw };
+    sensitive::validate_path_form(input)?;
     let root = normalize_for_compare(&ctx.workspace_root);
     let requested = Path::new(input);
     let joined = if requested.is_absolute() {
@@ -32,7 +35,6 @@ pub fn resolve_in_workspace(ctx: &ToolContext, raw: &str) -> Result<PathBuf, Str
     if !is_allowed(ctx, &root, &lexical) {
         return Err(format!("路径 {input} 位于当前工作区之外，已拒绝访问"));
     }
-
     let resolved = resolve_existing_prefix(&lexical);
     if !is_allowed(ctx, &root, &resolved) {
         return Err(format!(
@@ -52,36 +54,35 @@ fn is_allowed(ctx: &ToolContext, root: &Path, path: &Path) -> bool {
     })
 }
 
-/// 只读工具可额外打开当前这一份计划文件，不接受计划目录内的其他路径。
+/// 只读工具可打开当前计划文件与区外路径；区外授权由调用方另行审批。
 pub async fn resolve_for_read(
     ctx: &ToolContext,
     raw: &str,
 ) -> Result<(PathBuf, FileTarget), String> {
-    match resolve_in_workspace(ctx, raw) {
-        Ok(path) => Ok((path, FileTarget::Workspace)),
-        Err(workspace_error) => {
-            let Some(plan) = &ctx.current_plan else {
-                return Err(workspace_error);
-            };
-            if matches_plan(raw, &plan.path) {
-                let record = plan.record.lock().await;
-                if !(record.status == PlanStatus::Running && record.execution_body.is_some()) {
-                    plan::validate_managed_plan_path(&record.plans_root, &plan.path, true)?;
-                }
-                return Ok((plan.path.clone(), FileTarget::Plan));
+    let raw_trimmed = raw.trim();
+    sensitive::validate_path_form(raw_trimmed)?;
+    if let Some(plan) = &ctx.current_plan {
+        if matches_plan(raw_trimmed, &plan.path) {
+            let record = plan.record.lock().await;
+            if !(record.status == PlanStatus::Running && record.execution_body.is_some()) {
+                plan::validate_managed_plan_path(&record.plans_root, &plan.path, true)?;
             }
-            Err(workspace_error)
+            return Ok((plan.path.clone(), FileTarget::Plan));
         }
     }
+    let (path, location) = resolve_generic(ctx, raw_trimmed, Intent::Read)?;
+    Ok((path, location))
 }
 
-/// 写工具先识别当前计划文件，再由放行决策判断该类目标能否写入，最后才解析工作区路径。
+/// 写工具先识别当前计划文件，再由放行决策判断该类目标能否写入，最后解析工作区或区外路径。
 pub async fn resolve_for_write(
     ctx: &ToolContext,
     raw: &str,
 ) -> Result<(PathBuf, FileTarget), String> {
+    let raw_trimmed = raw.trim();
+    sensitive::validate_path_form(raw_trimmed)?;
     if let Some(plan) = &ctx.current_plan {
-        if matches_plan(raw, &plan.path)
+        if matches_plan(raw_trimmed, &plan.path)
             && permission::check_write_kind(ctx.mode, FileTarget::Plan).is_ok()
         {
             let record = plan.record.lock().await;
@@ -93,8 +94,44 @@ pub async fn resolve_for_write(
         }
     }
     permission::check_write_kind(ctx.mode, FileTarget::Workspace)?;
-    let path = resolve_in_workspace(ctx, raw)?;
-    Ok((path, FileTarget::Workspace))
+    let (path, location) = resolve_generic(ctx, raw_trimmed, Intent::Write)?;
+    Ok((path, location))
+}
+
+fn resolve_generic(
+    ctx: &ToolContext,
+    raw: &str,
+    intent: Intent,
+) -> Result<(PathBuf, FileTarget), String> {
+    let input = if raw.is_empty() { "." } else { raw };
+    let root = normalize_for_compare(&ctx.workspace_root);
+    let requested = Path::new(input);
+    let joined = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let lexical = lexical_normalize(&joined);
+    let resolved = resolve_existing_prefix(&lexical);
+    sensitive::check_path(&lexical, &resolved, intent, &ctx.paths)?;
+    // 磁盘根拒绝与是否落在工作区内无关
+    sensitive::check_protected_location(&resolved)?;
+
+    let in_workspace = is_same_or_within(&resolved, &root);
+    let in_extra = intent == Intent::Read
+        && ctx.extra_read_roots.iter().any(|extra| {
+            let extra = normalize_for_compare(extra);
+            is_same_or_within(&resolved, &extra)
+        });
+    let target = if in_workspace || in_extra {
+        FileTarget::Workspace
+    } else {
+        FileTarget::Outside
+    };
+    if intent == Intent::Write {
+        reject_git_write(&resolved)?;
+    }
+    Ok((resolved, target))
 }
 
 fn matches_plan(raw: &str, plan_path: &Path) -> bool {
@@ -125,7 +162,7 @@ pub fn reject_git_write(path: &Path) -> Result<(), String> {
 }
 
 /// 按组件消解 `.` 与 `..`，不访问文件系统
-fn lexical_normalize(path: &Path) -> PathBuf {
+pub fn lexical_normalize(path: &Path) -> PathBuf {
     let cleaned = clean_path(path);
     let mut result = PathBuf::new();
     for component in cleaned.components() {
@@ -204,4 +241,12 @@ pub fn ensure_exists(path: &Path, display: &str) -> Result<(), String> {
     } else {
         Err(format!("路径 {display} 不存在"))
     }
+}
+
+/// 交给卡片点击打开时使用的真实路径；工作区内仍原样展示。
+pub fn display_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }

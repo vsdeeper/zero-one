@@ -25,6 +25,7 @@ export default function FileRender({
   children,
   maxHeight = false,
   autoHideScrollbar = false,
+  plain = false,
 }: FileRenderProps) {
   const themeType = useDocumentTheme();
   const bodyHeight = useToolResultBodyHeight();
@@ -85,33 +86,43 @@ export default function FileRender({
     return <code>{markdownText}</code>;
   }
 
+  const view = diffFiles ? (
+    <MultiFileDiff
+      className={styles.file}
+      oldFile={diffFiles.oldFile}
+      newFile={diffFiles.newFile}
+      options={diffOptions}
+    />
+  ) : (
+    <File className={styles.file} file={contents} options={options} />
+  );
+  const bodyClassName = autoHideScrollbar
+    ? scrollbar.visible
+      ? `${styles.body} ${styles.visible}`
+      : styles.body
+    : undefined;
+  const bodyStyle = {
+    overflow: 'auto' as const,
+    ...(maxHeight && bodyHeight.height != null ? { maxHeight: bodyHeight.height } : {}),
+  };
+
+  if (plain) {
+    return (
+      <div ref={bodyHeight.ref} className={bodyClassName} style={{ width: '100%', ...bodyStyle }}>
+        {view}
+      </div>
+    );
+  }
+
   return (
     <Card
       ref={cardRef}
       size="small"
       style={{ width: '100%' }}
-      classNames={
-        autoHideScrollbar
-          ? { body: scrollbar.visible ? `${styles.body} ${styles.visible}` : styles.body }
-          : undefined
-      }
-      styles={{
-        body: {
-          overflow: 'auto',
-          ...(maxHeight && bodyHeight.height != null ? { maxHeight: bodyHeight.height } : {}),
-        },
-      }}
+      classNames={bodyClassName ? { body: bodyClassName } : undefined}
+      styles={{ body: bodyStyle }}
     >
-      {diffFiles ? (
-        <MultiFileDiff
-          className={styles.file}
-          oldFile={diffFiles.oldFile}
-          newFile={diffFiles.newFile}
-          options={diffOptions}
-        />
-      ) : (
-        <File className={styles.file} file={contents} options={options} />
-      )}
+      {view}
     </Card>
   );
 }

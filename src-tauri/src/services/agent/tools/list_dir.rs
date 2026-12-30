@@ -2,11 +2,14 @@ use async_trait::async_trait;
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 
-use super::sandbox::{ensure_exists, resolve_in_workspace};
+use super::sandbox::{ensure_exists, resolve_for_read, FileTarget};
+use super::sensitive;
 use super::{
     cancelled_output, join_results, relative_display, string_arg, Access, Tool, ToolContext,
     ToolOutput, PATH_RESULT_LIMIT,
 };
+use crate::dto::agent::ApprovalScope;
+use crate::services::agent::permission;
 
 pub struct ListDir;
 
@@ -17,14 +20,14 @@ impl Tool for ListDir {
     }
 
     fn description(&self) -> &'static str {
-        "列出工作区内某个目录下的全部层级和条目，遵守 .gitignore。不限制深度，最多返回 1000 条，超出时优先保留浅层条目并提示缩小目录。目录以 / 结尾。path 省略时列出工作区根目录。"
+        "列出某个目录下的全部层级和条目，遵守 .gitignore，绕过涉密位置。不限制深度，最多返回 1000 条，超出时优先保留浅层条目并提示缩小目录。目录以 / 结尾。工作区内直接列出，区外目录需要用户审批。path 省略时列出工作区根目录。"
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "要列出的目录，相对于工作区根目录；省略时为工作区根目录" }
+                "path": { "type": "string", "description": "要列出的目录，相对于工作区根目录或绝对路径；省略时为工作区根目录" }
             }
         })
     }
@@ -33,13 +36,29 @@ impl Tool for ListDir {
         Access::ReadOnly
     }
 
+    async fn preauthorize(&self, ctx: &ToolContext, args: &Value) -> Result<(), ToolOutput> {
+        let path_arg = string_arg(args, "path")?;
+        let path_arg = path_arg.unwrap_or_else(|| ".".to_string());
+        let (path, target) = resolve_for_read(ctx, &path_arg)
+            .await
+            .map_err(ToolOutput::error)?;
+        ensure_exists(&path, &path_arg).map_err(ToolOutput::error)?;
+        if !path.is_dir() {
+            return Err(ToolOutput::error(format!("{path_arg} 不是目录")));
+        }
+        if target == FileTarget::Outside {
+            permission::authorize_outside_read(ctx, &path, ApprovalScope::Directory).await?;
+        }
+        Ok(())
+    }
+
     async fn run(&self, ctx: &ToolContext, args: Value) -> ToolOutput {
         let path_arg = match string_arg(&args, "path") {
             Ok(value) => value.unwrap_or_else(|| ".".to_string()),
             Err(output) => return output,
         };
-        let path = match resolve_in_workspace(ctx, &path_arg) {
-            Ok(path) => path,
+        let (path, target) = match resolve_for_read(ctx, &path_arg).await {
+            Ok(value) => value,
             Err(message) => return ToolOutput::error(message),
         };
         if let Err(message) = ensure_exists(&path, &path_arg) {
@@ -47,6 +66,13 @@ impl Tool for ListDir {
         }
         if !path.is_dir() {
             return ToolOutput::error(format!("{path_arg} 不是目录"));
+        }
+        if target == FileTarget::Outside {
+            if let Err(output) =
+                permission::authorize_outside_read(ctx, &path, ApprovalScope::Directory).await
+            {
+                return output;
+            }
         }
         let ctx = ctx.clone();
         match tokio::task::spawn_blocking(move || list(&ctx, &path, &path_arg)).await {
@@ -58,6 +84,7 @@ impl Tool for ListDir {
 
 fn list(ctx: &ToolContext, path: &std::path::Path, display: &str) -> ToolOutput {
     let root = crate::services::workspace::normalize_for_compare(&ctx.workspace_root);
+    let paths = ctx.paths.clone();
     let mut entries: Vec<(usize, String)> = Vec::new();
     let walker = WalkBuilder::new(path)
         .hidden(false)
@@ -68,7 +95,10 @@ fn list(ctx: &ToolContext, path: &std::path::Path, display: &str) -> ToolOutput 
         .ignore(true)
         .require_git(false)
         .parents(true)
-        .filter_entry(|entry| entry.file_name() != ".git")
+        .filter_entry(move |entry| {
+            entry.file_name() != ".git"
+                && !sensitive::is_blocked_for_traversal(entry.path(), &paths)
+        })
         .sort_by_file_path(|a, b| a.cmp(b))
         .build();
     for entry in walker {
@@ -136,6 +166,14 @@ mod tests {
             std::fs::write(dir.path().join(format!("src/f{index}.txt")), "x").unwrap();
         }
         let ctx = ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: dir.path().to_path_buf(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),
@@ -164,6 +202,14 @@ mod tests {
         }
         std::fs::write(dir.path().join("z.txt"), "").unwrap();
         let ctx = ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: dir.path().to_path_buf(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),

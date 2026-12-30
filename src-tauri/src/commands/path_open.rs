@@ -4,7 +4,7 @@ use crate::error::AppResult;
 use crate::services::path_open;
 use crate::state::AppState;
 
-/// 用系统默认程序打开工作区内已存在的本地文件或目录
+/// 用系统默认程序打开工作区内路径、本机计划文件或普通区外路径
 #[tauri::command]
 pub async fn open_path(
     state: State<'_, AppState>,
@@ -14,7 +14,7 @@ pub async fn open_path(
     path_open::open_requested(
         &state.agent,
         &state.workspaces,
-        &state.resolved.plans_dir,
+        &state.resolved,
         path,
         &workspace_root,
     )

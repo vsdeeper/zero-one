@@ -3,12 +3,16 @@
 //! 「什么模式能做什么」只在 [`allows`] 里定义，请求里的工具名单、调用前置检查和工具内复核都从它推导。
 //! 计划流程自身的状态闸门（撤销、锁定、先 start_plan、刷新）在 `plan.rs`，路径边界在 `tools/sandbox.rs`。
 
+use std::path::Path;
+
 use serde_json::Value;
 
-use super::tools::{resolve_for_write, FileTarget, ToolContext, ToolSet};
-use crate::dto::agent::RunMode;
+use super::outside::{OutsideCheck, OutsideOperation};
+use super::tools::sensitive;
+use super::tools::{resolve_for_write, FileTarget, ToolContext, ToolOutput, ToolSet};
+use crate::dto::agent::{ApprovalChangeDto, ApprovalDecision, ApprovalDto, ApprovalScope, RunMode};
 
-/// 单次工具调用的放行结论；M4 起加入需要用户审批的分支。
+/// 单次工具调用的放行结论；审批与提问由工具执行阶段按调用顺序处理。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow,
@@ -21,6 +25,8 @@ pub enum Capability {
     Read,
     WriteWorkspace,
     WritePlanFile,
+    RunShell,
+    AskQuestion,
     SubmitPlan,
     DiscardPlan,
     StartPlan,
@@ -42,12 +48,12 @@ pub fn allows(state: RunState, capability: Capability) -> bool {
     use Capability::*;
     let can_write = !state.refresh_required;
     match (state.mode, capability) {
-        (_, Read) => true,
+        (_, Read | AskQuestion) => true,
         (RunMode::Ask, _) => false,
-        (RunMode::Plan, WriteWorkspace | StartPlan | UpdatePlanStep) => false,
+        (RunMode::Plan, WriteWorkspace | RunShell | StartPlan | UpdatePlanStep) => false,
         (RunMode::Plan, WritePlanFile) => state.plan_active && can_write,
         (RunMode::Plan, SubmitPlan | DiscardPlan) => state.plan_active,
-        (RunMode::Execute, WriteWorkspace) => can_write,
+        (RunMode::Execute, WriteWorkspace | RunShell) => can_write,
         (RunMode::Execute, WritePlanFile) => state.plan_active && can_write,
         (RunMode::Execute, SubmitPlan | DiscardPlan | StartPlan) => state.plan_active,
         (RunMode::Execute, UpdatePlanStep) => state.plan_active && can_write,
@@ -67,7 +73,7 @@ pub fn mode_allows(mode: RunMode, capability: Capability) -> bool {
 }
 
 /// 受矩阵约束的工具及其能力；顺序也是请求中的固定顺序。写工具具备任一能力即可出现。
-const TOOL_CAPABILITIES: [(&str, &[Capability]); 10] = [
+const TOOL_CAPABILITIES: [(&str, &[Capability]); 12] = [
     ("read_file", &[Capability::Read]),
     ("list_dir", &[Capability::Read]),
     ("glob", &[Capability::Read]),
@@ -80,6 +86,8 @@ const TOOL_CAPABILITIES: [(&str, &[Capability]); 10] = [
         "write_file",
         &[Capability::WriteWorkspace, Capability::WritePlanFile],
     ),
+    ("run_shell", &[Capability::RunShell]),
+    ("ask_question", &[Capability::AskQuestion]),
     ("submit_plan", &[Capability::SubmitPlan]),
     ("discard_plan", &[Capability::DiscardPlan]),
     ("start_plan", &[Capability::StartPlan]),
@@ -128,6 +136,12 @@ pub fn check_capability(mode: RunMode, capability: Capability) -> Result<(), Str
             RunMode::Ask => "询问模式不能修改文件",
             RunMode::Execute => "当前运行模式不能修改该文件",
         },
+        Capability::RunShell => match mode {
+            RunMode::Plan => "计划模式不能运行命令",
+            RunMode::Ask => "询问模式不能运行命令",
+            RunMode::Execute => "当前阶段不能运行命令",
+        },
+        Capability::AskQuestion => "当前运行模式不能向用户提问",
         Capability::SubmitPlan => "当前运行模式不能提交计划",
         Capability::DiscardPlan => "当前运行模式不能撤销计划",
         Capability::StartPlan => "当前运行模式不能开始执行计划",
@@ -139,7 +153,7 @@ pub fn check_capability(mode: RunMode, capability: Capability) -> Result<(), Str
 /// 写工具识别出目标类型后，按运行模式判断这类目标能否写入。
 pub fn check_write_kind(mode: RunMode, target: FileTarget) -> Result<(), String> {
     let capability = match target {
-        FileTarget::Workspace => Capability::WriteWorkspace,
+        FileTarget::Workspace | FileTarget::Outside => Capability::WriteWorkspace,
         FileTarget::Plan => Capability::WritePlanFile,
     };
     check_capability(mode, capability)
@@ -175,8 +189,150 @@ async fn write_target_precheck(ctx: &ToolContext, name: &str, arguments: &str) -
     let path = args.get("path")?.as_str()?;
     match resolve_for_write(ctx, path).await {
         Ok((_, FileTarget::Plan)) => None,
-        Ok((_, FileTarget::Workspace)) => check_write_kind(ctx.mode, FileTarget::Workspace).err(),
+        Ok((_, FileTarget::Workspace | FileTarget::Outside)) => {
+            check_write_kind(ctx.mode, FileTarget::Workspace).err()
+        }
         Err(message) => Some(message),
+    }
+}
+
+enum ApprovalOutcome {
+    Allowed,
+    Denied,
+    Cancelled,
+    Unavailable,
+    Failed(String),
+}
+
+async fn request_approval(ctx: &ToolContext, approval: ApprovalDto) -> ApprovalOutcome {
+    let Some(events) = ctx.events.as_ref() else {
+        return ApprovalOutcome::Unavailable;
+    };
+    let receiver = match ctx.interaction.begin_approval(&ctx.call_id, &approval) {
+        Ok(receiver) => receiver,
+        Err(message) => return ApprovalOutcome::Failed(message),
+    };
+    events.approval_required(ctx.call_id.clone(), approval);
+    match ctx
+        .interaction
+        .wait_approval(&ctx.call_id, receiver, &ctx.cancel)
+        .await
+    {
+        Some(ApprovalDecision::Allow) => ApprovalOutcome::Allowed,
+        Some(ApprovalDecision::Deny) => ApprovalOutcome::Denied,
+        None => ApprovalOutcome::Cancelled,
+    }
+}
+
+/// 区外读取授权：已有读取授权直接执行，拒绝记录本轮生效，其余推送审批。
+pub async fn authorize_outside_read(
+    ctx: &ToolContext,
+    path: &Path,
+    scope: ApprovalScope,
+) -> Result<(), ToolOutput> {
+    match ctx.outside.check_read(&ctx.workspace_id, path, scope) {
+        OutsideCheck::Allowed => return Ok(()),
+        OutsideCheck::Denied => {
+            return Err(ToolOutput::error("用户已拒绝访问该路径，本轮不再尝试"));
+        }
+        OutsideCheck::NeedsApproval => {}
+    }
+    let display = path.to_string_lossy().to_string();
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolOutput::error("本轮已中断，未执行该工具"));
+    }
+    if ctx.events.is_none() {
+        return Err(ToolOutput::error(format!(
+            "路径 {display} 位于当前工作区之外，需要用户审批"
+        )));
+    }
+    let approval = ApprovalDto::OutsideRead {
+        path: display.clone(),
+        scope,
+        validity: "本次运行期间有效".to_string(),
+        risks: sensitive::path_risk_hints(path, false, &ctx.paths),
+    };
+    match request_approval(ctx, approval).await {
+        ApprovalOutcome::Allowed => {
+            ctx.outside
+                .record_read_grant(&ctx.workspace_id, path, scope);
+            Ok(())
+        }
+        ApprovalOutcome::Denied => {
+            ctx.outside
+                .record_denial(&ctx.workspace_id, path, OutsideOperation::Read, scope);
+            Err(ToolOutput::error(format!("用户拒绝访问 {display}")))
+        }
+        ApprovalOutcome::Cancelled => Err(ToolOutput::error("本轮已中断，未执行该工具")),
+        ApprovalOutcome::Unavailable => Err(ToolOutput::error(format!(
+            "路径 {display} 位于当前工作区之外，需要用户审批"
+        ))),
+        ApprovalOutcome::Failed(message) => Err(ToolOutput::error(message)),
+    }
+}
+
+/// shell 命令逐条审批，没有可复用的授权。
+pub async fn authorize_shell(ctx: &ToolContext, approval: ApprovalDto) -> Result<(), ToolOutput> {
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolOutput::error("本轮已中断，未执行该工具"));
+    }
+    if ctx.events.is_none() {
+        return Err(ToolOutput::error("执行命令需要用户审批"));
+    }
+    match request_approval(ctx, approval).await {
+        ApprovalOutcome::Allowed => Ok(()),
+        ApprovalOutcome::Denied => Err(ToolOutput::error("用户拒绝执行该命令")),
+        ApprovalOutcome::Cancelled => Err(ToolOutput::error("本轮已中断，未执行该工具")),
+        ApprovalOutcome::Unavailable => Err(ToolOutput::error("执行命令需要用户审批")),
+        ApprovalOutcome::Failed(message) => Err(ToolOutput::error(message)),
+    }
+}
+
+/// 区外修改每次都需要审批，批准只放行这一次。
+pub async fn authorize_outside_write(
+    ctx: &ToolContext,
+    path: &Path,
+    old_text: Option<String>,
+    new_text: String,
+) -> Result<(), ToolOutput> {
+    let display = path.to_string_lossy().to_string();
+    if ctx.outside.is_modify_denied(&ctx.workspace_id, path) {
+        return Err(ToolOutput::error("用户已拒绝修改该路径，本轮不再尝试"));
+    }
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolOutput::error("本轮已中断，未执行该工具"));
+    }
+    if ctx.events.is_none() {
+        return Err(ToolOutput::error(format!(
+            "路径 {display} 位于当前工作区之外，需要用户审批"
+        )));
+    }
+    let approval = ApprovalDto::OutsideWrite {
+        path: display.clone(),
+        change: ApprovalChangeDto {
+            path: display.clone(),
+            old_text,
+            new_text,
+        },
+        validity: "只放行这一次".to_string(),
+        risks: sensitive::path_risk_hints(path, true, &ctx.paths),
+    };
+    match request_approval(ctx, approval).await {
+        ApprovalOutcome::Allowed => Ok(()),
+        ApprovalOutcome::Denied => {
+            ctx.outside.record_denial(
+                &ctx.workspace_id,
+                path,
+                OutsideOperation::Modify,
+                ApprovalScope::File,
+            );
+            Err(ToolOutput::error(format!("用户拒绝修改 {display}")))
+        }
+        ApprovalOutcome::Cancelled => Err(ToolOutput::error("本轮已中断，未执行该工具")),
+        ApprovalOutcome::Unavailable => Err(ToolOutput::error(format!(
+            "路径 {display} 位于当前工作区之外，需要用户审批"
+        ))),
+        ApprovalOutcome::Failed(message) => Err(ToolOutput::error(message)),
     }
 }
 
@@ -196,7 +352,7 @@ mod tests {
     fn tool_names_follow_mode_plan_and_refresh_restrictions() {
         assert_eq!(
             tool_names(state(RunMode::Ask, true, false)),
-            vec!["read_file", "list_dir", "glob", "grep"]
+            vec!["read_file", "list_dir", "glob", "grep", "ask_question"]
         );
         assert_eq!(
             tool_names(state(RunMode::Plan, true, false)),
@@ -207,13 +363,14 @@ mod tests {
                 "grep",
                 "edit_file",
                 "write_file",
+                "ask_question",
                 "submit_plan",
                 "discard_plan"
             ]
         );
         assert_eq!(
             tool_names(state(RunMode::Plan, false, false)),
-            vec!["read_file", "list_dir", "glob", "grep"]
+            vec!["read_file", "list_dir", "glob", "grep", "ask_question"]
         );
         assert_eq!(
             tool_names(state(RunMode::Execute, false, false)),
@@ -223,7 +380,9 @@ mod tests {
                 "glob",
                 "grep",
                 "edit_file",
-                "write_file"
+                "write_file",
+                "run_shell",
+                "ask_question"
             ]
         );
         assert_eq!(
@@ -235,6 +394,8 @@ mod tests {
                 "grep",
                 "edit_file",
                 "write_file",
+                "run_shell",
+                "ask_question",
                 "submit_plan",
                 "discard_plan",
                 "start_plan",
@@ -248,6 +409,7 @@ mod tests {
                 "list_dir",
                 "glob",
                 "grep",
+                "ask_question",
                 "submit_plan",
                 "discard_plan",
                 "start_plan"
@@ -346,6 +508,14 @@ mod tests {
             _workspace: workspace,
             _plans: plans,
             ctx: ToolContext {
+                call_id: String::new(),
+                workspace_id: String::new(),
+                paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+                outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+                interaction: std::sync::Arc::new(
+                    crate::services::agent::interaction::InteractionBroker::new(),
+                ),
+                steer: None,
                 workspace_root,
                 extra_read_roots: Vec::new(),
                 cancel: tokio_util::sync::CancellationToken::new(),
@@ -433,5 +603,125 @@ mod tests {
                 "{state:?} 模式说明与工具名单不一致：{context}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod m4_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use crate::dto::agent::AgentEventDto;
+    use crate::services::agent::events::EventSink;
+    use crate::services::agent::interaction::InteractionBroker;
+    use crate::services::agent::outside::OutsideAccess;
+    use crate::services::agent::paths::AgentPaths;
+    use tokio_util::sync::CancellationToken;
+
+    fn context(
+        broker: Arc<InteractionBroker>,
+        emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
+    ) -> ToolContext {
+        ToolContext {
+            workspace_root: std::env::temp_dir(),
+            extra_read_roots: Vec::new(),
+            cancel: CancellationToken::new(),
+            mode: RunMode::Execute,
+            current_plan: None,
+            read_state: Arc::new(crate::services::agent::tools::ReadState::new()),
+            plan_turn: Arc::new(crate::services::agent::tools::PlanTurnState::default()),
+            events: Some(EventSink::main("s", emit)),
+            call_id: "call-1".into(),
+            paths: Arc::new(AgentPaths::isolated()),
+            outside: Arc::new(OutsideAccess::new()),
+            interaction: broker,
+            steer: None,
+            workspace_id: "w".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_grant_reused_and_denial_is_turn_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let broker = Arc::new(InteractionBroker::new());
+        let broker_emit = broker.clone();
+        let count = Arc::new(StdMutex::new(0usize));
+        let count_clone = count.clone();
+        let emit = Arc::new(move |event: AgentEventDto| {
+            if let AgentEventDto::ApprovalRequired { call_id, .. } = event {
+                *count_clone.lock().unwrap() += 1;
+                broker_emit
+                    .respond_approval(&call_id, ApprovalDecision::Allow)
+                    .unwrap();
+            }
+        });
+        let ctx = context(broker.clone(), emit);
+        authorize_outside_read(&ctx, &file, ApprovalScope::File)
+            .await
+            .unwrap();
+        authorize_outside_read(&ctx, &file, ApprovalScope::File)
+            .await
+            .unwrap();
+        assert_eq!(*count.lock().unwrap(), 1);
+
+        // 换一个路径测试拒绝；拒绝只在本轮有效
+        let other = dir.path().join("b.txt");
+        std::fs::write(&other, "x").unwrap();
+        let deny_broker = Arc::new(InteractionBroker::new());
+        let deny_emit_broker = deny_broker.clone();
+        let deny_count = Arc::new(StdMutex::new(0usize));
+        let deny_count_clone = deny_count.clone();
+        let deny_emit = Arc::new(move |event: AgentEventDto| {
+            if let AgentEventDto::ApprovalRequired { call_id, .. } = event {
+                *deny_count_clone.lock().unwrap() += 1;
+                deny_emit_broker
+                    .respond_approval(&call_id, ApprovalDecision::Deny)
+                    .unwrap();
+            }
+        });
+        let ctx = context(deny_broker, deny_emit);
+        assert!(authorize_outside_read(&ctx, &other, ApprovalScope::File)
+            .await
+            .is_err());
+        assert!(authorize_outside_read(&ctx, &other, ApprovalScope::File)
+            .await
+            .is_err());
+        assert_eq!(*deny_count.lock().unwrap(), 1);
+        ctx.outside.clear_denials();
+        // 清除后重新弹审批；这次直接取消等待，不记录拒绝
+        ctx.cancel.cancel();
+        assert!(authorize_outside_read(&ctx, &other, ApprovalScope::File)
+            .await
+            .is_err());
+        assert_eq!(*deny_count.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn modify_always_requires_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let broker = Arc::new(InteractionBroker::new());
+        let broker_emit = broker.clone();
+        let count = Arc::new(StdMutex::new(0usize));
+        let count_clone = count.clone();
+        let emit = Arc::new(move |event: AgentEventDto| {
+            if let AgentEventDto::ApprovalRequired { call_id, .. } = event {
+                *count_clone.lock().unwrap() += 1;
+                broker_emit
+                    .respond_approval(&call_id, ApprovalDecision::Allow)
+                    .unwrap();
+            }
+        });
+        let ctx = context(broker, emit);
+        authorize_outside_write(&ctx, &file, Some("x".into()), "y".into())
+            .await
+            .unwrap();
+        authorize_outside_write(&ctx, &file, Some("y".into()), "z".into())
+            .await
+            .unwrap();
+        assert_eq!(*count.lock().unwrap(), 2);
     }
 }

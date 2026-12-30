@@ -21,4 +21,6 @@ export type FileRenderProps = Partial<ComponentProps> & {
   maxHeight?: boolean;
   /** 滚动或悬停时显示滚动条，停下或离开后延迟收起 */
   autoHideScrollbar?: boolean;
+  /** 放进审批卡时不再套一层结果卡片 */
+  plain?: boolean;
 };

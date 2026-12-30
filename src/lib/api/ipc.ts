@@ -22,6 +22,8 @@ export const Command = {
   AgentStart: 'agent_start',
   AgentCancel: 'agent_cancel',
   AgentSteer: 'agent_steer',
+  AgentApprove: 'agent_approve',
+  AgentAnswer: 'agent_answer',
   AgentGetPlan: 'agent_get_plan',
   AgentExecutePlan: 'agent_execute_plan',
   WorkspaceList: 'workspace_list',

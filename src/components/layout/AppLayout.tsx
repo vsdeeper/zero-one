@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { Layout } from 'antd';
-import AppBrand from './components/AppBrand';
 import AppHeader from './components/AppHeader';
 import AppMenu from './components/AppMenu';
 import SettingsModal from './components/SettingsModal';
@@ -9,7 +8,7 @@ import { SIDER_WIDTH } from './constants';
 import type { AppLayoutProps } from './types';
 import styles from './AppLayout.module.css';
 
-/** 应用外壳：左侧栏（品牌 / 菜单 / 设置）+ 右侧固定页头与可滚动内容区 */
+/** 应用外壳：左侧栏（菜单 / 设置）+ 右侧固定页头与可滚动内容区 */
 export default function AppLayout({ items, activeKey, onSelect, title, children }: AppLayoutProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const activeTitle = title ?? items.find((item) => item.key === activeKey)?.label;
@@ -17,7 +16,6 @@ export default function AppLayout({ items, activeKey, onSelect, title, children 
   return (
     <Layout className={styles.layout}>
       <Layout.Sider width={SIDER_WIDTH} trigger={null} className={styles.sider}>
-        <AppBrand />
         <AppMenu items={items} activeKey={activeKey} onSelect={onSelect} />
         <div className={styles.settings}>
           <SettingsEntry onClick={() => setSettingsOpen(true)} />

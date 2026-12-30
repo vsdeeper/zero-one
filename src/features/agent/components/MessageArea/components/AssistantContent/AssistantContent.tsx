@@ -20,9 +20,13 @@ function AssistantContent({
   startedAt,
   endedAt,
   limitReached,
+  onApprove,
 }: AssistantContentProps) {
   // 有可收起的过程内容时，外层标题才提供折叠
   const collapsible = parts.some((_, index) => isProcessPart(parts, index));
+  const forceExpanded = parts.some(
+    (part) => part.kind === 'tool' && part.approvalStatus === 'pending',
+  );
   const now = useNow(
     streaming && parts.some((part) => part.kind === 'reasoning' && part.endedAt == null),
   );
@@ -33,6 +37,7 @@ function AssistantContent({
       endedAt={endedAt}
       streaming={streaming}
       collapsible={collapsible}
+      forceExpanded={forceExpanded}
     >
       {(expanded) => (
         <Flex vertical gap="var(--app-margin-sm)" style={{ width: '100%' }}>
@@ -50,7 +55,7 @@ function AssistantContent({
             const process = isProcessPart(parts, index);
             if (!expanded && process) return null;
             if (part.kind === 'tool') {
-              return <ToolCallCard key={part.id} part={part} />;
+              return <ToolCallCard key={part.id} part={part} onApprove={onApprove} />;
             }
             if (part.kind === 'reasoning') {
               const loading = streaming && last;

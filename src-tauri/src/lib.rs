@@ -11,7 +11,10 @@ pub mod settings;
 pub mod shell;
 pub mod state;
 
-use commands::agent::{agent_cancel, agent_execute_plan, agent_get_plan, agent_start, agent_steer};
+use commands::agent::{
+    agent_answer, agent_approve, agent_cancel, agent_execute_plan, agent_get_plan, agent_start,
+    agent_steer,
+};
 use commands::color_picker::{apply_color_picker_prefs, start_color_pick};
 use commands::health::db_status;
 use commands::path_open::open_path;
@@ -152,6 +155,8 @@ pub fn run() {
             list_provider_models,
             agent_start,
             agent_steer,
+            agent_approve,
+            agent_answer,
             agent_cancel,
             agent_get_plan,
             agent_execute_plan,

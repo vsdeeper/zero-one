@@ -7,6 +7,7 @@ use std::sync::Arc;
 use futures_util::future::join_all;
 use futures_util::FutureExt;
 use futures_util::StreamExt;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::config::AgentConfig;
@@ -16,11 +17,15 @@ use super::context::{
     MODE_CONTEXT_PREFIX, PLAN_CONTEXT_PREFIX, WORKSPACE_CONTEXT_PREFIX,
 };
 use super::events::EventSink;
+use super::interaction::InteractionBroker;
+use super::outside::OutsideAccess;
+use super::paths::AgentPaths;
 use super::permission::{self, Decision, RunState};
 use super::plan;
+use super::request_log::ModelRequestLog;
 pub use super::steer::{SteerEntry, SteerQueue, SteerSource};
 use super::tools::{PlanContext, PlanTurnState, ReadState, ToolContext, ToolOutput, ToolSet};
-use crate::dto::agent::{PlanStatus, RunMode};
+use crate::dto::agent::{PlanStatus, RunMode, ToolResultMetaDto};
 use crate::error::AppError;
 use crate::services::llm::{Item, ModelAdapter, ModelRequest, StopReason, StreamEvent};
 
@@ -28,6 +33,10 @@ use crate::services::llm::{Item, ModelAdapter, ModelRequest, StopReason, StreamE
 #[derive(Debug, Clone)]
 pub struct RunContext {
     pub workspace_root: PathBuf,
+    pub workspace_id: String,
+    pub paths: Arc<AgentPaths>,
+    pub outside: Arc<OutsideAccess>,
+    pub interaction: Arc<InteractionBroker>,
     pub read_state: Arc<ReadState>,
     pub current_plan: Option<PlanContext>,
     pub plan_turn: Arc<PlanTurnState>,
@@ -46,6 +55,10 @@ impl RunContext {
     pub fn with_read_state(workspace_root: PathBuf, read_state: Arc<ReadState>) -> Self {
         Self {
             workspace_root,
+            workspace_id: String::new(),
+            paths: Arc::new(AgentPaths::isolated()),
+            outside: Arc::new(OutsideAccess::new()),
+            interaction: Arc::new(InteractionBroker::new()),
             read_state,
             current_plan: None,
             plan_turn: Arc::new(PlanTurnState::default()),
@@ -53,6 +66,26 @@ impl RunContext {
             generating: Arc::new(AtomicBool::new(false)),
             steer_interruptible: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_workspace(mut self, id: String) -> Self {
+        self.workspace_id = id;
+        self
+    }
+
+    pub fn with_paths(mut self, paths: Arc<AgentPaths>) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    pub fn with_outside(mut self, outside: Arc<OutsideAccess>) -> Self {
+        self.outside = outside;
+        self
+    }
+
+    pub fn with_interaction(mut self, interaction: Arc<InteractionBroker>) -> Self {
+        self.interaction = interaction;
+        self
     }
 
     pub fn with_plan(mut self, plan: Option<PlanContext>) -> Self {
@@ -131,6 +164,12 @@ pub async fn run(
         read_state: runtime.read_state.clone(),
         plan_turn: runtime.plan_turn.clone(),
         events: Some(events.clone()),
+        call_id: String::new(),
+        paths: runtime.paths.clone(),
+        outside: runtime.outside.clone(),
+        interaction: runtime.interaction.clone(),
+        steer: Some(steer.clone()),
+        workspace_id: runtime.workspace_id.clone(),
     };
     let mut hit_max_turns = false;
     let mut cancelled = false;
@@ -191,6 +230,7 @@ pub async fn run(
         let mut stop_reason = StopReason::Stop;
         let mut interrupted = false;
 
+        let mut request_log = ModelRequestLog::start(&events, turn, &config.model);
         let stream_fut = adapter.stream(request, generation.clone());
         tokio::pin!(stream_fut);
         let stream_started = loop {
@@ -199,6 +239,7 @@ pub async fn run(
                 _ = cancel.cancelled() => {
                     runtime.set_generating(false);
                     runtime.set_steer_interruptible(false);
+                    request_log.stopped("用户取消");
                     cancelled = true;
                     break 'turns;
                 }
@@ -218,6 +259,7 @@ pub async fn run(
             let mut stream = match result {
                 Ok(stream) => stream,
                 Err(error) => {
+                    request_log.failed(&error);
                     runtime.set_generating(false);
                     runtime.set_steer_interruptible(false);
                     discard_steer(&steer, &events).await;
@@ -269,6 +311,14 @@ pub async fn run(
                 let Some(event) = next else {
                     break;
                 };
+                if matches!(
+                    event,
+                    Ok(StreamEvent::TextDelta(_)
+                        | StreamEvent::ReasoningDelta(_)
+                        | StreamEvent::ToolCall { .. })
+                ) {
+                    request_log.output();
+                }
                 match event {
                     Ok(StreamEvent::TextDelta(text)) => {
                         assistant_text.push_str(&text);
@@ -307,6 +357,7 @@ pub async fn run(
                         break;
                     }
                     Err(error) => {
+                        request_log.failed(&error);
                         runtime.set_generating(false);
                         runtime.set_steer_interruptible(false);
                         append_assistant_turn(
@@ -336,6 +387,11 @@ pub async fn run(
         );
 
         if cancel.is_cancelled() || (stop_reason == StopReason::Cancelled && !interrupted) {
+            request_log.stopped(if cancel.is_cancelled() {
+                "用户取消"
+            } else {
+                "上游中断"
+            });
             runtime.set_generating(false);
             runtime.set_steer_interruptible(false);
             pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
@@ -344,6 +400,7 @@ pub async fn run(
         }
 
         if interrupted {
+            request_log.stopped("插话打断");
             runtime.set_generating(false);
             runtime.set_steer_interruptible(false);
             // 中断前的思考与正文保留；尚未执行的工具调用补齐结果，再注入插话发起新请求
@@ -369,6 +426,7 @@ pub async fn run(
         }
 
         if let Some(error) = incomplete_stop_error(stop_reason) {
+            request_log.failed(&error);
             runtime.set_generating(false);
             runtime.set_steer_interruptible(false);
             pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
@@ -620,7 +678,15 @@ async fn skip_tools_for_steer(steer: &SteerQueue) -> bool {
     !steer.lock().await.is_empty()
 }
 
-/// 先按调用顺序逐个做放行判断，再执行放行的调用；同一批只读工具并发执行，结果按调用顺序返回。
+fn parse_tool_arguments(arguments: &str) -> Result<Value, ToolOutput> {
+    if arguments.trim().is_empty() {
+        return Ok(Value::Object(Default::default()));
+    }
+    serde_json::from_str::<Value>(arguments)
+        .map_err(|err| ToolOutput::error(format!("工具参数不是合法的 JSON: {err}")))
+}
+
+/// 先按调用顺序逐个做前置检查；只读批次先按顺序完成审批再并发执行，串行批次轮到调用时才审批。
 /// 被拒绝的调用只把错误作为工具结果交回模型，不在界面展示成已尝试的工具调用。
 async fn execute_batch(
     ctx: &ToolContext,
@@ -649,7 +715,7 @@ async fn execute_batch(
         outputs.push(
             match permission::check_call(ctx, tool_set, name, arguments).await {
                 Decision::Allow => None,
-                Decision::Deny(message) => Some(ToolOutput::error(message)),
+                Decision::Deny(message) => Some(ToolOutput::hidden_error(message)),
             },
         );
     }
@@ -663,23 +729,74 @@ async fn execute_batch(
         );
     };
     if all_readonly {
-        let mut indices = Vec::new();
-        let mut tasks = Vec::new();
+        let mut pending: Vec<(usize, ToolContext, String, String, Value)> = Vec::new();
         for (index, (id, name, arguments)) in calls.iter().enumerate() {
             if outputs[index].is_some() {
                 continue;
             }
+            if ctx.cancel.is_cancelled() {
+                outputs[index] = Some(ToolOutput::hidden_error("本轮已中断，未执行该工具"));
+                continue;
+            }
+            let Some(tool) = tool_set.get(name) else {
+                outputs[index] = Some(ToolOutput::hidden_error(format!("未知工具 {name}")));
+                continue;
+            };
+            let call_ctx = ctx.for_call(id);
             start(id, name, arguments);
+            let value = match parse_tool_arguments(arguments) {
+                Ok(value) => value,
+                Err(output) => {
+                    events.tool_finished(
+                        (*id).clone(),
+                        output.output.clone(),
+                        output.is_error,
+                        output.meta.clone(),
+                    );
+                    outputs[index] = Some(output);
+                    continue;
+                }
+            };
+            match tool.preauthorize(&call_ctx, &value).await {
+                Ok(()) => {
+                    pending.push((
+                        index,
+                        call_ctx,
+                        (*name).clone(),
+                        (*arguments).clone(),
+                        value,
+                    ));
+                }
+                Err(output) => {
+                    if !output.hidden {
+                        events.tool_finished(
+                            (*id).clone(),
+                            output.output.clone(),
+                            output.is_error,
+                            output.meta.clone(),
+                        );
+                    }
+                    outputs[index] = Some(output);
+                }
+            }
+        }
+        let mut indices = Vec::new();
+        let mut tasks = Vec::new();
+        for (index, call_ctx, name, arguments, _value) in pending {
             let tools = (*tool_set).clone();
-            let ctx = ctx.clone();
-            let name = (*name).clone();
-            let arguments = (*arguments).clone();
-            let id = (*id).clone();
+            let id = calls[index].0.clone();
             let events = events.clone();
             indices.push(index);
             tasks.push(async move {
-                let output = tools.execute(&ctx, &name, &arguments).await;
-                events.tool_finished(id, output.output.clone(), output.is_error);
+                let output = tools.execute(&call_ctx, &name, &arguments).await;
+                if !output.hidden {
+                    events.tool_finished(
+                        id,
+                        output.output.clone(),
+                        output.is_error,
+                        output.meta.clone(),
+                    );
+                }
                 output
             });
         }
@@ -687,19 +804,48 @@ async fn execute_batch(
             outputs[index] = Some(output);
         }
     } else {
+        let mut skip_reason: Option<String> = None;
         for (index, (id, name, arguments)) in calls.iter().enumerate() {
             if outputs[index].is_some() {
                 continue;
             }
+            if let Some(reason) = &skip_reason {
+                outputs[index] = Some(ToolOutput::hidden_error(reason.clone()));
+                continue;
+            }
+            if ctx.cancel.is_cancelled() {
+                outputs[index] = Some(ToolOutput::hidden_error("本轮已中断，未执行该工具"));
+                continue;
+            }
             start(id, name, arguments);
-            let output = tool_set.execute(ctx, name, arguments).await;
-            events.tool_finished((*id).clone(), output.output.clone(), output.is_error);
+            let call_ctx = ctx.for_call(id);
+            let output = tool_set.execute(&call_ctx, name, arguments).await;
+            let timed_out = matches!(
+                output.meta,
+                Some(ToolResultMetaDto::Shell {
+                    timed_out: true,
+                    ..
+                })
+            );
+            if !output.hidden {
+                events.tool_finished(
+                    (*id).clone(),
+                    output.output.clone(),
+                    output.is_error,
+                    output.meta.clone(),
+                );
+            }
             outputs[index] = Some(output);
+            if timed_out {
+                skip_reason = Some("因前面的命令超时，未执行该工具".to_string());
+            }
         }
     }
     outputs
         .into_iter()
-        .map(|output| output.expect("每个调用都已放行执行或被拒绝"))
+        .map(|output| {
+            output.unwrap_or_else(|| ToolOutput::hidden_error("本轮已中断，未执行该工具"))
+        })
         .collect()
 }
 
@@ -801,7 +947,7 @@ fn pair_and_report(
                 arguments.clone(),
                 workspace_root.to_string_lossy().into_owned(),
             );
-            events.tool_finished(id.clone(), output.to_string(), true);
+            events.tool_finished(id.clone(), output.to_string(), true, None);
         }
     }
     pair_tool_results(items, tool_calls, output);
@@ -943,6 +1089,14 @@ mod tests {
         );
         record.status = PlanStatus::Discarded;
         let ctx = ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: dir.path().to_path_buf(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),
@@ -970,7 +1124,10 @@ mod tests {
             .map(|tool| tool.name)
             .collect();
 
-        assert_eq!(names, vec!["read_file", "list_dir", "glob", "grep"]);
+        assert_eq!(
+            names,
+            vec!["read_file", "list_dir", "glob", "grep", "ask_question"]
+        );
     }
 
     #[tokio::test]
@@ -2312,5 +2469,330 @@ mod tests {
             vec!["问|先补充".to_string(), "问|先补充|再纠正".to_string()]
         );
         assert!(has_assistant_text(&outcome.items, "再答"));
+    }
+
+    #[tokio::test]
+    async fn outside_read_emits_tool_started_before_approval_and_resumes() {
+        use crate::dto::agent::{AgentEventDto, ApprovalDecision};
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("note.txt");
+        std::fs::write(&outside_file, "outside-ok").unwrap();
+
+        let adapter = Arc::new(ScriptedAdapter {
+            rounds: StdMutex::new(vec![
+                vec![StreamEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({ "path": outside_file.to_string_lossy() })
+                        .to_string(),
+                }],
+                vec![
+                    StreamEvent::TextDelta("读完".into()),
+                    StreamEvent::Done {
+                        stop_reason: StopReason::Stop,
+                    },
+                ],
+            ]),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let broker = Arc::new(InteractionBroker::new());
+        let broker_emit = broker.clone();
+        let log = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let log_clone = log.clone();
+        let events = EventSink::main(
+            "s1",
+            Arc::new(move |event| match &event {
+                AgentEventDto::ToolStarted { call_id, .. } => {
+                    log_clone.lock().unwrap().push(format!("started:{call_id}"));
+                }
+                AgentEventDto::ApprovalRequired { call_id, .. } => {
+                    log_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("approval:{call_id}"));
+                    broker_emit
+                        .respond_approval(call_id, ApprovalDecision::Allow)
+                        .unwrap();
+                }
+                AgentEventDto::ToolFinished { call_id, .. } => {
+                    log_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("finished:{call_id}"));
+                }
+                _ => {}
+            }),
+        );
+        let mut config =
+            AgentConfig::readonly_main_agent("deepseek", "deepseek-flash", false, None);
+        config.max_turns = 4;
+        let runtime = RunContext::new(workspace.path().to_path_buf())
+            .with_workspace("w".into())
+            .with_paths(Arc::new(AgentPaths::isolated()))
+            .with_outside(Arc::new(OutsideAccess::new()))
+            .with_interaction(broker);
+        let outcome = run(
+            config,
+            vec![Item::User {
+                text: "读区外文件".into(),
+            }],
+            adapter,
+            CancellationToken::new(),
+            events,
+            super::super::steer::new_queue(),
+            runtime,
+        )
+        .await
+        .unwrap();
+        assert!(has_assistant_text(&outcome.items, "读完"));
+        assert!(outcome.items.iter().any(|item| matches!(
+            item,
+            Item::ToolResult { output, is_error: false, .. } if output.contains("outside-ok")
+        )));
+        let log = log.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                "started:c1".to_string(),
+                "approval:c1".to_string(),
+                "finished:c1".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_timeout_skips_later_calls_without_tool_events() {
+        use crate::dto::agent::{AgentEventDto, ApprovalDecision};
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "x").unwrap();
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 5"
+        } else {
+            "sleep 5"
+        };
+        let adapter = Arc::new(ScriptedAdapter {
+            rounds: StdMutex::new(vec![
+                vec![
+                    StreamEvent::ToolCall {
+                        id: "c1".into(),
+                        name: "run_shell".into(),
+                        arguments: serde_json::json!({
+                            "command": command,
+                            "timeout_seconds": 1
+                        })
+                        .to_string(),
+                    },
+                    StreamEvent::ToolCall {
+                        id: "c2".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a.txt"}"#.into(),
+                    },
+                ],
+                vec![
+                    StreamEvent::TextDelta("结束".into()),
+                    StreamEvent::Done {
+                        stop_reason: StopReason::Stop,
+                    },
+                ],
+            ]),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let broker = Arc::new(InteractionBroker::new());
+        let broker_emit = broker.clone();
+        let log = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let log_clone = log.clone();
+        let events = EventSink::main(
+            "s1",
+            Arc::new(move |event| match event {
+                AgentEventDto::ToolStarted { call_id, .. } => {
+                    log_clone.lock().unwrap().push(format!("started:{call_id}"));
+                }
+                AgentEventDto::ApprovalRequired { call_id, .. } => {
+                    log_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("approval:{call_id}"));
+                    let _ = broker_emit.respond_approval(&call_id, ApprovalDecision::Allow);
+                }
+                AgentEventDto::ToolFinished { call_id, .. } => {
+                    log_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("finished:{call_id}"));
+                }
+                _ => {}
+            }),
+        );
+        let mut config = AgentConfig::main_agent(
+            "deepseek",
+            "deepseek-flash",
+            false,
+            None,
+            RunMode::Execute,
+            false,
+        );
+        config.max_turns = 4;
+        let runtime = RunContext::new(workspace.path().to_path_buf())
+            .with_workspace("w".into())
+            .with_paths(Arc::new(AgentPaths::isolated()))
+            .with_outside(Arc::new(OutsideAccess::new()))
+            .with_interaction(broker);
+        let outcome = run(
+            config,
+            vec![Item::User { text: "跑".into() }],
+            adapter,
+            CancellationToken::new(),
+            events,
+            super::super::steer::new_queue(),
+            runtime,
+        )
+        .await
+        .unwrap();
+        assert!(has_assistant_text(&outcome.items, "结束"));
+        let results: Vec<_> = outcome
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::ToolResult {
+                    call_id,
+                    output,
+                    is_error,
+                } => Some((call_id.as_str(), output.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, "c1");
+        assert!(results[0].2 && results[0].1.contains("超时"));
+        assert_eq!(results[1].0, "c2");
+        assert!(results[1].2 && results[1].1.contains("未执行"));
+        let log = log.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                "started:c1".to_string(),
+                "approval:c1".to_string(),
+                "finished:c1".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_during_approval_injects_after_batch_and_continues() {
+        use crate::dto::agent::{AgentEventDto, ApprovalDecision};
+        let workspace = tempfile::tempdir().unwrap();
+        let command = if cfg!(windows) {
+            "Write-Output approved"
+        } else {
+            "printf approved"
+        };
+        let adapter = Arc::new(ScriptedAdapter {
+            rounds: StdMutex::new(vec![
+                vec![
+                    StreamEvent::ToolCall {
+                        id: "c1".into(),
+                        name: "run_shell".into(),
+                        arguments: serde_json::json!({
+                            "command": command,
+                            "timeout_seconds": 30
+                        })
+                        .to_string(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolCalls,
+                    },
+                ],
+                vec![
+                    StreamEvent::TextDelta("已停下，等你决定。".into()),
+                    StreamEvent::Done {
+                        stop_reason: StopReason::Stop,
+                    },
+                ],
+            ]),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let broker = Arc::new(InteractionBroker::new());
+        let approval_call = Arc::new(StdMutex::new(None::<String>));
+        let approval_clone = approval_call.clone();
+        let events = EventSink::main(
+            "s1",
+            Arc::new(move |event| {
+                if let AgentEventDto::ApprovalRequired { call_id, .. } = event {
+                    *approval_clone.lock().unwrap() = Some(call_id);
+                }
+            }),
+        );
+        let mut config = AgentConfig::main_agent(
+            "deepseek",
+            "deepseek-flash",
+            false,
+            None,
+            RunMode::Execute,
+            false,
+        );
+        config.max_turns = 4;
+        let runtime = RunContext::new(workspace.path().to_path_buf())
+            .with_workspace("w".into())
+            .with_paths(Arc::new(AgentPaths::isolated()))
+            .with_outside(Arc::new(OutsideAccess::new()))
+            .with_interaction(broker.clone());
+        let steer = super::super::steer::new_queue();
+        let run_steer = steer.clone();
+        let handle = tokio::spawn(async move {
+            run(
+                config,
+                vec![Item::User {
+                    text: "看一下路径".into(),
+                }],
+                adapter,
+                CancellationToken::new(),
+                events,
+                run_steer,
+                runtime,
+            )
+            .await
+        });
+
+        let call_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(call_id) = approval_call.lock().unwrap().clone() {
+                    break call_id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("应进入审批等待");
+        {
+            let mut queue = steer.lock().await;
+            queue.push(SteerEntry {
+                id: "st1".into(),
+                text: "先停一下，等我决定".into(),
+                source: SteerSource::User,
+            });
+            queue.push(SteerEntry {
+                id: "st2".into(),
+                text: "先停一下，等我决定".into(),
+                source: SteerSource::User,
+            });
+        }
+        broker
+            .respond_approval(&call_id, ApprovalDecision::Allow)
+            .unwrap();
+        let outcome = handle.await.unwrap().unwrap();
+        let users: Vec<_> = outcome
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            users,
+            vec!["看一下路径", "先停一下，等我决定", "先停一下，等我决定"]
+        );
+        assert!(has_assistant_text(&outcome.items, "已停下，等你决定。"));
     }
 }

@@ -4,17 +4,36 @@ import { createWrapper } from '@tests/render';
 import { setProvidersSettings } from '@/components/model-providers/store';
 import { IpcError, type AgentEventDto } from '@/lib/api';
 
-const { startAgent, cancelAgent, steerAgent, executeAgentPlan, getAgentPlan } = vi.hoisted(() => ({
+const {
+  startAgent,
+  cancelAgent,
+  steerAgent,
+  executeAgentPlan,
+  getAgentPlan,
+  approveAgent,
+  answerAgent,
+} = vi.hoisted(() => ({
   startAgent: vi.fn(),
   cancelAgent: vi.fn(async () => undefined),
   steerAgent: vi.fn(),
   executeAgentPlan: vi.fn(),
   getAgentPlan: vi.fn(),
+  approveAgent: vi.fn(async () => undefined),
+  answerAgent: vi.fn(async () => undefined),
 }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
-  return { ...actual, startAgent, cancelAgent, steerAgent, executeAgentPlan, getAgentPlan };
+  return {
+    ...actual,
+    startAgent,
+    cancelAgent,
+    steerAgent,
+    executeAgentPlan,
+    getAgentPlan,
+    approveAgent,
+    answerAgent,
+  };
 });
 
 import { useAgentChat } from './use-agent-chat';
@@ -40,6 +59,10 @@ describe('useAgentChat', () => {
     steerAgent.mockReset();
     executeAgentPlan.mockReset();
     getAgentPlan.mockReset();
+    approveAgent.mockReset();
+    answerAgent.mockReset();
+    approveAgent.mockResolvedValue(undefined);
+    answerAgent.mockResolvedValue(undefined);
     steerAgent.mockResolvedValue('queued');
     await setProvidersSettings({ items: [{ id: 'deepseek', models: [flashModel] }] });
   });
@@ -397,6 +420,8 @@ describe('useAgentChat', () => {
       content: '补充',
       status: 'injected',
     });
+    // 本轮已结束，不再显示等待中的回复
+    expect(result.current.messages.at(-1)?.role).toBe('system');
   });
 
   it('启动失败后再次发送，迟到的注入事件仍能改回已注入', async () => {
@@ -451,6 +476,8 @@ describe('useAgentChat', () => {
       content: '补充',
       status: 'injected',
     });
+    // 只有失败轮与新一轮各一则回复，迟到事件不新增
+    expect(result.current.messages.filter((item) => item.role === 'assistant')).toHaveLength(2);
     const last = result.current.messages.at(-1);
     expect(last?.role).toBe('assistant');
     if (last?.role === 'assistant') {
@@ -613,6 +640,7 @@ describe('useAgentChat', () => {
         callId: 'c1',
         output: '内容',
         isError: false,
+        meta: null,
       });
       emit?.({ ...base(), kind: 'limitReached' });
     });

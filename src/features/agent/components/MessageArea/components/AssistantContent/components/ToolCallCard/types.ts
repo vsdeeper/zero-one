@@ -1,7 +1,12 @@
+import type { ApprovalDecision } from '@/lib/api';
 import type { ChatPart } from '../../../../../../types';
+
+/** 提交某个工具调用的审批决定 */
+export type ApproveHandler = (callId: string, decision: ApprovalDecision) => Promise<void>;
 
 export type ToolCallCardProps = {
   part: ChatPart;
+  onApprove: ApproveHandler;
 };
 
 /** 工具卡片中的一段文字；正则表达式、文件名模式用代码样式与普通文字区分 */

@@ -1,3 +1,4 @@
+import type { ApprovalDto, QuestionAnswerDto, QuestionDto, ToolResultMetaDto } from '@/lib/api';
 import type { ReasoningTier } from '@/types/provider';
 import type { AgentChatController } from './hooks/use-agent-chat';
 
@@ -12,6 +13,16 @@ export type ChatPartKind = 'text' | 'reasoning' | 'tool';
 
 export type ToolCallStatus = 'loading' | 'success' | 'error';
 
+export type ApprovalStatus = 'pending' | 'allowed' | 'denied' | 'cancelled';
+
+/** 提问卡一道题的本地草稿；其他选项单独标记，便于区分未填写 */
+export type QuestionDraft = {
+  selected: number[];
+  otherSelected: boolean;
+  otherText: string;
+  skipped: boolean;
+};
+
 /** 助手流式输出的一段；同类型连续增量留在本段，类型切换则新开一段 */
 export type ChatPart = {
   id: string;
@@ -25,7 +36,15 @@ export type ChatPart = {
   /** 这次工具调用执行时使用的工作区根路径 */
   workspaceRoot?: string;
   output?: string;
+  /** shell 执行中的实时输出，结束时以 output 为准 */
+  liveOutput?: string;
   toolStatus?: ToolCallStatus;
+  approval?: ApprovalDto;
+  approvalStatus?: ApprovalStatus;
+  questions?: QuestionDto[];
+  questionAnswers?: QuestionAnswerDto[];
+  questionEndedByMessage?: boolean;
+  meta?: ToolResultMetaDto;
 };
 
 export type UserChatMessage = {
@@ -44,6 +63,10 @@ export type SteerChatMessage = {
   steerId: string;
   content: string;
   status: SteerStatus;
+  /** 等待审批期间发出的插话：不显示分隔线，改为系统提示 */
+  waitingApproval?: boolean;
+  /** 结束提问等待的插话：不显示分隔线 */
+  endsQuestion?: boolean;
   streaming: false;
 };
 

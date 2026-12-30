@@ -5,9 +5,14 @@ import type { AgentModelParamsDto } from './bindings/AgentModelParamsDto';
 import type { AgentStartRequestDto } from './bindings/AgentStartRequestDto';
 import type { AgentSteerOutcome } from './bindings/AgentSteerOutcome';
 import type { AgentSteerRequestDto } from './bindings/AgentSteerRequestDto';
+import type { ApprovalDecision } from './bindings/ApprovalDecision';
+import type { ApprovalDto } from './bindings/ApprovalDto';
 import type { PlanDetailDto } from './bindings/PlanDetailDto';
 import type { PlanDto } from './bindings/PlanDto';
+import type { QuestionAnswerDto } from './bindings/QuestionAnswerDto';
+import type { QuestionDto } from './bindings/QuestionDto';
 import type { RunMode } from './bindings/RunMode';
+import type { ToolResultMetaDto } from './bindings/ToolResultMetaDto';
 import { call, Command, IpcError, toErrorMessage } from './ipc';
 
 export type {
@@ -17,9 +22,14 @@ export type {
   AgentStartRequestDto,
   AgentSteerOutcome,
   AgentSteerRequestDto,
+  ApprovalDecision,
+  ApprovalDto,
   PlanDetailDto,
   PlanDto,
+  QuestionAnswerDto,
+  QuestionDto,
   RunMode,
+  ToolResultMetaDto,
 };
 
 function toIpcError(error: unknown): IpcError {
@@ -75,6 +85,24 @@ export async function executeAgentPlan(
   } catch (error) {
     throw toIpcError(error);
   }
+}
+
+/** 对挂起的审批作出决定 */
+export function approveAgent(
+  sessionId: string,
+  callId: string,
+  decision: ApprovalDecision,
+): Promise<void> {
+  return call<void>(Command.AgentApprove, { sessionId, callId, decision });
+}
+
+/** 在提问卡上点继续提交逐题回答 */
+export function answerAgent(
+  sessionId: string,
+  callId: string,
+  answers: QuestionAnswerDto[],
+): Promise<void> {
+  return call<void>(Command.AgentAnswer, { sessionId, callId, answers });
 }
 
 /** 取消指定会话的指定轮次；启动尚未登记时由后端记下 */

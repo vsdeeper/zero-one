@@ -1,0 +1,28 @@
+.lead {
+  color: var(--app-color-text-tertiary);
+  font-size: var(--app-font-size-sm);
+  line-height: var(--app-line-height-sm);
+  overflow-wrap: anywhere;
+}
+
+.path,
+.path:global(.ant-typography) {
+  font-family: var(--app-font-family-code);
+  font-size: var(--app-font-size-sm);
+  line-height: var(--app-line-height-sm);
+  overflow-wrap: anywhere;
+}
+
+.path:global(.ant-typography.ant-typography-link) {
+  color: var(--app-color-text-tertiary);
+}
+
+.path:global(.ant-typography.ant-typography-link):hover {
+  color: var(--app-color-text-quaternary);
+}
+
+.validity {
+  color: var(--app-color-text-quaternary);
+  font-size: var(--app-font-size-sm);
+  font-weight: normal;
+}

@@ -128,8 +128,10 @@ mod tests {
         };
         assert_eq!(
             names(RunMode::Ask, true),
-            vec!["read_file", "list_dir", "glob", "grep"]
+            vec!["read_file", "list_dir", "glob", "grep", "ask_question"]
         );
+        assert!(names(RunMode::Plan, true).contains(&"ask_question".to_string()));
+        assert!(!names(RunMode::Ask, true).contains(&"run_shell".to_string()));
         assert!(names(RunMode::Plan, true).contains(&"submit_plan".to_string()));
         assert!(names(RunMode::Plan, true).contains(&"discard_plan".to_string()));
         assert!(!names(RunMode::Plan, true).contains(&"run_shell".to_string()));

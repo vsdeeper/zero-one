@@ -36,10 +36,6 @@ export const FILE_RENDER_SPACING_CSS = `
   overflow: visible;
   contain: none;
 }
-[data-column-number] {
-  padding-left: 0;
-  padding-inline: 0;
-}
 [data-line] {
   padding-left: var(--app-padding-sm);
   padding-right: 0;

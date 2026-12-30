@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App } from 'antd';
 import { useProvidersSettings } from '@/components/model-providers';
 import {
+  answerAgent,
+  approveAgent,
   cancelAgent,
   executeAgentPlan,
   getAgentPlan,
@@ -11,14 +13,21 @@ import {
   toErrorMessage,
   type AgentEventDto,
   type AgentModelParamsDto,
+  type ApprovalDto,
+  type ApprovalDecision,
   type PlanDto,
+  type QuestionDto,
   type RunMode,
+  type ToolResultMetaDto,
 } from '@/lib/api';
 import type { ReasoningTier } from '@/types/provider';
 import {
   appendAssistantPart,
+  capOutput,
   closeAssistantParts,
   createChatId,
+  draftToAnswer,
+  emptyQuestionDrafts,
   findProviderModel,
   listChatCascaderOptions,
   listChatModelOptions,
@@ -29,7 +38,13 @@ import {
   toChatCascaderValue,
 } from '../utils';
 import { MAIN_AGENT_ID } from '../constants';
-import type { AssistantChatMessage, ChatMessage, ChatPart, ChatPartKind } from '../types';
+import type {
+  AssistantChatMessage,
+  ChatMessage,
+  ChatPart,
+  ChatPartKind,
+  QuestionDraft,
+} from '../types';
 
 function newAssistant(now: number): AssistantChatMessage {
   return {
@@ -52,7 +67,8 @@ function closeStreamingAssistant(message: AssistantChatMessage, now: number): As
           ? {
               ...part,
               toolStatus: 'error',
-              output: part.output ?? '本轮已中断',
+              output: part.output ?? (part.approvalStatus === 'pending' ? '已取消' : '本轮已中断'),
+              approvalStatus: part.approvalStatus === 'pending' ? 'cancelled' : part.approvalStatus,
               endedAt: now,
             }
           : part,
@@ -132,6 +148,21 @@ export function useAgentChat() {
     });
   };
   const [running, setRunning] = useState(false);
+  const [pendingQuestion, setPendingQuestionState] = useState<{
+    callId: string;
+    questions: QuestionDto[];
+  }>();
+  const pendingQuestionRef = useRef<typeof pendingQuestion>(undefined);
+  const setPendingQuestion = (value: typeof pendingQuestion) => {
+    pendingQuestionRef.current = value;
+    setPendingQuestionState(value);
+  };
+  const [questionDrafts, setQuestionDraftsState] = useState<QuestionDraft[]>([]);
+  const questionDraftsRef = useRef<QuestionDraft[]>([]);
+  const setQuestionDrafts = (value: QuestionDraft[]) => {
+    questionDraftsRef.current = value;
+    setQuestionDraftsState(value);
+  };
   const [mode, setModeState] = useState<RunMode>('execute');
   const modeRef = useRef<RunMode>('execute');
   const setMode = useCallback((next: RunMode) => {
@@ -240,29 +271,76 @@ export function useAgentChat() {
     }, assistantId);
   };
 
-  const finishTool = (callId: string, output: string, isError: boolean) => {
+  const updateToolPart = (
+    callId: string,
+    update: (part: ChatPart, now: number) => ChatPart,
+    assistantId?: string,
+  ) => {
     const now = Date.now();
     setMessages((current) =>
       current.map((item) => {
         if (item.role !== 'assistant') return item;
+        if (assistantId && item.id !== assistantId) return item;
         if (!item.parts.some((part) => part.kind === 'tool' && part.callId === callId)) {
           return item;
         }
         return {
           ...item,
           parts: item.parts.map((part) =>
-            part.kind === 'tool' && part.callId === callId
-              ? {
-                  ...part,
-                  output,
-                  toolStatus: isError ? 'error' : 'success',
-                  endedAt: now,
-                }
-              : part,
+            part.kind === 'tool' && part.callId === callId ? update(part, now) : part,
           ),
         };
       }),
     );
+  };
+
+  const finishTool = (
+    callId: string,
+    output: string,
+    isError: boolean,
+    meta?: ToolResultMetaDto | null,
+  ) => {
+    updateToolPart(callId, (part, now) => ({
+      ...part,
+      output,
+      toolStatus: isError ? 'error' : 'success',
+      endedAt: now,
+      meta: meta ?? part.meta,
+      // 成功结束说明后端已经继续执行；批准回写前到达的完成事件不能标成取消
+      approvalStatus:
+        part.approvalStatus === 'pending' && meta === null && isError
+          ? 'cancelled'
+          : part.approvalStatus,
+      questionEndedByMessage:
+        meta?.kind === 'question' ? meta.endedByMessage : part.questionEndedByMessage,
+    }));
+  };
+
+  const applyApprovalRequired = (callId: string, approval: ApprovalDto) => {
+    updateToolPart(callId, (part) => ({
+      ...part,
+      approval,
+      approvalStatus: 'pending',
+      toolStatus: 'loading',
+    }));
+  };
+
+  const applyOutputDelta = (callId: string, delta: string) => {
+    updateToolPart(callId, (part) => ({
+      ...part,
+      liveOutput: capOutput(`${part.liveOutput ?? ''}${delta}`),
+    }));
+  };
+
+  const applyQuestionRequired = (callId: string, questions: QuestionDto[]) => {
+    setPendingQuestion({ callId, questions });
+    setQuestionDrafts(emptyQuestionDrafts(questions));
+    updateToolPart(callId, (part) => ({ ...part, questions }));
+  };
+
+  const clearQuestion = () => {
+    setPendingQuestion(undefined);
+    setQuestionDrafts([]);
   };
 
   const finishAssistant = () => {
@@ -278,6 +356,7 @@ export function useAgentChat() {
     pendingTurnFinishRef.current = false;
     cancelRequestedTurnRef.current = null;
     runningRef.current = false;
+    clearQuestion();
     setRunning(false);
     setRunningMode(undefined);
   };
@@ -304,6 +383,30 @@ export function useAgentChat() {
       index >= 0 ? (messagesRef.current[index] as AssistantChatMessage).id : undefined;
   };
 
+  const applySteerQueued = (event: Extract<AgentEventDto, { kind: 'steerQueued' }>) => {
+    setMessages((current) =>
+      current.map((item) =>
+        item.role === 'system' && item.steerId === event.steerId
+          ? {
+              ...item,
+              waitingApproval: event.waitingApproval,
+              endsQuestion: event.endsQuestion,
+            }
+          : item,
+      ),
+    );
+    if (event.endsQuestion) {
+      const pending = pendingQuestionRef.current;
+      if (pending) {
+        updateToolPart(pending.callId, (part) => ({
+          ...part,
+          questionEndedByMessage: true,
+        }));
+      }
+      clearQuestion();
+    }
+  };
+
   const applySteerDiscarded = (steerIds: string[]) => {
     setMessages((current) =>
       current.map((item) =>
@@ -325,10 +428,11 @@ export function useAgentChat() {
     );
   };
 
-  const applySteerInjected = (steerIds: string[]) => {
+  /** 标记插话已注入；`awaitReply` 表示本轮仍在运行，需要立即在插话下方显示等待中的回复 */
+  const applySteerInjected = (steerIds: string[], awaitReply: boolean) => {
     const now = Date.now();
     setMessages((current) => {
-      const next = current.map((item) =>
+      const next = current.map((item): ChatMessage =>
         item.role === 'system' &&
         steerIds.includes(item.steerId) &&
         (item.status === 'queued' || item.status === 'discarded')
@@ -340,16 +444,26 @@ export function useAgentChat() {
       );
       // 插话气泡已转成用户消息或不存在：这是上一轮迟到事件，不能关掉新一轮仍在输出的助手
       if (steerIndex < 0) return next;
-      return next.map((item, index) => {
-        if (item.role !== 'assistant' || !item.streaming) return item;
-        if (index > steerIndex) return item;
-        return {
-          ...item,
-          parts: closeAssistantParts(item.parts, now),
-          streaming: false,
-          endedAt: Math.max(now, item.startedAt),
-        };
+      const closed = next.flatMap((item, index): ChatMessage[] => {
+        if (item.role !== 'assistant' || !item.streaming || index > steerIndex) return [item];
+        // 上一条插话的等待气泡还没有内容，又注入了新的插话：移除，避免留下空回复
+        if (awaitReply && item.parts.length === 0 && next[index - 1]?.role === 'system') return [];
+        return [
+          {
+            ...item,
+            parts: closeAssistantParts(item.parts, now),
+            streaming: false,
+            endedAt: Math.max(now, item.startedAt),
+          },
+        ];
       });
+      if (!awaitReply) return closed;
+      const lastSteerIndex = closed.findLastIndex(
+        (item) => item.role === 'system' && steerIds.includes(item.steerId),
+      );
+      if (closed.slice(lastSteerIndex + 1).some((item) => item.role === 'assistant')) return closed;
+      closed.splice(lastSteerIndex + 1, 0, newAssistant(now));
+      return closed;
     });
   };
 
@@ -357,6 +471,10 @@ export function useAgentChat() {
   const handleDrainingEvent = (event: AgentEventDto) => {
     if (event.kind === 'steerDiscarded') {
       applySteerDiscarded(event.steerIds);
+      return;
+    }
+    if (event.kind === 'steerQueued') {
+      applySteerQueued(event);
       return;
     }
     if (event.kind === 'turnFinished') {
@@ -368,11 +486,23 @@ export function useAgentChat() {
     }
     const assistantId = drainingAssistantIdRef.current;
     if (event.kind === 'toolFinished') {
-      finishTool(event.callId, event.output, event.isError);
+      finishTool(event.callId, event.output, event.isError, event.meta);
+      return;
+    }
+    if (event.kind === 'toolOutputDelta') {
+      applyOutputDelta(event.callId, event.delta);
+      return;
+    }
+    if (event.kind === 'approvalRequired') {
+      applyApprovalRequired(event.callId, event.approval);
+      return;
+    }
+    if (event.kind === 'questionRequired') {
+      applyQuestionRequired(event.callId, event.questions);
       return;
     }
     if (event.kind === 'steerInjected') {
-      applySteerInjected(event.steerIds);
+      applySteerInjected(event.steerIds, false);
       return;
     }
     if (event.kind === 'error') {
@@ -420,7 +550,11 @@ export function useAgentChat() {
       return;
     }
     if (event.kind === 'steerInjected') {
-      applySteerInjected(event.steerIds);
+      applySteerInjected(event.steerIds, run === runRef.current && runningRef.current);
+      return;
+    }
+    if (event.kind === 'steerQueued') {
+      applySteerQueued(event);
       return;
     }
     if (run !== 0 && run === drainingRunRef.current) {
@@ -453,7 +587,19 @@ export function useAgentChat() {
       return;
     }
     if (event.kind === 'toolFinished') {
-      finishTool(event.callId, event.output, event.isError);
+      finishTool(event.callId, event.output, event.isError, event.meta);
+      return;
+    }
+    if (event.kind === 'toolOutputDelta') {
+      applyOutputDelta(event.callId, event.delta);
+      return;
+    }
+    if (event.kind === 'approvalRequired') {
+      applyApprovalRequired(event.callId, event.approval);
+      return;
+    }
+    if (event.kind === 'questionRequired') {
+      applyQuestionRequired(event.callId, event.questions);
       return;
     }
     if (event.kind === 'limitReached') {
@@ -503,6 +649,12 @@ export function useAgentChat() {
     if (!request || !workspace) return false;
     const steerId = createChatId();
     const wasRunning = runningRef.current;
+    const endsQuestion = Boolean(pendingQuestionRef.current);
+    const waitingApproval = messagesRef.current.some(
+      (item) =>
+        item.role === 'assistant' &&
+        item.parts.some((part) => part.kind === 'tool' && part.approvalStatus === 'pending'),
+    );
     setMessages((current) => [
       ...current,
       wasRunning
@@ -512,6 +664,8 @@ export function useAgentChat() {
             steerId,
             content: input,
             status: 'queued',
+            waitingApproval,
+            endsQuestion,
             streaming: false,
           }
         : { id: steerId, role: 'user', content: input, streaming: false },
@@ -815,6 +969,81 @@ export function useAgentChat() {
     }
   };
 
+  const approve = async (callId: string, decision: ApprovalDecision) => {
+    const decidedAt = Date.now();
+    // 先落下决定，避免批准返回前工具已经结束，完成事件仍按等待审批处理
+    updateToolPart(callId, (part) => {
+      if (decision === 'allow') {
+        // 工具若已结束，只补上允许，不能把完成状态改回执行中
+        if (part.endedAt != null) return { ...part, approvalStatus: 'allowed' };
+        return {
+          ...part,
+          approvalStatus: 'allowed',
+          toolStatus: 'loading',
+          startedAt: decidedAt,
+          endedAt: null,
+        };
+      }
+      return {
+        ...part,
+        approvalStatus: 'denied',
+        toolStatus: 'error',
+        endedAt: part.endedAt ?? decidedAt,
+      };
+    });
+    try {
+      await approveAgent(sessionIdRef.current, callId, decision);
+    } catch (error) {
+      updateToolPart(callId, (part) => {
+        if (decision === 'allow' && part.approvalStatus === 'allowed' && part.endedAt == null) {
+          return { ...part, approvalStatus: 'pending', toolStatus: 'loading' };
+        }
+        if (decision === 'deny' && part.approvalStatus === 'denied' && part.output == null) {
+          return { ...part, approvalStatus: 'pending', toolStatus: 'loading', endedAt: null };
+        }
+        return part;
+      });
+      message.error(toErrorMessage(error));
+    }
+  };
+
+  const updateQuestionDraft = (index: number, patch: Partial<QuestionDraft>) => {
+    setQuestionDrafts(
+      questionDraftsRef.current.map((draft, current) =>
+        current === index ? { ...draft, ...patch } : draft,
+      ),
+    );
+  };
+
+  /** 提问卡点「继续」：提交全部题目的作答并关闭卡片 */
+  const submitQuestionAnswers = async (): Promise<boolean> => {
+    const pending = pendingQuestionRef.current;
+    if (!pending) return false;
+    const answers = questionDraftsRef.current.map((draft, index) => draftToAnswer(draft, index));
+    try {
+      await answerAgent(sessionIdRef.current, pending.callId, answers);
+      updateToolPart(pending.callId, (part) => ({
+        ...part,
+        questionAnswers: answers,
+        questionEndedByMessage: false,
+      }));
+      clearQuestion();
+      return true;
+    } catch (error) {
+      message.error(toErrorMessage(error));
+      return false;
+    }
+  };
+
+  const approveRef = useRef(approve);
+  useEffect(() => {
+    approveRef.current = approve;
+  });
+  const stableApprove = useCallback(
+    (callId: string, decision: ApprovalDecision) => approveRef.current(callId, decision),
+    [],
+  );
+
   const setCascaderValue = useCallback((path: string[] | undefined) => {
     if (!path?.length) {
       setSelectedModel(null);
@@ -831,6 +1060,11 @@ export function useAgentChat() {
     runningMode,
     mode,
     setMode,
+    pendingQuestion,
+    questionDrafts,
+    updateQuestionDraft,
+    submitQuestionAnswers,
+    approve: stableApprove,
     plans: plans.filter((plan) => plan.workspaceId === workspaceId),
     executingPlanId,
     workspaceId,

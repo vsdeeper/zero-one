@@ -10,7 +10,7 @@ export const componentTokens: ThemeConfig['components'] = {
     bodyBg: 'var(--app-color-bg-base)',
     headerBg: 'transparent',
     siderBg: 'var(--app-color-bg-layout)',
-    headerHeight: 56,
+    headerHeight: 40,
     headerPadding: '0 24px',
   },
   Button: {

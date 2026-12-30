@@ -19,9 +19,10 @@ pub const PLAN_UPDATE_CONTEXT_PREFIX: &str = "<plan-update>";
 /// 说明里固定的路径行，用来判断最后一条说明是否仍是当前路径
 const WORKSPACE_PATH_LINE_PREFIX: &str = "从这条消息起，工作区根路径：";
 
-const OPTIONAL_AGENT_TOOLS: [&str; 6] = [
+const OPTIONAL_AGENT_TOOLS: [&str; 7] = [
     "write_file",
     "edit_file",
+    "run_shell",
     "submit_plan",
     "discard_plan",
     "start_plan",
@@ -40,7 +41,9 @@ pub fn build_system_prompt() -> String {
 - 只能使用本轮 tools 中实际提供的工具；未提供的工具不得调用、猜测或自行编造。\n\
 - 先搜索再修改，编辑前必须读过文件，不确定时询问用户。\n\
 - 查找特定内容时，先用 grep 定位，再用 read_file 指定行范围读取附近内容；需要了解整个文件时，再读取整个文件。\n\
-- 工具只能访问当前工作区内的路径，工作区外的路径会被拒绝。\n\
+- 读取工作区外的文件或目录前需要用户审批，修改工作区外的文件每次都需要用户审批；只在任务确实需要时发起。被拒绝的路径本轮不再尝试；受保护的路径不要改用其他工具或命令获取其中的内容。\n\
+- 需要用户在几个明确选项中选择时调用 ask_question：一次 1 到 5 题，每题 2 到 3 个选项，题目和选项写简短，题目尽量不超过 40 字，选项尽量不超过 20 字，选项只写内容不要带 A、B、C 序号，只有某个选项明显更合理时才标推荐。开放式问题、能从工作区文件或对话中找到答案的问题，以及不需要选项的确认，直接写在回复里，不调用提问。不要在同一次回复中把 ask_question 与写文件、run_shell 或计划工具一起调用。用户跳过的题表示没有表态，不当作同意推荐项；提问因用户直接发来消息而结束时，按随后的消息判断意图，可能是回答、补充或改变方向，仍需要决定时可以重新提问。\n\
+- 运行命令需要用户逐条审批，只在任务确实需要时调用 run_shell；只运行能自行退出、不需要交互的命令。\n\
 - 回答简洁，不复述界面已经展示的状态；需要用户操作时直接给出操作。\n\
 运行模式规则：\n\
 - 询问模式：只能读取工作区回答问题，不能修改、删除、创建文件或执行计划。用户直接要求这些操作时，不调用任何工具，直接提示切换到执行模式。\n\
@@ -69,13 +72,7 @@ fn operating_system() -> &'static str {
 }
 
 fn shell_name() -> &'static str {
-    if cfg!(windows) {
-        "PowerShell"
-    } else if cfg!(target_os = "macos") {
-        "zsh"
-    } else {
-        "bash"
-    }
+    crate::services::agent::shell::shell_display_name()
 }
 
 /// 会话级环境说明；同一会话内仅在日期变化时追加新版本。
@@ -263,19 +260,19 @@ mod tests {
     #[test]
     fn mode_context_reflects_tool_policy_and_edit_restrictions() {
         let ask = build_mode_context(RunMode::Ask, true, false);
-        assert!(ask.contains("本轮可用工具：read_file、list_dir、glob、grep"));
+        assert!(ask.contains("本轮可用工具：read_file、list_dir、glob、grep、ask_question"));
         assert!(ask.contains(
-            "本轮不可用工具：write_file、edit_file、submit_plan、discard_plan、start_plan"
+            "本轮不可用工具：write_file、edit_file、run_shell、submit_plan、discard_plan、start_plan"
         ));
 
         let plan = build_mode_context(RunMode::Plan, true, false);
         assert!(plan.contains("submit_plan、discard_plan"));
-        assert!(plan.contains("本轮不可用工具：start_plan"));
+        assert!(plan.contains("本轮不可用工具：run_shell、start_plan"));
         assert!(!plan.contains("先读取"));
 
         let plan_without_current = build_mode_context(RunMode::Plan, false, false);
         assert!(plan_without_current.contains(
-            "本轮不可用工具：write_file、edit_file、submit_plan、discard_plan、start_plan"
+            "本轮不可用工具：write_file、edit_file、run_shell、submit_plan、discard_plan、start_plan"
         ));
 
         let execute = build_mode_context(RunMode::Execute, false, false);

@@ -3,7 +3,12 @@ import type { ProviderEntry, ProviderModel } from '@/types/provider';
 import type { ChatPart } from './types';
 import {
   appendAssistantPart,
+  capOutput,
   closeAssistantParts,
+  draftToAnswer,
+  emptyQuestionDrafts,
+  optionLetter,
+  stripOptionPrefix,
   findProviderModel,
   listChatCascaderOptions,
   listChatModelOptions,
@@ -106,6 +111,38 @@ describe('agent utils', () => {
     expect(switched.map((part) => part.kind)).toEqual(['reasoning', 'text']);
     expect(switched[0]?.endedAt).toBe(2000);
     expect(appendAssistantPart(switched, 'text', '', 2100)).toBe(switched);
+  });
+
+  it('去掉选项前的序号前缀', () => {
+    expect(stripOptionPrefix('A: 简历模板')).toBe('简历模板');
+    expect(stripOptionPrefix('B. 简历样本')).toBe('简历样本');
+    expect(stripOptionPrefix('简历模板')).toBe('简历模板');
+    expect(stripOptionPrefix('A/B 测试')).toBe('A/B 测试');
+  });
+
+  it('选项字母、空草稿和提交作答', () => {
+    expect(optionLetter(0)).toBe('A');
+    expect(optionLetter(2)).toBe('C');
+    expect(
+      emptyQuestionDrafts([
+        { question: '选哪个', options: [], multiSelect: false },
+        { question: '哪些', options: [], multiSelect: true },
+      ]),
+    ).toEqual([
+      { selected: [], otherSelected: false, otherText: '', skipped: false },
+      { selected: [], otherSelected: false, otherText: '', skipped: false },
+    ]);
+    expect(
+      draftToAnswer(
+        { selected: [1], otherSelected: true, otherText: '  补充  ', skipped: false },
+        0,
+      ),
+    ).toEqual({ questionIndex: 0, selected: [1], other: '补充', skipped: false });
+    expect(
+      draftToAnswer({ selected: [0], otherSelected: true, otherText: '补充', skipped: true }, 1),
+    ).toEqual({ questionIndex: 1, selected: [], other: null, skipped: true });
+    expect(capOutput('abcdef', 4)).toBe('cdef');
+    expect(capOutput('abc', 4)).toBe('abc');
   });
 
   it('结束时补上最后一段用时', () => {

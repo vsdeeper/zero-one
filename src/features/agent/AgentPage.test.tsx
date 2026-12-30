@@ -9,8 +9,8 @@ import { useAgentChat } from './hooks/use-agent-chat';
 import type { ChatPart } from './types';
 import assistantContentStyles from './components/MessageArea/components/AssistantContent/AssistantContent.module.css';
 import durationTextStyles from './components/MessageArea/components/AssistantContent/components/DurationText/DurationText.module.css';
-import pathResultStyles from './components/MessageArea/components/AssistantContent/components/ToolCallCard/components/ToolResult/components/PathResult/PathResult.module.css';
-import textResultStyles from './components/MessageArea/components/AssistantContent/components/ToolCallCard/components/ToolResult/components/TextResult/TextResult.module.css';
+import pathResultStyles from './components/MessageArea/components/AssistantContent/components/ToolCallCard/components/ToolDetail/components/PathResult/PathResult.module.css';
+import textResultStyles from './components/MessageArea/components/AssistantContent/components/ToolCallCard/components/ToolDetail/components/TextResult/TextResult.module.css';
 import toolTextStyles from './components/MessageArea/components/AssistantContent/components/ToolCallCard/components/ToolText/ToolText.module.css';
 import type { AgentChatController } from './hooks/use-agent-chat';
 import type { WorkspaceDto } from '@/lib/api';
@@ -221,6 +221,11 @@ function createChat(overrides: Partial<AgentChatController> = {}): AgentChatCont
     executePlan: vi.fn(async () => true),
     loadPlan: vi.fn(async () => undefined),
     cancel: vi.fn(async () => undefined),
+    pendingQuestion: undefined,
+    questionDrafts: [],
+    updateQuestionDraft: vi.fn(),
+    submitQuestionAnswers: vi.fn(async () => true),
+    approve: vi.fn(async () => undefined),
     ...overrides,
   };
 }
@@ -899,7 +904,7 @@ describe('AgentPage', () => {
               kind: 'tool',
               text: '',
               startedAt: 0,
-              endedAt: 1500,
+              endedAt: 3000,
               callId: 'c1',
               name: 'read_file',
               arguments: '{"path":"src/main.rs"}',
@@ -930,21 +935,21 @@ describe('AgentPage', () => {
     renderWithProviders(<AgentPage chat={chat} />);
 
     expect(screen.getByText('读取文件')).toBeInTheDocument();
-    expect(screen.getByText('搜索内容')).toHaveClass('ant-typography-danger');
+    expect(screen.getByText('搜索内容')).not.toHaveClass('ant-typography-danger');
     expect(screen.getByText('读取文件')).not.toHaveClass('ant-typography-danger');
     expect(screen.queryByText('read_file')).not.toBeInTheDocument();
     expect(screen.queryByText(/（失败）/)).not.toBeInTheDocument();
     expect(screen.queryByText(/执行失败/)).not.toBeInTheDocument();
     expect(screen.queryByText(/执行完成/)).not.toBeInTheDocument();
-    expect(screen.getByText('1.5').closest(`.${durationTextStyles.duration}`)).toHaveClass(
+    expect(screen.getByText('3').closest(`.${durationTextStyles.duration}`)).toHaveClass(
       'ant-flex',
     );
-    expect(screen.getByText('1.5').closest(`.${durationTextStyles.duration}`)).toHaveTextContent(
-      '1.5秒',
+    expect(screen.getByText('3').closest(`.${durationTextStyles.duration}`)).toHaveTextContent(
+      '3秒',
     );
-    expect(
-      screen.getByText('1.5').closest('[class*="thought-chain-node-title"]'),
-    ).toHaveTextContent('读取文件');
+    expect(screen.getByText('3').closest('[class*="thought-chain-node-title"]')).toHaveTextContent(
+      '读取文件',
+    );
     expect(screen.getByText('200').closest(`.${durationTextStyles.duration}`)).toHaveClass(
       'ant-flex',
     );
@@ -964,19 +969,17 @@ describe('AgentPage', () => {
     await screen.findByText('C:\\app\\workspaces\\default');
     await user.click(screen.getByText('搜索内容'));
     const output = await screen.findByText(/正则表达式无效/);
-    expect(output.closest('.ant-card')).not.toBeNull();
+    expect(output.closest('.ant-card')).toBeNull();
     const expandIcon = screen
       .getByText('搜索内容')
       .closest('[class*="thought-chain-node-title"]')
       ?.querySelector('[class*="collapse-icon"]');
     expect(expandIcon).not.toBeNull();
-    expect(expandIcon?.closest('.ant-typography-danger')).toBeNull();
-    const card = output.closest('.ant-card');
-    expect(card).not.toBeNull();
-    expect(card).not.toHaveTextContent('在 D:\\work\\zero-one 中搜索 (失败。');
-    expect(card).toHaveTextContent('正则表达式无效');
-    expect(card?.textContent).not.toContain('"pattern"');
-    expect(output.closest(`.${textResultStyles.body}`)).not.toBeNull();
+    const result = output.closest(`.${textResultStyles.body}`);
+    expect(result).not.toBeNull();
+    expect(result).not.toHaveTextContent('在 D:\\work\\zero-one 中搜索 (失败。');
+    expect(result).toHaveTextContent('正则表达式无效');
+    expect(result?.textContent).not.toContain('"pattern"');
 
     await user.click(screen.getByRole('button', { name: '已完成 用时 2秒' }));
     expect(screen.queryByText('读取文件')).not.toBeInTheDocument();
@@ -1055,7 +1058,7 @@ describe('AgentPage', () => {
     );
     const planNode = screen.getByText('提交计划').closest('.ant-thought-chain-node');
     expect(planNode?.querySelector('.ant-thought-chain-node-description')).toHaveTextContent(
-      '「修复登录」：调整表单校验并补充测试。',
+      '「修复登录」已提交。',
     );
     expect(screen.queryByText('write_file')).not.toBeInTheDocument();
     expect(screen.queryByText('edit_file')).not.toBeInTheDocument();
@@ -1089,7 +1092,9 @@ describe('AgentPage', () => {
     );
 
     expect(screen.queryByText('思考中')).not.toBeInTheDocument();
-    expect(document.querySelector('.ant-think-status-text')).toHaveTextContent(/^思考了 \d+秒$/);
+    expect(document.querySelector('.ant-think-status-text')).toHaveTextContent(
+      /^思考了 [\d.]+(毫秒|秒|分钟|小时)$/,
+    );
     expect(document.querySelector('.ant-think-status-text')?.className).toContain('motion-blink');
 
     rerender(
@@ -1457,11 +1462,10 @@ describe('AgentPage', () => {
     });
     renderWithProviders(<AgentPage chat={chat} />);
     await screen.findByText('C:\\app\\workspaces\\default');
-    await user.click(screen.getByText('搜索内容'));
     await user.click(screen.getByText('查找文件'));
 
     const grepPatterns = await screen.findAllByText('工作经历|工作年限|履历|任职|就职');
-    expect(grepPatterns).toHaveLength(2);
+    expect(grepPatterns).toHaveLength(1);
     for (const pattern of grepPatterns) {
       expect(pattern.tagName).toBe('CODE');
       expect(pattern.closest('.ant-typography')).not.toBeNull();
@@ -1557,6 +1561,111 @@ describe('AgentPage', () => {
     expect(labels[1].closest('.ant-divider')).toHaveClass('ant-divider-plain');
     expect(screen.getByText('补充要求').closest('.ant-bubble')).toHaveClass('ant-bubble-end');
     expect(screen.getByText('取消前的插话').closest('.ant-bubble')).toHaveClass('ant-bubble-end');
+  });
+
+  it('等待审批时的系统提示使用 Bubble.System 默认外观', () => {
+    const chat = createChat({
+      messages: [
+        {
+          id: 's1',
+          role: 'system',
+          steerId: 's1',
+          content: '先停一下',
+          status: 'queued',
+          waitingApproval: true,
+          streaming: false,
+        },
+      ],
+    });
+    renderWithProviders(<AgentPage chat={chat} />);
+    const hint = screen.getByText('等待审批，审批处理后交给智能助手');
+    expect(hint.closest('.ant-bubble')).toHaveClass('ant-bubble-system');
+    expect(hint.closest('.ant-bubble-content')).toHaveClass('ant-bubble-content-shadow');
+    expect(screen.getByText('先停一下').closest('.ant-bubble')).toHaveClass('ant-bubble-end');
+    expect(screen.queryByText('插话')).not.toBeInTheDocument();
+  });
+
+  it('等待审批时取消后不再提示消息未交给智能助手', () => {
+    const chat = createChat({
+      messages: [
+        {
+          id: 's1',
+          role: 'system',
+          steerId: 's1',
+          content: '先停一下',
+          status: 'discarded',
+          waitingApproval: true,
+          streaming: false,
+        },
+      ],
+    });
+    renderWithProviders(<AgentPage chat={chat} />);
+    expect(screen.getByText('先停一下')).toBeInTheDocument();
+    expect(screen.queryByText('等待审批，审批处理后交给智能助手')).not.toBeInTheDocument();
+    expect(screen.queryByText('未交给智能助手')).not.toBeInTheDocument();
+    expect(screen.queryByText('插话')).not.toBeInTheDocument();
+  });
+
+  it('审批等待中的两条插话注入后，后续回复显示在这两条消息下方', () => {
+    const chat = createChat({
+      messages: [
+        {
+          id: 'a1',
+          role: 'assistant',
+          streaming: false,
+          startedAt: 0,
+          endedAt: 1000,
+          parts: [
+            {
+              id: 't1',
+              kind: 'tool',
+              text: '',
+              startedAt: 0,
+              endedAt: 1000,
+              callId: 'c1',
+              name: 'run_shell',
+              arguments: '{"command":"Get-Location"}',
+              workspaceRoot: 'C:\\work',
+              output: 'Path',
+              toolStatus: 'success',
+              approvalStatus: 'allowed',
+            },
+          ],
+        },
+        {
+          id: 's1',
+          role: 'system',
+          steerId: 's1',
+          content: '先停一下，等我决定',
+          status: 'injected',
+          waitingApproval: true,
+          streaming: false,
+        },
+        {
+          id: 's2',
+          role: 'system',
+          steerId: 's2',
+          content: '先停一下，等我决定',
+          status: 'injected',
+          waitingApproval: true,
+          streaming: false,
+        },
+        {
+          id: 'a2',
+          role: 'assistant',
+          streaming: false,
+          startedAt: 1000,
+          endedAt: 2000,
+          parts: [
+            { id: 'p1', kind: 'text', text: '已停下，等你决定。', startedAt: 1000, endedAt: 2000 },
+          ],
+        },
+      ],
+    });
+    renderWithProviders(<AgentPage chat={chat} />);
+    expect(screen.getAllByText('先停一下，等我决定')).toHaveLength(2);
+    expect(screen.getByText('已停下，等你决定。')).toBeInTheDocument();
+    expect(screen.queryByText('等待审批，审批处理后交给智能助手')).not.toBeInTheDocument();
   });
 
   it('助手消息达到轮数上限时标明已达上限', () => {
@@ -1749,6 +1858,7 @@ describe('AgentPage', () => {
         callId: 'tool-current',
         output: '工具结果',
         isError: false,
+        meta: null,
       });
       emit(second, { kind: 'textDelta', text: '当前回答' });
       await screen.findByText('当前回答');

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::dto::agent::{AgentEventDto, PlanDto};
+use crate::dto::agent::{AgentEventDto, ApprovalDto, PlanDto, QuestionDto, ToolResultMetaDto};
 use crate::services::agent::config::MAIN_AGENT_ID;
 
 /// 事件出口：内部始终带 agent_id，主 agent 的 parent 为空
@@ -35,6 +35,14 @@ impl EventSink {
             parent_agent_id: None,
             emit,
         }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn agent_id(&self) -> &str {
+        &self.agent_id
     }
 
     pub fn text_delta(&self, text: String) {
@@ -118,7 +126,13 @@ impl EventSink {
         });
     }
 
-    pub fn tool_finished(&self, call_id: String, output: String, is_error: bool) {
+    pub fn tool_finished(
+        &self,
+        call_id: String,
+        output: String,
+        is_error: bool,
+        meta: Option<ToolResultMetaDto>,
+    ) {
         (self.emit)(AgentEventDto::ToolFinished {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
@@ -126,16 +140,55 @@ impl EventSink {
             call_id,
             output,
             is_error,
+            meta,
         });
     }
 
-    pub fn steer_queued(&self, steer_id: String, text: String) {
+    pub fn tool_output_delta(&self, call_id: String, delta: String) {
+        (self.emit)(AgentEventDto::ToolOutputDelta {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            call_id,
+            delta,
+        });
+    }
+
+    pub fn approval_required(&self, call_id: String, approval: ApprovalDto) {
+        (self.emit)(AgentEventDto::ApprovalRequired {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            call_id,
+            approval,
+        });
+    }
+
+    pub fn question_required(&self, call_id: String, questions: Vec<QuestionDto>) {
+        (self.emit)(AgentEventDto::QuestionRequired {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            call_id,
+            questions,
+        });
+    }
+
+    pub fn steer_queued(
+        &self,
+        steer_id: String,
+        text: String,
+        waiting_approval: bool,
+        ends_question: bool,
+    ) {
         (self.emit)(AgentEventDto::SteerQueued {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
             steer_id,
             text,
+            waiting_approval,
+            ends_question,
         });
     }
 

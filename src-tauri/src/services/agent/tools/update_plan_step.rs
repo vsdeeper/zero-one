@@ -126,6 +126,14 @@ mod tests {
             record: Arc::new(tokio::sync::Mutex::new(record)),
         };
         let ctx = ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: dir.to_path_buf(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),

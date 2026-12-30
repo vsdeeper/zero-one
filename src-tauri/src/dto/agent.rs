@@ -12,6 +12,123 @@ pub enum RunMode {
     Plan,
 }
 
+/// 用户对一次审批的决定；区外修改每次都需要重新审批。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/ApprovalDecision.ts")]
+pub enum ApprovalDecision {
+    Allow,
+    Deny,
+}
+
+/// 区外读取审批覆盖的范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/ApprovalScope.ts")]
+pub enum ApprovalScope {
+    File,
+    Directory,
+}
+
+/// 审批卡附带的脚本内容；超长时只给开头并标记已截断。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/ApprovalScriptDto.ts")]
+pub struct ApprovalScriptDto {
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
+}
+
+/// 区外写入要展示的改动。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/ApprovalChangeDto.ts")]
+pub struct ApprovalChangeDto {
+    pub path: String,
+    pub old_text: Option<String>,
+    pub new_text: String,
+}
+
+/// 审批卡内容：shell 与区外读取/修改共用同一种展示入口。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/ApprovalDto.ts")]
+pub enum ApprovalDto {
+    #[serde(rename_all = "camelCase")]
+    Shell {
+        command: String,
+        timeout_seconds: u32,
+        scripts: Vec<ApprovalScriptDto>,
+        risks: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    OutsideRead {
+        path: String,
+        scope: ApprovalScope,
+        validity: String,
+        risks: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    OutsideWrite {
+        path: String,
+        change: ApprovalChangeDto,
+        validity: String,
+        risks: Vec<String>,
+    },
+}
+
+/// 提问卡上的一个选项；推荐项由后端移到第一位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/QuestionOptionDto.ts")]
+pub struct QuestionOptionDto {
+    pub label: String,
+    pub recommended: bool,
+}
+
+/// 提问卡的一道题。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/QuestionDto.ts")]
+pub struct QuestionDto {
+    pub question: String,
+    pub options: Vec<QuestionOptionDto>,
+    pub multi_select: bool,
+}
+
+/// 用户对一道题的作答；跳过也算作答。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/QuestionAnswerDto.ts")]
+pub struct QuestionAnswerDto {
+    pub question_index: u32,
+    #[serde(default)]
+    pub selected: Vec<u32>,
+    #[serde(default)]
+    pub other: Option<String>,
+    #[serde(default)]
+    pub skipped: bool,
+}
+
+/// 工具结果的结构化展示信息；不把状态混进给模型的文本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/ToolResultMetaDto.ts")]
+pub enum ToolResultMetaDto {
+    #[serde(rename_all = "camelCase")]
+    Shell {
+        exit_code: Option<i32>,
+        timed_out: bool,
+        cancelled: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Question {
+        answered: bool,
+        ended_by_message: bool,
+    },
+}
+
 /// 计划记录的生命周期状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -200,6 +317,15 @@ pub enum AgentEventDto {
         call_id: String,
         output: String,
         is_error: bool,
+        meta: Option<ToolResultMetaDto>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToolOutputDelta {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: Option<String>,
+        call_id: String,
+        delta: String,
     },
     #[serde(rename_all = "camelCase")]
     ApprovalRequired {
@@ -207,8 +333,15 @@ pub enum AgentEventDto {
         agent_id: String,
         parent_agent_id: Option<String>,
         call_id: String,
-        name: String,
-        arguments: String,
+        approval: ApprovalDto,
+    },
+    #[serde(rename_all = "camelCase")]
+    QuestionRequired {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: Option<String>,
+        call_id: String,
+        questions: Vec<QuestionDto>,
     },
     #[serde(rename_all = "camelCase")]
     Usage {
@@ -246,6 +379,8 @@ pub enum AgentEventDto {
         parent_agent_id: Option<String>,
         steer_id: String,
         text: String,
+        waiting_approval: bool,
+        ends_question: bool,
     },
     #[serde(rename_all = "camelCase")]
     SteerInjected {

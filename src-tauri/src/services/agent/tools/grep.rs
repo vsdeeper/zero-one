@@ -6,11 +6,14 @@ use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch}
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 
-use super::sandbox::{ensure_exists, resolve_in_workspace};
+use super::sandbox::{ensure_exists, resolve_for_read, FileTarget};
+use super::sensitive;
 use super::{
     cancelled_output, join_results, relative_display, required_string, string_arg, Access, Tool,
     ToolContext, ToolOutput,
 };
+use crate::dto::agent::ApprovalScope;
+use crate::services::agent::permission;
 
 const MATCH_LIMIT: usize = 200;
 const LINE_CHAR_LIMIT: usize = 500;
@@ -24,7 +27,7 @@ impl Tool for GrepTool {
     }
 
     fn description(&self) -> &'static str {
-        "在工作区内按正则表达式搜索文件内容，输出 路径:行号:匹配行，遵守 .gitignore。可用 glob 按文件名过滤，例如 *.rs。最多返回 200 处匹配，超出时停止搜索并提示缩小范围；单行超过 500 个字符时只保留匹配附近的内容。查找特定内容时，先用 grep 定位，再用 read_file 指定行范围读取附近内容；需要了解整个文件时，再读取整个文件。"
+        "按正则表达式搜索文件内容，输出 路径:行号:匹配行，遵守 .gitignore，绕过涉密位置。可用 glob 按文件名过滤，例如 *.rs。最多返回 200 处匹配，超出时停止搜索并提示缩小范围；单行超过 500 个字符时只保留匹配附近的内容。工作区内直接搜索，区外文件或目录需要用户审批。查找特定内容时，先用 grep 定位，再用 read_file 指定行范围读取附近内容；需要了解整个文件时，再读取整个文件。"
     }
 
     fn parameters(&self) -> Value {
@@ -32,7 +35,7 @@ impl Tool for GrepTool {
             "type": "object",
             "properties": {
                 "pattern": { "type": "string", "description": "正则表达式" },
-                "path": { "type": "string", "description": "搜索的文件或目录，相对于工作区根目录；省略时为工作区根目录" },
+                "path": { "type": "string", "description": "搜索的文件或目录，相对于工作区根目录或绝对路径；省略时为工作区根目录" },
                 "glob": { "type": "string", "description": "文件过滤模式，例如 *.rs 或 **/*.ts" },
                 "case_insensitive": { "type": "boolean", "description": "是否忽略大小写，默认 false" }
             },
@@ -42,6 +45,38 @@ impl Tool for GrepTool {
 
     fn access(&self) -> Access {
         Access::ReadOnly
+    }
+
+    async fn preauthorize(&self, ctx: &ToolContext, args: &Value) -> Result<(), ToolOutput> {
+        let pattern = required_string(args, "pattern")?;
+        let path_arg = string_arg(args, "path")?;
+        let path_arg = path_arg.unwrap_or_else(|| ".".to_string());
+        let glob = string_arg(args, "glob")?;
+        let case_insensitive = match args.get("case_insensitive") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(ToolOutput::error("参数 case_insensitive 必须是布尔值")),
+        };
+        RegexMatcherBuilder::new()
+            .case_insensitive(case_insensitive)
+            .build(&pattern)
+            .map_err(|err| ToolOutput::error(format!("正则表达式 {pattern} 无效: {err}")))?;
+        if let Some(glob) = glob.as_deref() {
+            build_glob(glob).map_err(ToolOutput::error)?;
+        }
+        let (path, target) = resolve_for_read(ctx, &path_arg)
+            .await
+            .map_err(ToolOutput::error)?;
+        ensure_exists(&path, &path_arg).map_err(ToolOutput::error)?;
+        if target == FileTarget::Outside {
+            let scope = if path.is_file() {
+                ApprovalScope::File
+            } else {
+                ApprovalScope::Directory
+            };
+            permission::authorize_outside_read(ctx, &path, scope).await?;
+        }
+        Ok(())
     }
 
     async fn run(&self, ctx: &ToolContext, args: Value) -> ToolOutput {
@@ -73,12 +108,22 @@ impl Tool for GrepTool {
             Ok(matcher) => matcher,
             Err(message) => return ToolOutput::error(message),
         };
-        let path = match resolve_in_workspace(ctx, &path_arg) {
-            Ok(path) => path,
+        let (path, target) = match resolve_for_read(ctx, &path_arg).await {
+            Ok(value) => value,
             Err(message) => return ToolOutput::error(message),
         };
         if let Err(message) = ensure_exists(&path, &path_arg) {
             return ToolOutput::error(message);
+        }
+        if target == FileTarget::Outside {
+            let scope = if path.is_file() {
+                ApprovalScope::File
+            } else {
+                ApprovalScope::Directory
+            };
+            if let Err(output) = permission::authorize_outside_read(ctx, &path, scope).await {
+                return output;
+            }
         }
         let ctx = ctx.clone();
         match tokio::task::spawn_blocking(move || {
@@ -185,6 +230,7 @@ fn search(
     pattern: &str,
 ) -> ToolOutput {
     let root = crate::services::workspace::normalize_for_compare(&ctx.workspace_root);
+    let paths = ctx.paths.clone();
     let mut lines = Vec::new();
     let mut searcher = SearcherBuilder::new()
         .line_number(true)
@@ -204,7 +250,10 @@ fn search(
             .ignore(true)
             .require_git(false)
             .parents(true)
-            .filter_entry(|entry| entry.file_name() != ".git")
+            .filter_entry(move |entry| {
+                entry.file_name() != ".git"
+                    && !sensitive::is_blocked_for_traversal(entry.path(), &paths)
+            })
             .sort_by_file_path(|a, b| a.cmp(b))
             .build();
         for entry in walker {

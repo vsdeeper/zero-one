@@ -7,7 +7,7 @@ import type { MessageAreaProps } from './types';
 import styles from './MessageArea.module.css';
 
 /** 消息区：空会话的欢迎与快捷提示，以及用户消息、助手消息和插话 */
-function MessageArea({ messages, onSend }: MessageAreaProps) {
+function MessageArea({ messages, onSend, onApprove }: MessageAreaProps) {
   const empty = messages.length === 0;
 
   return (
@@ -47,22 +47,34 @@ function MessageArea({ messages, onSend }: MessageAreaProps) {
                       startedAt={item.startedAt}
                       endedAt={item.endedAt}
                       limitReached={item.limitReached}
+                      onApprove={onApprove}
                     />
                   ),
                 },
               ];
             }
             if (item.role === 'system') {
-              // 分隔线始终标明「插话」；是否注入不改界面用词
-              return [
-                {
+              const noDivider = Boolean(item.waitingApproval || item.endsQuestion);
+              const hint =
+                item.waitingApproval && item.status === 'queued'
+                  ? '等待审批，审批处理后交给智能助手'
+                  : item.endsQuestion && item.status === 'discarded'
+                    ? '未交给智能助手'
+                    : undefined;
+              const items: NonNullable<BubbleListProps['items']> = [];
+              if (!noDivider) {
+                items.push({
                   key: `${item.id}-label`,
                   role: 'divider',
                   content: STEER_LABEL,
                   dividerProps: { plain: true },
-                },
-                { key: item.id, role: 'user', content: item.content },
-              ];
+                });
+              }
+              items.push({ key: item.id, role: 'user', content: item.content });
+              if (hint) {
+                items.push({ key: `${item.id}-hint`, role: 'system', content: hint });
+              }
+              return items;
             }
             return [{ key: item.id, role: item.role, content: item.content }];
           })}

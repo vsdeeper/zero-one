@@ -10,12 +10,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::{AgentConfig, MAIN_AGENT_ID};
 use super::events::EventSink;
+use super::interaction::InteractionBroker;
+use super::outside::OutsideAccess;
+use super::paths::AgentPaths;
 use super::plan::{self, PlanRecord, SharedPlan};
 use super::runner::{self, RunContext, SteerEntry, SteerQueue, SteerSource};
 use super::tools::{PlanContext, PlanTurnState, ReadState};
 use crate::dto::agent::{
     AgentEventDto, AgentExecutePlanRequestDto, AgentModelParamsDto, AgentStartRequestDto,
-    AgentSteerOutcome, AgentSteerRequestDto, PlanDetailDto, PlanDto, PlanStatus, RunMode,
+    AgentSteerOutcome, AgentSteerRequestDto, ApprovalDecision, PlanDetailDto, PlanDto, PlanStatus,
+    QuestionAnswerDto, RunMode,
 };
 use crate::error::{AppError, AppResult};
 use crate::services::llm::{Item, OpenAiChatAdapter};
@@ -48,6 +52,8 @@ struct AgentSlot {
     mode: RunMode,
     /// 按工作区记录本 agent 读过的文件，写前校验用
     read_states: HashMap<String, Arc<ReadState>>,
+    interaction: Arc<InteractionBroker>,
+    outside: Option<Arc<OutsideAccess>>,
 }
 
 /// 会话：工作区与当前计划按会话共享，运行状态按 agent 分开登记
@@ -132,6 +138,7 @@ impl From<AgentSteerRequestDto> for TurnParams {
 pub struct AgentHub {
     sessions: Mutex<Sessions>,
     plans: Mutex<HashMap<String, SharedPlan>>,
+    paths: AgentPaths,
 }
 
 impl AgentHub {
@@ -139,7 +146,13 @@ impl AgentHub {
         Self {
             sessions: Mutex::new(HashMap::new()),
             plans: Mutex::new(HashMap::new()),
+            paths: AgentPaths::isolated(),
         }
+    }
+
+    pub fn with_paths(mut self, paths: AgentPaths) -> Self {
+        self.paths = paths;
+        self
     }
 
     async fn get_plan_record(&self, plan_id: &str) -> Option<SharedPlan> {
@@ -385,6 +398,56 @@ impl AgentHub {
         Ok(())
     }
 
+    /// 用户对挂起审批作出决定
+    pub async fn approve(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        decision: ApprovalDecision,
+    ) -> AppResult<()> {
+        let session_id = session_id.trim();
+        let call_id = call_id.trim();
+        if session_id.is_empty() || call_id.is_empty() {
+            return Err(AppError::InvalidArgument(
+                "会话 id 和调用 id 不能为空".into(),
+            ));
+        }
+        let interaction = {
+            let sessions = self.sessions.lock().await;
+            main_slot(&sessions, session_id)
+                .map(|agent| agent.interaction.clone())
+                .ok_or_else(|| AppError::InvalidArgument("会话不存在".into()))?
+        };
+        interaction
+            .respond_approval(call_id, decision)
+            .map_err(AppError::InvalidArgument)
+    }
+
+    /// 用户在提问卡上点「继续」提交回答
+    pub async fn answer(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        answers: Vec<QuestionAnswerDto>,
+    ) -> AppResult<()> {
+        let session_id = session_id.trim();
+        let call_id = call_id.trim();
+        if session_id.is_empty() || call_id.is_empty() {
+            return Err(AppError::InvalidArgument(
+                "会话 id 和调用 id 不能为空".into(),
+            ));
+        }
+        let interaction = {
+            let sessions = self.sessions.lock().await;
+            main_slot(&sessions, session_id)
+                .map(|agent| agent.interaction.clone())
+                .ok_or_else(|| AppError::InvalidArgument("会话不存在".into()))?
+        };
+        interaction
+            .respond_answer(call_id, answers)
+            .map_err(AppError::InvalidArgument)
+    }
+
     /// 退出应用时打断所有进行中的循环
     pub async fn cancel_all(&self) {
         let sessions = self.sessions.lock().await;
@@ -395,6 +458,7 @@ impl AgentHub {
             if let Some(cancel) = &agent.cancel {
                 cancel.cancel();
             }
+            agent.interaction.clear_all();
         }
     }
 
@@ -551,6 +615,9 @@ impl AgentHub {
                         let mut queue = agent.steer.lock().await;
                         if queue.is_accepting() {
                             queue.push(entry);
+                            // 等待提问时直接消息回复：先发结束提问的插话事件，再唤醒提问工具，保证界面先收到标记
+                            let ends_question = agent.interaction.has_pending_question();
+                            let waiting_approval = agent.interaction.has_pending_approval();
                             // 仍握着队列再通知：runner 若已把这条抽进当前请求，随后 drain 后的清理会吃掉这次通知
                             if let Some(runtime) = agent.runtime.as_ref() {
                                 if runtime.allows_steer_interrupt() {
@@ -558,8 +625,15 @@ impl AgentHub {
                                 }
                             }
                             drop(queue);
-                            EventSink::main(session_id.clone(), emit.clone())
-                                .steer_queued(steer_id, input);
+                            EventSink::main(session_id.clone(), emit.clone()).steer_queued(
+                                steer_id,
+                                input,
+                                waiting_approval,
+                                ends_question,
+                            );
+                            if ends_question {
+                                agent.interaction.end_question_by_message();
+                            }
                             return Ok(AgentSteerOutcome::Queued);
                         }
                         // 循环已停止接收插话但会话尚未释放运行状态，等它结束后再决定丢弃或开新一轮
@@ -752,19 +826,29 @@ impl AgentHub {
             }
         };
         let cancel = CancellationToken::new();
-        let read_state = {
+        let (read_state, outside, interaction) = {
             let mut sessions = self.sessions.lock().await;
-            ensure_main_slot(&mut sessions, &session_id)
+            let agent = ensure_main_slot(&mut sessions, &session_id);
+            let read_state = agent
                 .read_states
                 .entry(request.workspace_id.clone())
                 .or_insert_with(|| Arc::new(ReadState::new()))
-                .clone()
+                .clone();
+            let outside = agent
+                .outside
+                .get_or_insert_with(|| Arc::new(OutsideAccess::new()))
+                .clone();
+            (read_state, outside, agent.interaction.clone())
         };
         let plan_turn = Arc::new(PlanTurnState::default());
         if request.explicit_plan_execution {
             plan_turn.require_start_before_write();
         }
         let runtime = RunContext::with_read_state(workspace_root.clone(), read_state)
+            .with_workspace(request.workspace_id.clone())
+            .with_paths(Arc::new(self.paths.clone()))
+            .with_outside(outside.clone())
+            .with_interaction(interaction.clone())
             .with_plan(turn_plan)
             .with_plan_turn(plan_turn.clone());
         let steer;
@@ -937,6 +1021,8 @@ impl AgentHub {
             }
             leftover
         };
+        interaction.clear_all();
+        outside.clear_denials();
         events.steer_discarded(leftover.into_iter().map(|entry| entry.id).collect());
         if let Some(plan) = plan_update {
             events.plan_updated(plan);
@@ -1558,11 +1644,14 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect();
-        assert_eq!(tools, vec!["read_file", "list_dir", "glob", "grep"]);
+        assert_eq!(
+            tools,
+            vec!["read_file", "list_dir", "glob", "grep", "ask_question"]
+        );
         let messages = first["messages"].as_array().unwrap();
         let mode = context_text(messages, "<mode-context>");
         assert!(!mode.contains("当前运行模式"));
-        assert!(mode.contains("本轮不可用工具：write_file、edit_file、submit_plan"));
+        assert!(mode.contains("本轮不可用工具：write_file、edit_file、run_shell、submit_plan"));
         let current_mode = context_text(messages, "<current-mode>");
         assert!(current_mode.contains("当前运行模式：询问"));
 
@@ -2107,7 +2196,7 @@ mod tests {
         assert_eq!(contexts(&second, "<workspace-context>").len(), 1);
         let modes = contexts(&second, "<mode-context>");
         assert_eq!(modes.len(), 2);
-        assert!(modes[0].contains("本轮不可用工具：write_file、edit_file、submit_plan"));
+        assert!(modes[0].contains("本轮不可用工具：write_file、edit_file、run_shell、submit_plan"));
         assert!(modes[1].contains("本轮不可用工具：submit_plan"));
         assert!(modes.iter().all(|mode| !mode.contains("当前运行模式")));
         assert_eq!(contexts(&third, "<mode-context>").len(), 2);
@@ -5160,5 +5249,88 @@ mod tests {
         .await
         .expect("结束事件发出时会话占用应已释放");
         start.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn steer_twice_during_approval_then_allow_continues_the_turn() {
+        let server = MockServer::start().await;
+        let command = if cfg!(windows) {
+            "Write-Output approved"
+        } else {
+            "printf approved"
+        };
+        let args = serde_json::json!({ "command": command, "timeout_seconds": 30 }).to_string();
+        mount_once(&server, tool_calls_sse(&[("c1", "run_shell", &args)]), 0).await;
+        mount_once(
+            &server,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"已停下，等你决定。\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into(),
+            0,
+        )
+        .await;
+
+        let hub = Arc::new(AgentHub::new());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_clone = events.clone();
+        let start_hub = hub.clone();
+        let uri = server.uri();
+        let start = tokio::spawn(async move {
+            start_hub
+                .start(
+                    &Client::new(),
+                    start_request("approve-steer", 1, "看一下路径", &uri),
+                    Some("sk-test"),
+                    test_workspaces(),
+                    Arc::new(move |event| events_clone.lock().unwrap().push(event)),
+                )
+                .await
+        });
+
+        let call_id = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if let Some(call_id) = events.lock().unwrap().iter().find_map(|event| match event {
+                    AgentEventDto::ApprovalRequired { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                }) {
+                    break call_id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("应进入审批等待");
+
+        for (id, text) in [("st1", "先停一下，等我决定"), ("st2", "先停一下，等我决定")]
+        {
+            let outcome = hub
+                .steer(
+                    &Client::new(),
+                    steer_request("approve-steer", id, 1, text, &server.uri()),
+                    Some("sk-test"),
+                    test_workspaces(),
+                    Arc::new(|_| {}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome, AgentSteerOutcome::Queued);
+        }
+        hub.approve("approve-steer", &call_id, ApprovalDecision::Allow)
+            .await
+            .unwrap();
+        start.await.unwrap().unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let follow_up = request_body(&requests[1]);
+        assert!(follow_up.contains("先停一下，等我决定"));
+        let got = events.lock().unwrap();
+        assert!(got.iter().any(|event| matches!(
+            event,
+            AgentEventDto::SteerInjected { steer_ids, .. }
+                if steer_ids == &vec!["st1".to_string(), "st2".to_string()]
+        )));
+        assert!(got.iter().any(|event| matches!(
+            event,
+            AgentEventDto::TextDelta { text, .. } if text == "已停下，等你决定。"
+        )));
     }
 }

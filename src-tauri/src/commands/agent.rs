@@ -5,7 +5,7 @@ use tauri::State;
 
 use crate::dto::agent::{
     AgentEventDto, AgentExecutePlanRequestDto, AgentStartRequestDto, AgentSteerOutcome,
-    AgentSteerRequestDto, PlanDetailDto,
+    AgentSteerRequestDto, ApprovalDecision, PlanDetailDto, QuestionAnswerDto,
 };
 use crate::error::AppResult;
 use crate::state::AppState;
@@ -66,6 +66,28 @@ pub async fn agent_execute_plan(
         .agent
         .execute_plan(&state.llm_http, request, None, &state.workspaces, emit)
         .await
+}
+
+/// 用户对挂起的审批作出决定
+#[tauri::command]
+pub async fn agent_approve(
+    state: State<'_, AppState>,
+    session_id: String,
+    call_id: String,
+    decision: ApprovalDecision,
+) -> AppResult<()> {
+    state.agent.approve(&session_id, &call_id, decision).await
+}
+
+/// 用户在提问卡上点「继续」提交回答
+#[tauri::command]
+pub async fn agent_answer(
+    state: State<'_, AppState>,
+    session_id: String,
+    call_id: String,
+    answers: Vec<QuestionAnswerDto>,
+) -> AppResult<()> {
+    state.agent.answer(&session_id, &call_id, answers).await
 }
 
 /// 取消指定会话的指定轮次；启动尚未登记时记下，对上后再停

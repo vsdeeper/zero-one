@@ -13,6 +13,7 @@ export default function TurnFold({
   endedAt,
   streaming,
   collapsible,
+  forceExpanded = false,
   children,
 }: TurnFoldProps) {
   const [expanded, setExpanded] = useState(true);
@@ -31,15 +32,16 @@ export default function TurnFold({
         <button
           type="button"
           className={styles.header}
-          aria-expanded={expanded}
+          aria-expanded={forceExpanded || expanded}
           aria-label={title}
           onClick={() => {
+            if (forceExpanded) return;
             setExpanded((current) => !current);
           }}
         >
           <Flex component="span" align="center" gap="var(--app-margin-xxs)">
             {label}
-            <DownOutlined aria-hidden rotate={expanded ? 0 : -90} />
+            <DownOutlined aria-hidden rotate={forceExpanded || expanded ? 0 : -90} />
           </Flex>
         </button>
       ) : (
@@ -47,7 +49,7 @@ export default function TurnFold({
           {label}
         </Flex>
       )}
-      {children(collapsible ? expanded : true)}
+      {children(collapsible ? forceExpanded || expanded : true)}
     </Flex>
   );
 }

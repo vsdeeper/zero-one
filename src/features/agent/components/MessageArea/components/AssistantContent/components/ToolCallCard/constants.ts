@@ -6,11 +6,16 @@ export const TOOL_DISPLAY_NAMES: Record<string, string> = {
   grep: '搜索内容',
   edit_file: '编辑文件',
   write_file: '写入文件',
+  run_shell: '执行命令',
+  ask_question: '提问',
   submit_plan: '提交计划',
   discard_plan: '撤销计划',
   start_plan: '开始执行计划',
   update_plan_step: '更新待办',
 };
+
+/** 执行命令审批时固定附带的权限说明 */
+export const SHELL_PERMISSION_NOTICE = '以当前账号权限运行命令';
 
 /** 后端在结果末尾追加的截断提示前缀，与 tools/mod.rs 保持一致 */
 export const TRUNCATED_RESULT_PREFIX = '[结果已截断] ';
@@ -36,6 +41,8 @@ export const TOOL_ARGUMENT_LABELS: Record<string, string> = {
   new_text: '新文本',
   title: '标题',
   summary: '摘要',
+  command: '命令',
+  timeout_seconds: '最长运行秒数',
 };
 
 /** 按工具区分含义不同的参数名 */

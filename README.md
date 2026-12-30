@@ -40,7 +40,7 @@ src-tauri/src/            Rust 后端源码
   commands/               Tauri 命令，仅做参数接收与转发
   services/               领域服务；services/sync/ 为同步编排
   shell/                  桌面壳层（托盘、开机自启、标题栏、屏幕取色）
-  app_info.rs             应用显示名（窗口标题 / 托盘 / 品牌区共用）
+  app_info.rs             应用显示名（窗口标题 / 托盘 / 前端共用）
   db/                     连接管理、连接池、实体与仓储
   dto/                    跨 IPC 的 DTO，与 DB 实体解耦
   http/                   reqwest 客户端封装

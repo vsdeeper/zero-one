@@ -1,7 +1,8 @@
+import type { ApprovalDto } from '@/lib/api';
 import type { ChatPart } from '../../../../../../types';
-import type { DurationValue } from '../DurationText/types';
 import {
   PLAN_STEP_STATUS_LABELS,
+  SHELL_PERMISSION_NOTICE,
   TOOL_ARGUMENT_LABELS,
   TOOL_ARGUMENT_LABELS_BY_TOOL,
   TOOL_DISPLAY_NAMES,
@@ -15,13 +16,11 @@ import type {
   ToolTextSegment,
 } from './types';
 
-/** 工具调用耗时文案；尚未结束时不返回 */
-export function formatDuration(part: ChatPart): DurationValue | undefined {
-  if (part.endedAt == null) return undefined;
-  const ms = Math.max(0, part.endedAt - part.startedAt);
-  return ms < 1000
-    ? { duration: ms, unit: '毫秒' }
-    : { duration: (ms / 1000).toFixed(1), unit: '秒' };
+/** 工具调用是否处于需要计时的执行阶段；等待审批和未获批准的调用不计时 */
+export function isToolTiming(part: ChatPart): boolean {
+  if (part.approval) return part.approvalStatus === 'allowed';
+  // 命令都要先审批，审批到达前还没有开始执行
+  return !(part.name === 'run_shell' && part.endedAt == null);
 }
 
 /** 工具卡片标题上的中文名称；未收录的工具显示原名，缺少名称时显示「工具」 */
@@ -278,6 +277,39 @@ function appendText(segments: ToolTextSegment[], text: string): ToolTextSegment[
   return [...segments, { text }];
 }
 
+/** 把说明开头的操作动词换成带区外含义的说法 */
+function replaceSummaryPrefix(
+  summary: ToolTextSegment[],
+  from: string,
+  to: string,
+): ToolTextSegment[] {
+  const first = summary[0];
+  if (!first || first.openPath || first.tagged || !first.text.startsWith(from)) return summary;
+  return [{ ...first, text: `${to}${first.text.slice(from.length)}` }, ...summary.slice(1)];
+}
+
+/** 区外审批的操作类型写进工具卡描述，避免审批卡里再单独标一行 */
+function applyOutsideApprovalSummary(
+  content: ToolContent,
+  approval: ApprovalDto | undefined,
+  name: string | undefined,
+): ToolContent {
+  if (!approval || approval.kind === 'shell') return content;
+  let summary = content.summary;
+  if (approval.kind === 'outsideRead') {
+    if (name === 'read_file' || name === 'list_dir') {
+      summary = replaceSummaryPrefix(summary, '读取 ', '区外读取 ');
+    } else if (name === 'grep' || name === 'glob') {
+      summary = replaceSummaryPrefix(summary, '在 ', '在区外 ');
+    }
+  } else if (name === 'write_file') {
+    summary = replaceSummaryPrefix(summary, '写入 ', '区外写入 ');
+  } else if (name === 'edit_file') {
+    summary = replaceSummaryPrefix(summary, '编辑 ', '区外编辑 ');
+  }
+  return { ...content, summary };
+}
+
 function isPatternBoundary(char: string | undefined): boolean {
   return char === undefined || char === ' ' || char === '，' || char === '。';
 }
@@ -320,6 +352,7 @@ type ToolContentInput = {
   failed: boolean;
   running: boolean;
   workspaceRoot?: string;
+  approval?: ApprovalDto;
 };
 
 function countTextLines(text: string): number {
@@ -446,7 +479,7 @@ function ensureSentenceEnding(text: string): string {
   return /[。！？.!?]$/.test(text) ? text : `${text}。`;
 }
 
-/** 提交计划：把标题和摘要直接写进说明，避免展示原始 JSON 参数 */
+/** 提交计划：折叠说明只写标题，摘要放进展开内容，避免长摘要占满卡片 */
 function formatSubmitPlanContent(
   parsed: Record<string, unknown>,
   output: string | undefined,
@@ -463,13 +496,10 @@ function formatSubmitPlanContent(
       text: output ? plain(output) : undefined,
     };
   }
-  let detail = '计划已提交。';
-  if (title && abstract) detail = `「${title}」：${ensureSentenceEnding(abstract)}`;
-  else if (title) detail = `「${title}」已提交。`;
-  else if (abstract) detail = ensureSentenceEnding(abstract);
   return {
-    summary: [{ text: detail }],
+    summary: [{ text: title ? `「${title}」已提交。` : '计划已提交。' }],
     items: [],
+    text: abstract ? plain(ensureSentenceEnding(abstract)) : undefined,
   };
 }
 
@@ -568,7 +598,7 @@ function parseGrepContent(
     const [, rawPath, rawLine, text] = matched;
     let group = groups.get(rawPath);
     if (!group) {
-      const segment = pathSegment(rawPath, workspaceRoot);
+      const segment = pathSegment(rawPath, workspaceRoot, isAbsolutePath(rawPath));
       group = {
         path: segment.text,
         ...(segment.openPath ? { openPath: segment.openPath } : {}),
@@ -625,12 +655,8 @@ function formatGrepContent(
   const empty = isEmptyResult('grep', output);
   const { lines, truncated } = splitTruncated(empty ? [] : resultLines(output));
   if (empty) {
-    summary = appendText(summary, `，共 ${lines.length} 个结果。`);
-    return {
-      summary,
-      items: [],
-      text: tagPatterns(output.trim(), taggedPatterns),
-    };
+    // 说明里已写结果数，没有匹配时不再展开后端原文
+    return { summary: appendText(summary, `，共 ${lines.length} 个结果。`), items: [] };
   }
   if (lines.length === 0) {
     return { summary: appendText(summary, '，共 0 个结果。'), items: [] };
@@ -651,7 +677,11 @@ function formatGrepContent(
  * 组织工具卡片的说明与展开内容：说明操作对象和结果，写文件展示写入内容，
  * 编辑文件展示 diff；目录和查找结果逐条列出，搜索结果按文件分组，模式类参数用代码样式区分。
  */
-export function formatToolContent({
+export function formatToolContent(input: ToolContentInput): ToolContent {
+  return applyOutsideApprovalSummary(formatToolContentBody(input), input.approval, input.name);
+}
+
+function formatToolContentBody({
   name,
   arguments: args,
   output,
@@ -736,6 +766,8 @@ export function formatToolContent({
   );
 
   if (empty) {
+    // 查找文件没有匹配时说明里已写结果数，不再展开后端原文
+    if (name === 'glob') return { summary, items: [] };
     return {
       summary,
       items: [],
@@ -758,7 +790,13 @@ export function formatToolContent({
   };
 }
 
-/** 与 ToolResult 的工具名路由保持一致，决定卡片是否需要展开入口 */
+/** 与 ToolDetail 的展示内容保持一致，决定卡片是否需要展开入口 */
+export function hasToolDetail(part: ChatPart, content: ToolContent): boolean {
+  if (part.approval || part.name === 'run_shell' || part.name === 'ask_question') return true;
+  return hasToolResultDetails(part.name, content);
+}
+
+/** 当前工具是否有可展示的结果内容 */
 export function hasToolResultDetails(toolName: string | undefined, content: ToolContent): boolean {
   switch (toolName) {
     case 'grep':
@@ -774,6 +812,19 @@ export function hasToolResultDetails(toolName: string | undefined, content: Tool
     default:
       return content.text != null;
   }
+}
+
+/** 执行命令的描述：权限说明和超时上限；没有审批信息时只显示权限说明 */
+export function formatShellDescription(part: ChatPart): ToolTextSegment[] {
+  const approval = part.approval;
+  return [
+    {
+      text:
+        approval?.kind === 'shell'
+          ? `${SHELL_PERMISSION_NOTICE} · ${approval.timeoutSeconds} 秒后超时终止`
+          : SHELL_PERMISSION_NOTICE,
+    },
+  ];
 }
 
 /** read_file 输出的每行以右对齐的行号和竖线开头，例如 `    10|line 10` */
@@ -800,5 +851,5 @@ export function parseFileContent(output: string, name: string): ToolFileContent 
 /** 目录和查找结果中的路径做成可点击片段 */
 function resultItem(line: string, workspaceRoot: string | undefined): ToolTextSegment[] {
   if (line.startsWith('[无法读取:')) return plain(line);
-  return [pathSegment(line, workspaceRoot)];
+  return [pathSegment(line, workspaceRoot, isAbsolutePath(line))];
 }

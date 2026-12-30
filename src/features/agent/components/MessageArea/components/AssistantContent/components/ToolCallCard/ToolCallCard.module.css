@@ -6,7 +6,6 @@
 .chain :global(.ant-thought-chain-node-box) {
   display: flex;
   flex-direction: column;
-  gap: var(--app-margin-xs);
   flex: 1;
   min-width: 0;
 }

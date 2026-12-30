@@ -27,7 +27,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-store = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process", "io-util"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 async-trait = "0.1"
 futures-util = "0.3"
@@ -79,14 +79,24 @@ keyring = { version = "3", features = [
 
 # 标题栏底色 / 屏幕取色：版本与 tauri 依赖的 windows 保持一致，HWND 类型才能互通
 [target.'cfg(windows)'.dependencies]
+# Windows 命令输出不是 UTF-8 时按系统编码解码
+encoding_rs = "0.8"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
+  "Win32_Security",
   "Win32_Storage_FileSystem",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_Globalization",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+# 结束命令的整个进程组
+libc = "0.2"
 
 [dev-dependencies]
 # 供应商列模型等出站 HTTP 用本地 mock 服务器测试，不打真实接口

@@ -1,8 +1,5 @@
-import type { DurationValue } from '../DurationText/types';
-
-function durationSeconds(ms: number): number {
-  return Math.max(1, Math.round(ms / 1000));
-}
+import type { DurationValue } from '../../types';
+import { formatElapsed } from '../../utils';
 
 /** 本轮外层状态文案：区分进行中与结束后 */
 export function formatTurnStatus(endedAt: number | null): string {
@@ -15,7 +12,7 @@ export function getTurnDuration(
   endedAt: number | null,
   now: number,
 ): DurationValue {
-  return { duration: durationSeconds((endedAt ?? now) - startedAt), unit: '秒' };
+  return formatElapsed((endedAt ?? now) - startedAt);
 }
 
 /** 本轮外层折叠标题：进行中累计用时，结束后固定总用时 */

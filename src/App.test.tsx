@@ -1,4 +1,4 @@
-﻿import { render, screen } from '@testing-library/react';
+﻿import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -32,14 +32,15 @@ describe('App', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    expect(await screen.findByRole('heading', { name: '工作台' })).toBeInTheDocument();
+    const header = within(await screen.findByRole('banner'));
+    expect(await header.findByText('工作台')).toBeInTheDocument();
 
     await user.click(screen.getByText('对话'));
-    expect(await screen.findByRole('heading', { name: '新对话' })).toBeInTheDocument();
+    expect(await header.findByText('新对话')).toBeInTheDocument();
     expect(screen.getByText('开始一段对话')).toBeInTheDocument();
 
     await user.click(screen.getByText('工作台'));
-    expect(await screen.findByRole('heading', { name: '工作台' })).toBeInTheDocument();
+    expect(await header.findByText('工作台')).toBeInTheDocument();
     expect(cancelAgent).not.toHaveBeenCalled();
 
     await user.click(screen.getByText('对话'));

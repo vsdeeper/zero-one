@@ -3,11 +3,16 @@
 pub mod config;
 pub mod context;
 pub mod events;
+pub mod interaction;
+pub mod outside;
+pub mod paths;
 pub mod permission;
 pub mod plan;
 pub mod plan_steps;
+mod request_log;
 pub mod runner;
 pub mod session;
+pub mod shell;
 pub mod steer;
 pub mod tools;
 

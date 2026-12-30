@@ -1,15 +1,24 @@
 import type { ChatPart } from '../../../../types';
-import type { DurationValue } from './components/DurationText/types';
-import { TOOL_RESULT_BODY_PADDING_VAR_SUFFIX, TOOL_RESULT_MAX_HEIGHT } from './constants';
+import {
+  DURATION_UNITS,
+  TOOL_RESULT_BODY_PADDING_VAR_SUFFIX,
+  TOOL_RESULT_MAX_HEIGHT,
+} from './constants';
+import type { DurationValue } from './types';
 
-function durationSeconds(ms: number): number {
-  return Math.max(1, Math.round(ms / 1000));
+/** 耗时从毫秒起逐级进位到秒、分钟、小时，按整数显示 */
+export function formatElapsed(ms: number, level = 0): DurationValue {
+  const { unit, next } = DURATION_UNITS[level]!;
+  const value = Math.max(0, ms);
+  // 按取整后的值判断进位，避免出现 60 秒这类结果
+  const duration = Math.round(value);
+  if (next != null && duration >= next) return formatElapsed(value / next, level + 1);
+  return { duration, unit };
 }
 
 /** 思考段用时：进行中和结束后都显示，进行中按当前时间累计；进行中的状态由标题闪动表示 */
 export function formatThinkDuration(part: ChatPart, now: number): DurationValue {
-  const end = part.endedAt ?? now;
-  return { duration: durationSeconds(end - part.startedAt), unit: '秒' };
+  return formatElapsed((part.endedAt ?? now) - part.startedAt);
 }
 
 /** 思考段标题文案：进行中和结束后都显示用时 */

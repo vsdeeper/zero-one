@@ -1,19 +1,25 @@
 import { ThoughtChain } from '@ant-design/x';
-import { Flex, Typography } from 'antd';
-import { memo } from 'react';
-import DurationText from '../DurationText';
-import ToolResult from './components/ToolResult';
+import { Flex } from 'antd';
+import { memo, useState } from 'react';
+import ToolDetail from './components/ToolDetail';
+import ToolDuration from './components/ToolDuration';
 import ToolText from './components/ToolText';
+import { useAutoCollapseHold } from './hooks/use-auto-collapse-hold';
 import styles from './ToolCallCard.module.css';
 import type { ToolCallCardProps } from './types';
-import { displayName, formatDuration, formatToolContent, hasToolResultDetails } from './utils';
+import {
+  displayName,
+  formatShellDescription,
+  formatToolContent,
+  hasToolDetail,
+  isToolTiming,
+} from './utils';
 
-/** 工具调用卡片：耗时跟在工具名后弱化显示，使用情况放在标题下方的描述中，展开内容只放结果；执行中用标题闪动表示，不显示状态图标 */
-function ToolCallCard({ part }: ToolCallCardProps) {
+/** 工具调用卡片：耗时跟在工具名后弱化显示，审批与结果放在展开内容里；等待审批或提问时保持展开 */
+function ToolCallCard({ part, onApprove }: ToolCallCardProps) {
   const status = part.toolStatus ?? 'loading';
   const running = status === 'loading';
   const failed = status === 'error';
-  const duration = formatDuration(part);
   const content = formatToolContent({
     name: part.name,
     arguments: part.arguments,
@@ -21,39 +27,68 @@ function ToolCallCard({ part }: ToolCallCardProps) {
     failed,
     running,
     workspaceRoot: part.workspaceRoot,
+    approval: part.approval,
   });
-  const hasDetails = hasToolResultDetails(part.name, content);
+  const isShell = part.name === 'run_shell';
+  const isQuestion = part.name === 'ask_question';
+  const key = part.callId ?? part.id;
+  const [userExpanded, setUserExpanded] = useState(false);
+  const [collapsedAfterDecision, setCollapsedAfterDecision] = useState(false);
+  const pending = part.approvalStatus === 'pending';
+  const questionWaiting = isQuestion && running;
+  const forceOpen =
+    pending || questionWaiting || (isShell && part.approvalStatus === 'allowed' && running);
+  // 允许后执行失败时保留展开便于查看输出；成功、拒绝或取消后由 holdAfterFinish 再停留一会儿再收起
+  const failedAfterAllow = part.approvalStatus === 'allowed' && failed;
+  const autoCollapse =
+    (Boolean(part.approval) && !pending && !running && !failedAfterAllow) ||
+    (isQuestion && !running);
+  const holdAfterFinish = useAutoCollapseHold(autoCollapse);
+  const stayOpen =
+    (Boolean(part.approval) || isQuestion) &&
+    !collapsedAfterDecision &&
+    (!autoCollapse || holdAfterFinish);
+  const expanded = forceOpen || stayOpen || userExpanded;
+  const expandedKeys = expanded ? [key] : [];
+
   const name = displayName(part.name);
+  let description;
+  if (isShell) {
+    description = <ToolText segments={formatShellDescription(part)} />;
+  } else if (!isQuestion && content.summary.length > 0) {
+    description = <ToolText segments={content.summary} workspaceRoot={part.workspaceRoot} />;
+  }
+
   return (
     <ThoughtChain
       className={styles.chain}
       style={{ width: '100%' }}
+      expandedKeys={expandedKeys}
+      onExpand={(keys) => {
+        if (forceOpen) return;
+        const open = keys.includes(key);
+        if (part.approval || isQuestion) setCollapsedAfterDecision(!open);
+        setUserExpanded(open);
+      }}
       styles={{
         item: { width: '100%' },
         itemContent: { width: '100%', marginBottom: 0 },
       }}
       items={[
         {
-          key: part.callId ?? part.id,
+          key,
           title: (
             <Flex component="span" align="center" gap="var(--app-margin-xs)">
-              {failed ? (
-                <Typography.Text type="danger">{name}</Typography.Text>
-              ) : (
-                <span>{name}</span>
-              )}
-              {duration && <DurationText {...duration} />}
+              <span>{name}</span>
+              {isToolTiming(part) && <ToolDuration key={part.startedAt} part={part} />}
             </Flex>
           ),
-          description:
-            content.summary.length > 0 ? (
-              <ToolText segments={content.summary} workspaceRoot={part.workspaceRoot} />
-            ) : undefined,
+          description,
           icon: false,
           blink: running,
           collapsible: true,
-          content: hasDetails ? (
-            <ToolResult toolName={part.name} content={content} workspaceRoot={part.workspaceRoot} />
+          content: hasToolDetail(part, content) ? (
+            <ToolDetail part={part} content={content} onApprove={onApprove} />
           ) : undefined,
         },
       ]}

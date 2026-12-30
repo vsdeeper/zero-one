@@ -18,7 +18,7 @@ src-tauri/src/            Rust 后端源码
     color_picker.rs       屏幕取色：全局快捷键、Windows 取样与剪贴板（仅 Windows 吸色）
     title_bar.rs          标题栏：仅 Windows 11 经 DWM 设底色/文字色；Win10 保持系统亮/暗；非 Windows no-op；配色来自 `design-tokens` 的 `titleBarColors`
     autostart.rs          开机自启：按设置同步系统自启状态
-  app_info.rs             应用级常量（应用名），窗口标题、托盘与前端品牌区共用
+  app_info.rs             应用级常量（应用名），窗口标题、托盘与前端共用
   settings.rs             settings.json 只读访问：启动时读取 startup / tools / hotkeys
   http/                   reqwest 客户端封装
   error/ state/           统一错误、托管状态

@@ -1,4 +1,4 @@
-//! 应用级常量：窗口标题、托盘提示与前端品牌区共用，随 cargo test 导出给前端。
+//! 应用级常量：窗口标题、托盘提示与前端共用，随 cargo test 导出给前端。
 
 /// 应用显示名称
 pub const APP_NAME: &str = "Zero One";

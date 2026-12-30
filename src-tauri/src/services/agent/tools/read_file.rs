@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 
 use super::sandbox::{resolve_for_read, FileTarget};
 use super::{cancelled_output, required_string, Access, Tool, ToolContext, ToolOutput};
-use crate::dto::agent::PlanStatus;
+use crate::dto::agent::{ApprovalScope, PlanStatus};
+use crate::services::agent::permission;
 
 pub struct ReadFile;
 
@@ -16,14 +17,14 @@ impl Tool for ReadFile {
     }
 
     fn description(&self) -> &'static str {
-        "读取工作区内的文本文件，输出带行号。可用 start_line 和 end_line 指定行范围（从 1 开始，包含两端）；指定行范围时返回该范围内的全部内容，未指定时返回整个文件。不限制读取大小。二进制文件和非 UTF-8 文件会被拒绝。查找特定内容时，先用 grep 定位，再用 read_file 指定行范围读取附近内容；需要了解整个文件时，再读取整个文件。"
+        "读取文本文件，输出带行号。可用 start_line 和 end_line 指定行范围（从 1 开始，包含两端）；指定行范围时返回该范围内的全部内容，未指定时返回整个文件。不限制读取大小。工作区内直接读取，区外文件需要用户审批；二进制、非 UTF-8 文件与受保护位置会被拒绝。查找特定内容时，先用 grep 定位，再用 read_file 指定行范围读取附近内容；需要了解整个文件时，再读取整个文件。"
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "相对于工作区根目录的文件路径，或工作区内的绝对路径" },
+                "path": { "type": "string", "description": "相对于工作区根目录的文件路径，或绝对路径" },
                 "start_line": { "type": "integer", "minimum": 1, "description": "起始行号，从 1 开始，包含该行" },
                 "end_line": { "type": "integer", "minimum": 1, "description": "结束行号，从 1 开始，包含该行" }
             },
@@ -33,6 +34,26 @@ impl Tool for ReadFile {
 
     fn access(&self) -> Access {
         Access::ReadOnly
+    }
+
+    async fn preauthorize(&self, ctx: &ToolContext, args: &Value) -> Result<(), ToolOutput> {
+        let path_arg = required_string(args, "path")?;
+        let (path, target) = resolve_for_read(ctx, &path_arg)
+            .await
+            .map_err(ToolOutput::error)?;
+        if target != FileTarget::Outside {
+            return Ok(());
+        }
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(ToolOutput::error(format!(
+                    "{path_arg} 是目录，请使用 list_dir"
+                )))
+            }
+            Err(err) => return Err(ToolOutput::error(format!("无法访问 {path_arg}: {err}"))),
+        }
+        permission::authorize_outside_read(ctx, &path, ApprovalScope::File).await
     }
 
     async fn run(&self, ctx: &ToolContext, args: Value) -> ToolOutput {
@@ -90,6 +111,13 @@ impl Tool for ReadFile {
                 Err(err) => {
                     return ToolOutput::error(format!("无法访问 {path_arg}: {err}"));
                 }
+            }
+        }
+        if target == FileTarget::Outside {
+            if let Err(output) =
+                permission::authorize_outside_read(ctx, &path, ApprovalScope::File).await
+            {
+                return output;
             }
         }
 
@@ -221,6 +249,14 @@ mod tests {
 
     fn ctx(root: &std::path::Path) -> ToolContext {
         ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: root.to_path_buf(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),
@@ -281,7 +317,7 @@ mod tests {
         let escape = tool
             .run(&ctx(dir.path()), json!({ "path": "../outside.txt" }))
             .await;
-        assert!(escape.is_error && escape.output.contains("工作区之外"));
+        assert!(escape.is_error);
         let outside = tempfile::tempdir().unwrap();
         let outside_file = outside.path().join("secret.txt");
         std::fs::write(&outside_file, "secret").unwrap();

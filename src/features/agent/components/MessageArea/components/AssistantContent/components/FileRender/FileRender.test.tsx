@@ -116,7 +116,7 @@ describe('FileRender', () => {
       expect(styleText).toContain('padding-block: 0');
       expect(styleText).toContain('padding-top: 0');
       expect(styleText).toContain('padding-bottom: 0');
-      expect(styleText).toContain('padding-left: 0');
+      expect(styleText).toContain('padding-left: var(--app-padding-sm)');
       expect(styleText).toContain('padding-inline: 0');
       expect(styleText).toContain('padding-right: 0');
       expect(styleText).toContain('[data-diffs-header=default]');

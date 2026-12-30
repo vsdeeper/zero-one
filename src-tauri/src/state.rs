@@ -25,13 +25,16 @@ pub struct AppState {
 impl AppState {
     pub fn new(db: DbManager, http: Client, llm_http: Client, resolved: ResolvedPaths) -> Self {
         let workspaces = WorkspaceService::new(db.clone(), resolved.clone());
+        let agent = AgentHub::new().with_paths(
+            crate::services::agent::paths::AgentPaths::from_resolved(&resolved),
+        );
         Self {
             db,
             http,
             llm_http,
             resolved,
             sync_guard: SyncGate::new(),
-            agent: AgentHub::new(),
+            agent,
             workspaces,
         }
     }

@@ -7,11 +7,7 @@ export default function AppHeader({ title }: AppHeaderProps) {
   return (
     <Layout.Header className={styles.header}>
       <Flex align="center" className={styles.inner}>
-        {title ? (
-          <Typography.Title level={4} className={styles.title}>
-            {title}
-          </Typography.Title>
-        ) : null}
+        {title ? <Typography.Text ellipsis>{title}</Typography.Text> : null}
       </Flex>
     </Layout.Header>
   );

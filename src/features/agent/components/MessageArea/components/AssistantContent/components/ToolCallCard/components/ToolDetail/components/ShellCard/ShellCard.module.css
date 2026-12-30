@@ -1,0 +1,26 @@
+.code,
+.output {
+  margin: 0;
+  color: var(--app-color-text-tertiary);
+  font-family: var(--app-font-family-code);
+  font-size: var(--app-font-size-sm);
+  line-height: var(--app-line-height-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.output {
+  max-height: 160px;
+  overflow: auto;
+  padding: var(--app-padding-xxs);
+  border-radius: var(--app-border-radius-sm);
+  background: var(--app-color-fill-quaternary);
+  user-select: text;
+}
+
+.hint {
+  color: var(--app-color-text-tertiary);
+  font-size: var(--app-font-size-sm);
+  line-height: var(--app-line-height-sm);
+  overflow-wrap: anywhere;
+}

@@ -1,12 +1,15 @@
 //! 工具 trait、注册表与只读工具。
 
+mod ask_question;
 mod discard_plan;
 mod editor;
 mod glob;
 mod grep;
 mod list_dir;
 mod read_file;
-mod sandbox;
+mod run_shell;
+pub mod sandbox;
+pub mod sensitive;
 mod start_plan;
 mod submit_plan;
 mod update_plan_step;
@@ -22,9 +25,13 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::dto::agent::RunMode;
+use crate::dto::agent::{RunMode, ToolResultMetaDto};
 use crate::services::agent::events::EventSink;
+use crate::services::agent::interaction::InteractionBroker;
+use crate::services::agent::outside::OutsideAccess;
+use crate::services::agent::paths::AgentPaths;
 use crate::services::agent::plan::SharedPlan;
+use crate::services::agent::steer::SteerQueue;
 use crate::services::llm::ToolDefinition;
 
 pub use sandbox::{resolve_for_read, resolve_for_write, resolve_in_workspace, FileTarget};
@@ -92,6 +99,7 @@ pub enum Access {
     Write,
     Execute,
     Plan,
+    Interact,
 }
 
 /// 工具执行结果；失败也交回模型，不中断循环
@@ -99,6 +107,9 @@ pub enum Access {
 pub struct ToolOutput {
     pub output: String,
     pub is_error: bool,
+    pub meta: Option<ToolResultMetaDto>,
+    /// 不展示的调用（前置拒绝、超时后被跳过）不广播工具事件
+    pub hidden: bool,
 }
 
 impl ToolOutput {
@@ -106,6 +117,8 @@ impl ToolOutput {
         Self {
             output: output.into(),
             is_error: false,
+            meta: None,
+            hidden: false,
         }
     }
 
@@ -113,7 +126,23 @@ impl ToolOutput {
         Self {
             output: output.into(),
             is_error: true,
+            meta: None,
+            hidden: false,
         }
+    }
+
+    pub fn hidden_error(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            is_error: true,
+            meta: None,
+            hidden: true,
+        }
+    }
+
+    pub fn with_meta(mut self, meta: ToolResultMetaDto) -> Self {
+        self.meta = Some(meta);
+        self
     }
 }
 
@@ -263,6 +292,21 @@ pub struct ToolContext {
     pub read_state: Arc<ReadState>,
     pub plan_turn: Arc<PlanTurnState>,
     pub events: Option<EventSink>,
+    pub call_id: String,
+    pub paths: Arc<AgentPaths>,
+    pub outside: Arc<OutsideAccess>,
+    pub interaction: Arc<InteractionBroker>,
+    pub steer: Option<SteerQueue>,
+    /// 当前工作区标识，区外授权按它分开保存
+    pub workspace_id: String,
+}
+
+impl ToolContext {
+    pub fn for_call(&self, call_id: &str) -> Self {
+        let mut cloned = self.clone();
+        cloned.call_id = call_id.to_string();
+        cloned
+    }
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -283,6 +327,11 @@ pub trait Tool: Send + Sync {
     fn parameters(&self) -> Value;
     fn access(&self) -> Access;
     async fn run(&self, ctx: &ToolContext, args: Value) -> ToolOutput;
+
+    /// 只读批次并发前按调用顺序完成区外审批；执行时仍会复核。
+    async fn preauthorize(&self, _ctx: &ToolContext, _args: &Value) -> Result<(), ToolOutput> {
+        Ok(())
+    }
 }
 
 /// 工具注册表
@@ -306,11 +355,13 @@ impl ToolRegistry {
         registry
     }
 
-    /// M3 的完整注册表；运行模式决定哪些工具进入模型请求。
+    /// 主 agent 的完整注册表；运行模式决定哪些工具进入模型请求。
     pub fn agent() -> Self {
         let mut registry = Self::readonly();
         registry.register(Arc::new(editor::EditFile));
         registry.register(Arc::new(editor::WriteFile));
+        registry.register(Arc::new(run_shell::RunShell));
+        registry.register(Arc::new(ask_question::AskQuestion));
         registry.register(Arc::new(submit_plan::SubmitPlan));
         registry.register(Arc::new(discard_plan::DiscardPlan));
         registry.register(Arc::new(start_plan::StartPlan));
@@ -490,6 +541,14 @@ mod tests {
 
     fn context(root: &std::path::Path) -> ToolContext {
         ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: root.to_path_buf(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),
@@ -794,6 +853,14 @@ mod tests {
         let tools = ToolRegistry::readonly().all();
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext {
+            call_id: String::new(),
+            workspace_id: String::new(),
+            paths: std::sync::Arc::new(crate::services::agent::paths::AgentPaths::isolated()),
+            outside: std::sync::Arc::new(crate::services::agent::outside::OutsideAccess::new()),
+            interaction: std::sync::Arc::new(
+                crate::services::agent::interaction::InteractionBroker::new(),
+            ),
+            steer: None,
             workspace_root: dir.path().to_path_buf(),
             extra_read_roots: Vec::new(),
             cancel: CancellationToken::new(),

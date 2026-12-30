@@ -1,3 +1,4 @@
+import type { QuestionAnswerDto, QuestionDto } from '@/lib/api';
 import type { ProviderEntry, ProviderModel, ReasoningTier } from '@/types/provider';
 import { DEFAULT_MODEL_ID, DEFAULT_PROVIDER_ID } from './constants';
 import type {
@@ -6,6 +7,7 @@ import type {
   ChatPart,
   ChatPartKind,
   ChatReasoningOption,
+  QuestionDraft,
 } from './types';
 
 /** 把已配置供应商模型摊成下拉选项 */
@@ -143,6 +145,48 @@ export function appendAssistantPart(
       ? parts.map((part, index) => (index === parts.length - 1 ? { ...part, endedAt: now } : part))
       : parts;
   return [...closed, { id: createChatId(), kind, text, startedAt: now, endedAt: null }];
+}
+
+/** 去掉模型写在选项前的 A. / A: 一类序号，序号由界面统一添加 */
+export function stripOptionPrefix(label: string): string {
+  const trimmed = label.trim();
+  const matched = trimmed.match(/^[A-Za-z]\s*[.．:：、)）]\s*(.+)$/);
+  const rest = matched?.[1]?.trim();
+  return rest ? rest : trimmed;
+}
+
+/** 选项前依次标 A、B、C…… */
+export function optionLetter(index: number): string {
+  return String.fromCharCode(65 + index);
+}
+
+/** 提问卡打开时为每题准备空草稿 */
+export function emptyQuestionDrafts(questions: QuestionDto[]): QuestionDraft[] {
+  return questions.map(() => ({
+    selected: [],
+    otherSelected: false,
+    otherText: '',
+    skipped: false,
+  }));
+}
+
+/** 把本地草稿整理成提交给后端的作答；跳过时不带选项和「其他」 */
+export function draftToAnswer(draft: QuestionDraft, questionIndex: number): QuestionAnswerDto {
+  if (draft.skipped) {
+    return { questionIndex, selected: [], other: null, skipped: true };
+  }
+  const other = draft.otherSelected ? draft.otherText.trim() : '';
+  return {
+    questionIndex,
+    selected: draft.selected,
+    other: other ? other : null,
+    skipped: false,
+  };
+}
+
+/** 实时输出只保留末尾一段，避免长命令把界面撑满 */
+export function capOutput(text: string, limit = 20000): string {
+  return text.length <= limit ? text : text.slice(text.length - limit);
 }
 
 /** 本轮结束时给最后一段补上结束时间，便于展示思考用时 */

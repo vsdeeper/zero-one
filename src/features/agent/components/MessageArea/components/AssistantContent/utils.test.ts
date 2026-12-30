@@ -1,9 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatPart } from '../../../../types';
-import { formatThinkTitle, isProcessPart } from './utils';
+import { formatElapsed, formatThinkTitle, isProcessPart } from './utils';
 
 describe('AssistantContent utils', () => {
-  it('按秒数生成思考标题', () => {
+  it('耗时按毫秒、秒、分钟、小时逐级进位', () => {
+    const text = (ms: number) => {
+      const { duration, unit } = formatElapsed(ms);
+      return `${duration}${unit}`;
+    };
+    expect(text(-5)).toBe('0毫秒');
+    expect(text(284)).toBe('284毫秒');
+    expect(text(1000)).toBe('1秒');
+    expect(text(5300)).toBe('5秒');
+    expect(text(59_600)).toBe('1分钟');
+    expect(text(90_000)).toBe('2分钟');
+    expect(text(3_600_000)).toBe('1小时');
+    expect(text(5_400_000)).toBe('2小时');
+  });
+
+  it('按用时生成思考标题', () => {
     const open: ChatPart = {
       id: 'r1',
       kind: 'reasoning',

@@ -1,0 +1,4 @@
+.status:global(.ant-typography) {
+  font-size: var(--app-font-size-sm);
+  line-height: var(--app-line-height-sm);
+}

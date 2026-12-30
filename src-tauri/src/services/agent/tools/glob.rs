@@ -5,11 +5,14 @@ use globset::{Glob, GlobMatcher};
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 
-use super::sandbox::{ensure_exists, resolve_in_workspace};
+use super::sandbox::{ensure_exists, resolve_for_read, FileTarget};
+use super::sensitive;
 use super::{
     cancelled_output, join_results, relative_display, required_string, string_arg, Access, Tool,
     ToolContext, ToolOutput, PATH_RESULT_LIMIT,
 };
+use crate::dto::agent::ApprovalScope;
+use crate::services::agent::permission;
 
 pub struct GlobTool;
 
@@ -20,7 +23,7 @@ impl Tool for GlobTool {
     }
 
     fn description(&self) -> &'static str {
-        "按文件名模式查找工作区内的文件，结果按修改时间从新到旧排序，遵守 .gitignore。最多返回最新的 1000 条，超出时提示缩小范围。模式不含 / 时匹配任意目录下的文件名，例如 *.rs；包含 / 时匹配相对于搜索目录的路径，例如 src/**/*.ts。path 省略时从工作区根目录查找。"
+        "按文件名模式查找文件，结果按修改时间从新到旧排序，遵守 .gitignore，绕过涉密位置。最多返回最新的 1000 条，超出时提示缩小范围。模式不含 / 时匹配任意目录下的文件名，例如 *.rs；包含 / 时匹配相对于搜索目录的路径，例如 src/**/*.ts。工作区内直接查找，区外目录需要用户审批。path 省略时从工作区根目录查找。"
     }
 
     fn parameters(&self) -> Value {
@@ -28,7 +31,7 @@ impl Tool for GlobTool {
             "type": "object",
             "properties": {
                 "pattern": { "type": "string", "description": "glob 模式，例如 **/*.rs 或 *.md" },
-                "path": { "type": "string", "description": "搜索起点目录，相对于工作区根目录；省略时为工作区根目录" }
+                "path": { "type": "string", "description": "搜索起点目录，相对于工作区根目录或绝对路径；省略时为工作区根目录" }
             },
             "required": ["pattern"]
         })
@@ -36,6 +39,24 @@ impl Tool for GlobTool {
 
     fn access(&self) -> Access {
         Access::ReadOnly
+    }
+
+    async fn preauthorize(&self, ctx: &ToolContext, args: &Value) -> Result<(), ToolOutput> {
+        let pattern = required_string(args, "pattern")?;
+        let path_arg = string_arg(args, "path")?;
+        let path_arg = path_arg.unwrap_or_else(|| ".".to_string());
+        build_matcher(&pattern).map_err(ToolOutput::error)?;
+        let (path, target) = resolve_for_read(ctx, &path_arg)
+            .await
+            .map_err(ToolOutput::error)?;
+        ensure_exists(&path, &path_arg).map_err(ToolOutput::error)?;
+        if !path.is_dir() {
+            return Err(ToolOutput::error(format!("{path_arg} 不是目录")));
+        }
+        if target == FileTarget::Outside {
+            permission::authorize_outside_read(ctx, &path, ApprovalScope::Directory).await?;
+        }
+        Ok(())
     }
 
     async fn run(&self, ctx: &ToolContext, args: Value) -> ToolOutput {
@@ -51,8 +72,8 @@ impl Tool for GlobTool {
             Ok(matcher) => matcher,
             Err(message) => return ToolOutput::error(message),
         };
-        let path = match resolve_in_workspace(ctx, &path_arg) {
-            Ok(path) => path,
+        let (path, target) = match resolve_for_read(ctx, &path_arg).await {
+            Ok(value) => value,
             Err(message) => return ToolOutput::error(message),
         };
         if let Err(message) = ensure_exists(&path, &path_arg) {
@@ -60,6 +81,13 @@ impl Tool for GlobTool {
         }
         if !path.is_dir() {
             return ToolOutput::error(format!("{path_arg} 不是目录"));
+        }
+        if target == FileTarget::Outside {
+            if let Err(output) =
+                permission::authorize_outside_read(ctx, &path, ApprovalScope::Directory).await
+            {
+                return output;
+            }
         }
         let ctx = ctx.clone();
         let match_basename = !pattern.contains('/') && !pattern.contains('\\');
@@ -90,6 +118,7 @@ fn find(
     pattern: &str,
 ) -> ToolOutput {
     let root = crate::services::workspace::normalize_for_compare(&ctx.workspace_root);
+    let paths = ctx.paths.clone();
     let mut found: Vec<(SystemTime, String)> = Vec::new();
     let walker = WalkBuilder::new(path)
         .hidden(false)
@@ -100,7 +129,10 @@ fn find(
         .ignore(true)
         .require_git(false)
         .parents(true)
-        .filter_entry(|entry| entry.file_name() != ".git")
+        .filter_entry(move |entry| {
+            entry.file_name() != ".git"
+                && !sensitive::is_blocked_for_traversal(entry.path(), &paths)
+        })
         .build();
     for entry in walker {
         if ctx.cancel.is_cancelled() {
