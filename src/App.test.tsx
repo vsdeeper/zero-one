@@ -19,7 +19,8 @@ vi.mock('@/lib/api', async (importOriginal) => {
       snapshotKeep: 3,
     })),
     applyStartupPrefs: vi.fn(async () => undefined),
-    startAgent: vi.fn(async () => undefined),
+    subscribeAgent: vi.fn(async () => undefined),
+    startAgent: vi.fn(async () => ({ turnId: 1 })),
     cancelAgent: vi.fn(async () => undefined),
   };
 });

@@ -38,7 +38,7 @@ pub async fn sync_pull(state: State<'_, AppState>) -> AppResult<SyncDataDto> {
             &state.db,
             &state.resolved,
             &state.workspaces,
-            &state.agent,
+            state.agent.as_ref(),
         ))
         .await
 }

@@ -40,6 +40,7 @@ const {
   openPath,
   assistantRenders,
   startAgent,
+  subscribeAgent,
   processPartCalls,
   toolContentCalls,
   senderRenders,
@@ -51,6 +52,7 @@ const {
   openPath: vi.fn(),
   assistantRenders: { count: 0 },
   startAgent: vi.fn(),
+  subscribeAgent: vi.fn(),
   processPartCalls: [] as ChatPart[][],
   toolContentCalls: [] as { arguments?: string }[],
   senderRenders: { count: 0 },
@@ -130,7 +132,7 @@ vi.mock('@ant-design/x-markdown', async (importOriginal) => {
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
-  return { ...actual, listWorkspaces, addWorkspace, openPath, startAgent };
+  return { ...actual, listWorkspaces, addWorkspace, openPath, startAgent, subscribeAgent };
 });
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
@@ -1786,12 +1788,14 @@ describe('AgentPage', () => {
           },
         ],
       });
-      startAgent.mockImplementation(
-        (request: { sessionId: string }, onEvent: (event: AgentEventDto) => void) =>
-          new Promise<void>((resolve) => {
-            sessions.push({ id: request.sessionId, emit: onEvent, finish: resolve });
-          }),
+      subscribeAgent.mockImplementation(
+        async (sessionId: string, onEvent: (event: AgentEventDto) => void) => {
+          sessions.push({ id: sessionId, emit: onEvent, finish: () => undefined });
+        },
       );
+      startAgent.mockImplementation(async () => ({
+        turnId: startAgent.mock.calls.length,
+      }));
     });
 
     afterEach(async () => {
@@ -1836,18 +1840,16 @@ describe('AgentPage', () => {
       await sendMessage(user, '第一问');
       await waitFor(() => expect(sessions).toHaveLength(1));
       const first = sessions[0]!;
-      emit(first, { kind: 'textDelta', text: '历史回答' });
-      emit(first, { kind: 'turnFinished', cancelled: false });
-      await act(async () => {
-        first.finish();
-      });
+      emit(first, { kind: 'textDelta', turnId: 1, text: '历史回答' });
+      emit(first, { kind: 'turnFinished', turnId: 1, cancelled: false });
       await screen.findByText('历史回答');
 
       await sendMessage(user, '第二问');
-      await waitFor(() => expect(sessions).toHaveLength(2));
-      const second = sessions[1]!;
+      await waitFor(() => expect(startAgent).toHaveBeenCalledTimes(2));
+      const second = first;
       emit(second, {
         kind: 'toolStarted',
+        turnId: 2,
         callId: 'tool-current',
         name: 'read_file',
         arguments: '{"path":"current-tool.md"}',
@@ -1855,12 +1857,13 @@ describe('AgentPage', () => {
       });
       emit(second, {
         kind: 'toolFinished',
+        turnId: 2,
         callId: 'tool-current',
         output: '工具结果',
         isError: false,
         meta: null,
       });
-      emit(second, { kind: 'textDelta', text: '当前回答' });
+      emit(second, { kind: 'textDelta', turnId: 2, text: '当前回答' });
       await screen.findByText('当前回答');
       await screen.findByRole('button', { name: '取消' });
 
@@ -1870,8 +1873,8 @@ describe('AgentPage', () => {
       expect(historicalBefore).toBeGreaterThan(0);
       expect(toolBefore).toBeGreaterThan(0);
 
-      emit(second, { kind: 'textDelta', text: '继续' });
-      emit(second, { kind: 'textDelta', text: '输出' });
+      emit(second, { kind: 'textDelta', turnId: 2, text: '继续' });
+      emit(second, { kind: 'textDelta', turnId: 2, text: '输出' });
       await screen.findByText('当前回答继续输出');
 
       expect(countHistoricalRenders()).toBe(historicalBefore);
@@ -1887,7 +1890,7 @@ describe('AgentPage', () => {
 
       await sendMessage(user, '问一句');
       await waitFor(() => expect(sessions).toHaveLength(1));
-      emit(sessions[0]!, { kind: 'textDelta', text: '逐字正文' });
+      emit(sessions[0]!, { kind: 'textDelta', turnId: 1, text: '逐字正文' });
       await screen.findByText('逐字正文');
 
       const active = markdownStreaming.filter((item) => item.content === '逐字正文');

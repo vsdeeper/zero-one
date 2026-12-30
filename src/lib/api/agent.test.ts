@@ -15,16 +15,35 @@ vi.mock('@tauri-apps/api/core', () => ({
   Channel: ChannelMock,
 }));
 
-import { cancelAgent, executeAgentPlan, getAgentPlan, startAgent, steerAgent } from './agent';
+import {
+  cancelAgent,
+  executeAgentPlan,
+  getAgentPlan,
+  startAgent,
+  steerAgent,
+  subscribeAgent,
+} from './agent';
 import { addWorkspace, listWorkspaces, relocateWorkspace, removeWorkspace } from './workspace';
 import { IpcError } from './ipc';
+
+const startRequest = {
+  sessionId: 's1',
+  input: '在吗',
+  providerId: 'deepseek',
+  model: 'deepseek-flash',
+  reasoningEnabled: true,
+  reasoningEffort: 'high',
+  maxOutputTokens: 8192,
+  workspaceId: 'w1',
+  mode: 'execute' as const,
+};
 
 describe('agent api', () => {
   beforeEach(() => {
     invokeMock.mockReset();
   });
 
-  it('启动时带上 request 与 Channel，并把事件交给回调', async () => {
+  it('订阅时带上 sessionId 与 Channel，并把事件交给回调', async () => {
     invokeMock.mockImplementation(
       async (_command: string, args: { channel: InstanceType<typeof ChannelMock> }) => {
         args.channel.onmessage({
@@ -32,75 +51,50 @@ describe('agent api', () => {
           sessionId: 's1',
           agentId: 'main',
           parentAgentId: null,
+          turnId: 1,
           text: '你好',
         });
       },
     );
     const onEvent = vi.fn();
-    await startAgent(
-      {
-        sessionId: 's1',
-        turnId: 1,
-        input: '在吗',
-        providerId: 'deepseek',
-        model: 'deepseek-flash',
-        reasoningEnabled: true,
-        reasoningEffort: 'high',
-        maxOutputTokens: 8192,
-        workspaceId: 'w1',
-        mode: 'execute',
-      },
-      onEvent,
-    );
+    await subscribeAgent('s1', onEvent);
     expect(invokeMock).toHaveBeenCalledWith(
-      'agent_start',
-      expect.objectContaining({
-        request: expect.objectContaining({ sessionId: 's1', input: '在吗' }),
-      }),
+      'agent_subscribe',
+      expect.objectContaining({ sessionId: 's1' }),
     );
     expect(onEvent).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'textDelta', text: '你好' }),
     );
   });
 
+  it('启动成功时返回后端分配的轮次', async () => {
+    invokeMock.mockResolvedValue({ turnId: 3 });
+    await expect(startAgent(startRequest)).resolves.toEqual({ turnId: 3 });
+    expect(invokeMock).toHaveBeenCalledWith('agent_start', {
+      request: expect.objectContaining({ sessionId: 's1', input: '在吗' }),
+    });
+  });
+
   it('启动失败时归一为 IpcError', async () => {
     invokeMock.mockRejectedValue({ code: 'secret', message: '凭据错误: 未配置 API 密钥' });
-    const error = await startAgent(
-      {
-        sessionId: 's1',
-        turnId: 1,
-        input: '在吗',
-        providerId: 'deepseek',
-        model: 'deepseek-flash',
-        reasoningEnabled: false,
-        reasoningEffort: null,
-        maxOutputTokens: null,
-        workspaceId: 'w1',
-        mode: 'execute',
-      },
-      vi.fn(),
-    ).catch((item: unknown) => item);
+    const error = await startAgent({
+      ...startRequest,
+      reasoningEnabled: false,
+      reasoningEffort: null,
+      maxOutputTokens: null,
+    }).catch((item: unknown) => item);
     expect(error).toBeInstanceOf(IpcError);
     expect(error).toMatchObject({ code: 'secret' });
   });
 
   it('非结构化失败时错误码为 null', async () => {
     invokeMock.mockRejectedValue('channel closed');
-    const error = await startAgent(
-      {
-        sessionId: 's1',
-        turnId: 1,
-        input: '在吗',
-        providerId: 'deepseek',
-        model: 'deepseek-flash',
-        reasoningEnabled: false,
-        reasoningEffort: null,
-        maxOutputTokens: null,
-        workspaceId: 'w1',
-        mode: 'execute',
-      },
-      vi.fn(),
-    ).catch((item: unknown) => item);
+    const error = await startAgent({
+      ...startRequest,
+      reasoningEnabled: false,
+      reasoningEffort: null,
+      maxOutputTokens: null,
+    }).catch((item: unknown) => item);
     expect(error).toBeInstanceOf(IpcError);
     expect(error).toMatchObject({ code: null, message: 'channel closed' });
   });
@@ -112,32 +106,24 @@ describe('agent api', () => {
   });
 
   it('运行模式随 request 一起传给后端', async () => {
-    invokeMock.mockResolvedValue(undefined);
-    await startAgent(
-      {
-        sessionId: 's1',
-        turnId: 1,
-        input: '先做计划',
-        providerId: 'deepseek',
-        model: 'deepseek-flash',
-        reasoningEnabled: false,
-        reasoningEffort: null,
-        maxOutputTokens: null,
-        workspaceId: 'w1',
-        mode: 'plan',
-      },
-      vi.fn(),
-    );
+    invokeMock.mockResolvedValue({ turnId: 1 });
+    await startAgent({
+      ...startRequest,
+      input: '先做计划',
+      reasoningEnabled: false,
+      reasoningEffort: null,
+      maxOutputTokens: null,
+      mode: 'plan',
+    });
     expect(invokeMock).toHaveBeenCalledWith('agent_start', {
       request: expect.objectContaining({ mode: 'plan', model: 'deepseek-flash' }),
-      channel: expect.any(ChannelMock),
     });
   });
 
-  it('读取计划并用 Channel 执行计划', async () => {
+  it('读取计划并执行计划', async () => {
     invokeMock
       .mockResolvedValueOnce({ plan: { id: 'p1', title: '计划' }, body: '正文' })
-      .mockResolvedValueOnce(undefined);
+      .mockResolvedValueOnce({ turnId: 2 });
     await expect(getAgentPlan('s1', 'p1')).resolves.toEqual({
       plan: { id: 'p1', title: '计划' },
       body: '正文',
@@ -146,87 +132,62 @@ describe('agent api', () => {
       sessionId: 's1',
       planId: 'p1',
     });
-    await executeAgentPlan(
-      {
+    await expect(
+      executeAgentPlan({
         sessionId: 's1',
         planId: 'p1',
-        turnId: 2,
         providerId: 'deepseek',
         model: 'deepseek-flash',
         reasoningEnabled: false,
         reasoningEffort: null,
         maxOutputTokens: null,
-      },
-      vi.fn(),
-    );
+      }),
+    ).resolves.toEqual({ turnId: 2 });
     expect(invokeMock).toHaveBeenLastCalledWith(
       'agent_execute_plan',
       expect.objectContaining({ request: expect.objectContaining({ planId: 'p1' }) }),
     );
   });
 
-  it('插话带上 request 与 Channel，并返回处理结果', async () => {
-    invokeMock.mockImplementation(
-      async (_command: string, args: { channel: InstanceType<typeof ChannelMock> }) => {
-        args.channel.onmessage({
-          kind: 'steerQueued',
-          sessionId: 's1',
-          agentId: 'main',
-          parentAgentId: null,
-          steerId: 'st1',
-          text: '补充',
-        });
-        return 'queued';
-      },
-    );
-    const onEvent = vi.fn();
-    const outcome = await steerAgent(
-      {
-        sessionId: 's1',
-        steerId: 'st1',
-        turnId: 1,
-        expectRunning: true,
-        input: '补充',
-        providerId: 'deepseek',
-        model: 'deepseek-flash',
-        reasoningEnabled: false,
-        reasoningEffort: null,
-        maxOutputTokens: null,
-        workspaceId: 'w1',
-        mode: 'execute',
-      },
-      onEvent,
-    );
-    expect(outcome).toBe('queued');
+  it('插话返回处理结果与轮次', async () => {
+    invokeMock.mockResolvedValue({ outcome: 'queued', turnId: 1 });
+    const result = await steerAgent({
+      sessionId: 's1',
+      steerId: 'st1',
+      turnId: 1,
+      input: '补充',
+      providerId: 'deepseek',
+      model: 'deepseek-flash',
+      reasoningEnabled: false,
+      reasoningEffort: null,
+      maxOutputTokens: null,
+      workspaceId: 'w1',
+      mode: 'execute',
+    });
+    expect(result).toEqual({ outcome: 'queued', turnId: 1 });
     expect(invokeMock).toHaveBeenCalledWith(
       'agent_steer',
       expect.objectContaining({
         request: expect.objectContaining({ steerId: 'st1', input: '补充' }),
-        channel: expect.any(ChannelMock),
       }),
     );
-    expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ kind: 'steerQueued' }));
   });
 
   it('插话失败时归一为 IpcError', async () => {
     invokeMock.mockRejectedValue({ code: 'invalid_argument', message: '工作区不可用' });
-    const error = await steerAgent(
-      {
-        sessionId: 's1',
-        steerId: 'st1',
-        turnId: 2,
-        expectRunning: false,
-        input: '补充',
-        providerId: 'deepseek',
-        model: 'deepseek-flash',
-        reasoningEnabled: false,
-        reasoningEffort: null,
-        maxOutputTokens: null,
-        workspaceId: 'w1',
-        mode: 'execute',
-      },
-      vi.fn(),
-    ).catch((item: unknown) => item);
+    const error = await steerAgent({
+      sessionId: 's1',
+      steerId: 'st1',
+      turnId: 2,
+      input: '补充',
+      providerId: 'deepseek',
+      model: 'deepseek-flash',
+      reasoningEnabled: false,
+      reasoningEffort: null,
+      maxOutputTokens: null,
+      workspaceId: 'w1',
+      mode: 'execute',
+    }).catch((item: unknown) => item);
     expect(error).toBeInstanceOf(IpcError);
     expect(error).toMatchObject({ code: 'invalid_argument', message: '工作区不可用' });
   });

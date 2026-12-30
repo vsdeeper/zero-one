@@ -1,16 +1,18 @@
-//! 把 runner 内部事件补上会话与 agent 标识后交给 Channel。
+//! 把 runner 内部事件补上会话、轮次与 agent 标识后交给会话事件流。
 
 use std::sync::Arc;
 
 use crate::dto::agent::{AgentEventDto, ApprovalDto, PlanDto, QuestionDto, ToolResultMetaDto};
 use crate::services::agent::config::MAIN_AGENT_ID;
 
-/// 事件出口：内部始终带 agent_id，主 agent 的 parent 为空
+/// 事件出口：内部始终带 agent_id，主 agent 的 parent 为空。
+/// 轮次事件带 turn_id；工具单测可不设轮次，此时为 0。
 #[derive(Clone)]
 pub struct EventSink {
     session_id: String,
     agent_id: String,
     parent_agent_id: Option<String>,
+    turn_id: u32,
     emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
 }
 
@@ -20,6 +22,7 @@ impl std::fmt::Debug for EventSink {
             .debug_struct("EventSink")
             .field("session_id", &self.session_id)
             .field("agent_id", &self.agent_id)
+            .field("turn_id", &self.turn_id)
             .finish()
     }
 }
@@ -33,8 +36,14 @@ impl EventSink {
             session_id: session_id.into(),
             agent_id: MAIN_AGENT_ID.to_string(),
             parent_agent_id: None,
+            turn_id: 0,
             emit,
         }
+    }
+
+    pub fn with_turn(mut self, turn_id: u32) -> Self {
+        self.turn_id = turn_id;
+        self
     }
 
     pub fn session_id(&self) -> &str {
@@ -50,6 +59,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
             text,
         });
     }
@@ -59,6 +69,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
             text,
         });
     }
@@ -83,6 +94,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
             input_tokens,
             output_tokens,
             cache_hit_tokens,
@@ -95,16 +107,18 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
             cancelled,
         });
     }
 
-    pub fn turn_started(&self, turn_id: u32) {
+    pub fn turn_started(&self, turn_id: u32, steer_id: Option<String>) {
         (self.emit)(AgentEventDto::TurnStarted {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
             turn_id,
+            steer_id,
         });
     }
 
@@ -119,6 +133,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
             call_id,
             name,
             arguments,
@@ -137,6 +152,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
             call_id,
             output,
             is_error,
@@ -149,6 +165,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
             call_id,
             delta,
         });
@@ -159,6 +176,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
             call_id,
             approval,
         });
@@ -169,6 +187,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
             call_id,
             questions,
         });
@@ -218,6 +237,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
         });
     }
 
@@ -226,6 +246,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            turn_id: self.turn_id,
             message,
         });
     }

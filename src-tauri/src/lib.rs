@@ -13,7 +13,7 @@ pub mod state;
 
 use commands::agent::{
     agent_answer, agent_approve, agent_cancel, agent_execute_plan, agent_get_plan, agent_start,
-    agent_steer,
+    agent_steer, agent_subscribe,
 };
 use commands::color_picker::{apply_color_picker_prefs, start_color_pick};
 use commands::health::db_status;
@@ -153,6 +153,7 @@ pub fn run() {
             has_provider_secret,
             delete_provider_secret,
             list_provider_models,
+            agent_subscribe,
             agent_start,
             agent_steer,
             agent_approve,

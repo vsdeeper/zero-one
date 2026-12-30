@@ -4,41 +4,44 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::dto::agent::{
-    AgentEventDto, AgentExecutePlanRequestDto, AgentStartRequestDto, AgentSteerOutcome,
-    AgentSteerRequestDto, ApprovalDecision, PlanDetailDto, QuestionAnswerDto,
+    AgentEventDto, AgentExecutePlanRequestDto, AgentStartRequestDto, AgentSteerRequestDto,
+    AgentSteerResultDto, AgentTurnAcceptedDto, ApprovalDecision, PlanDetailDto, QuestionAnswerDto,
 };
 use crate::error::AppResult;
 use crate::state::AppState;
 
-/// 启动一轮流式对话，事件经 Channel 推送；同一会话已有循环时拒绝
+/// 订阅会话事件流；重复订阅时替换旧的 Channel
+#[tauri::command]
+pub async fn agent_subscribe(
+    state: State<'_, AppState>,
+    session_id: String,
+    channel: Channel<AgentEventDto>,
+) -> AppResult<()> {
+    let emit = Arc::new(move |event| channel.send(event).is_ok());
+    state.agent.subscribe(&session_id, emit).await
+}
+
+/// 启动一轮对话；准备成功后立即返回轮次，事件走会话订阅
 #[tauri::command]
 pub async fn agent_start(
     state: State<'_, AppState>,
     request: AgentStartRequestDto,
-    channel: Channel<AgentEventDto>,
-) -> AppResult<()> {
-    let emit = Arc::new(move |event| {
-        let _ = channel.send(event);
-    });
+) -> AppResult<AgentTurnAcceptedDto> {
     state
         .agent
-        .start(&state.llm_http, request, None, &state.workspaces, emit)
+        .start(&state.llm_http, request, None, &state.workspaces)
         .await
 }
 
-/// 执行中插话；本轮已经结束时作为下一条普通用户消息开始新的一轮，事件经 Channel 推送
+/// 执行中插话；本轮已经结束时作为下一条普通用户消息开始新的一轮
 #[tauri::command]
 pub async fn agent_steer(
     state: State<'_, AppState>,
     request: AgentSteerRequestDto,
-    channel: Channel<AgentEventDto>,
-) -> AppResult<AgentSteerOutcome> {
-    let emit = Arc::new(move |event| {
-        let _ = channel.send(event);
-    });
+) -> AppResult<AgentSteerResultDto> {
     state
         .agent
-        .steer(&state.llm_http, request, None, &state.workspaces, emit)
+        .steer(&state.llm_http, request, None, &state.workspaces)
         .await
 }
 
@@ -57,14 +60,10 @@ pub async fn agent_get_plan(
 pub async fn agent_execute_plan(
     state: State<'_, AppState>,
     request: AgentExecutePlanRequestDto,
-    channel: Channel<AgentEventDto>,
-) -> AppResult<()> {
-    let emit = Arc::new(move |event| {
-        let _ = channel.send(event);
-    });
+) -> AppResult<AgentTurnAcceptedDto> {
     state
         .agent
-        .execute_plan(&state.llm_http, request, None, &state.workspaces, emit)
+        .execute_plan(&state.llm_http, request, None, &state.workspaces)
         .await
 }
 
@@ -90,7 +89,7 @@ pub async fn agent_answer(
     state.agent.answer(&session_id, &call_id, answers).await
 }
 
-/// 取消指定会话的指定轮次；启动尚未登记时记下，对上后再停
+/// 取消指定会话的指定轮次；本轮尚未登记或已经结束时忽略
 #[tauri::command]
 pub async fn agent_cancel(
     state: State<'_, AppState>,

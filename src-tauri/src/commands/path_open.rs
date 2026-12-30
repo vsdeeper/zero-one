@@ -12,7 +12,7 @@ pub async fn open_path(
     workspace_root: String,
 ) -> AppResult<()> {
     path_open::open_requested(
-        &state.agent,
+        state.agent.as_ref(),
         &state.workspaces,
         &state.resolved,
         path,

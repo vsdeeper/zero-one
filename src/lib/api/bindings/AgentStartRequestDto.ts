@@ -4,11 +4,7 @@ import type { RunMode } from "./RunMode";
 /**
  * 启动一轮对话的入参
  */
-export type AgentStartRequestDto = { sessionId: string, 
-/**
- * 前端本轮序号；取消必须对上同一轮，避免启动前的停止被丢掉或迟到取消误伤下一轮
- */
-turnId: number, input: string, 
+export type AgentStartRequestDto = { sessionId: string, input: string, 
 /**
  * 本轮使用的工作区；会话绑定该工作区
  */

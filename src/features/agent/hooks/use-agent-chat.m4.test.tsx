@@ -6,6 +6,7 @@ import type { AgentEventDto } from '@/lib/api';
 
 const {
   startAgent,
+  subscribeAgent,
   cancelAgent,
   steerAgent,
   executeAgentPlan,
@@ -14,6 +15,7 @@ const {
   answerAgent,
 } = vi.hoisted(() => ({
   startAgent: vi.fn(),
+  subscribeAgent: vi.fn(),
   cancelAgent: vi.fn(async () => undefined),
   steerAgent: vi.fn(),
   executeAgentPlan: vi.fn(),
@@ -27,6 +29,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     startAgent,
+    subscribeAgent,
     cancelAgent,
     steerAgent,
     executeAgentPlan,
@@ -37,6 +40,9 @@ vi.mock('@/lib/api', async (importOriginal) => {
 });
 
 import { useAgentChat } from './use-agent-chat';
+
+let emitTest: ((event: AgentEventDto) => void) | undefined;
+const emit = (event: AgentEventDto) => emitTest?.(event);
 
 const flashModel = {
   id: 'deepseek-flash',
@@ -63,25 +69,31 @@ function renderChat() {
 describe('useAgentChat M4 交互', () => {
   beforeEach(async () => {
     startAgent.mockReset();
+    subscribeAgent.mockReset();
+    subscribeAgent.mockImplementation(async (_sessionId, onEvent) => {
+      emitTest = onEvent;
+    });
+    startAgent.mockResolvedValue({ turnId: 1 });
     cancelAgent.mockReset();
     steerAgent.mockReset();
     approveAgent.mockReset();
     answerAgent.mockReset();
     approveAgent.mockResolvedValue(undefined);
     answerAgent.mockResolvedValue(undefined);
-    steerAgent.mockResolvedValue('queued');
+    steerAgent.mockResolvedValue({ outcome: 'queued', turnId: 1 });
     await setProvidersSettings({ items: [{ id: 'deepseek', models: [flashModel] }] });
   });
 
   it('审批事件挂到工具卡片，批准后发送决定并接收实时输出', async () => {
     let finishTurn: (() => void) | undefined;
-    startAgent.mockImplementation(async (request, onEvent) => {
+    startAgent.mockImplementation(async (request) => {
       const base = {
         sessionId: request.sessionId,
         agentId: 'main',
         parentAgentId: null,
+        turnId: 1,
       };
-      onEvent({
+      emit({
         ...base,
         kind: 'toolStarted',
         callId: 'c1',
@@ -89,7 +101,7 @@ describe('useAgentChat M4 交互', () => {
         arguments: JSON.stringify({ command: 'echo hi' }),
         workspaceRoot: 'C:\\work',
       });
-      onEvent({
+      emit({
         ...base,
         kind: 'approvalRequired',
         callId: 'c1',
@@ -101,26 +113,24 @@ describe('useAgentChat M4 交互', () => {
           risks: [],
         },
       });
-      await new Promise<void>((resolve) => {
-        finishTurn = () => {
-          onEvent({
-            ...base,
-            kind: 'toolOutputDelta',
-            callId: 'c1',
-            delta: 'hi\n',
-          });
-          onEvent({
-            ...base,
-            kind: 'toolFinished',
-            callId: 'c1',
-            output: 'hi\n',
-            isError: false,
-            meta: { kind: 'shell', exitCode: 0, timedOut: false, cancelled: false },
-          });
-          onEvent({ ...base, kind: 'turnFinished', cancelled: false });
-          resolve();
-        };
-      });
+      finishTurn = () => {
+        emit({
+          ...base,
+          kind: 'toolOutputDelta',
+          callId: 'c1',
+          delta: 'hi\n',
+        });
+        emit({
+          ...base,
+          kind: 'toolFinished',
+          callId: 'c1',
+          output: 'hi\n',
+          isError: false,
+          meta: { kind: 'shell', exitCode: 0, timedOut: false, cancelled: false },
+        });
+        emit({ ...base, kind: 'turnFinished', cancelled: false });
+      };
+      return { turnId: 1 };
     });
     const { result } = renderChat();
     let pending: Promise<boolean> | undefined;
@@ -153,13 +163,14 @@ describe('useAgentChat M4 交互', () => {
 
   it('提问卡提交逐题答案后关闭并记录', async () => {
     let finishTurn: (() => void) | undefined;
-    startAgent.mockImplementation(async (request, onEvent) => {
+    startAgent.mockImplementation(async (request) => {
       const base = {
         sessionId: request.sessionId,
         agentId: 'main',
         parentAgentId: null,
+        turnId: 1,
       };
-      onEvent({
+      emit({
         ...base,
         kind: 'toolStarted',
         callId: 'q1',
@@ -167,7 +178,7 @@ describe('useAgentChat M4 交互', () => {
         arguments: '{}',
         workspaceRoot: 'C:\\work',
       });
-      onEvent({
+      emit({
         ...base,
         kind: 'questionRequired',
         callId: 'q1',
@@ -182,20 +193,18 @@ describe('useAgentChat M4 交互', () => {
           },
         ],
       });
-      await new Promise<void>((resolve) => {
-        finishTurn = () => {
-          onEvent({
-            ...base,
-            kind: 'toolFinished',
-            callId: 'q1',
-            output: '问题 1：选哪个',
-            isError: false,
-            meta: { kind: 'question', answered: true, endedByMessage: false },
-          });
-          onEvent({ ...base, kind: 'turnFinished', cancelled: false });
-          resolve();
-        };
-      });
+      finishTurn = () => {
+        emit({
+          ...base,
+          kind: 'toolFinished',
+          callId: 'q1',
+          output: '问题 1：选哪个',
+          isError: false,
+          meta: { kind: 'question', answered: true, endedByMessage: false },
+        });
+        emit({ ...base, kind: 'turnFinished', cancelled: false });
+      };
+      return { turnId: 1 };
     });
     const { result } = renderChat();
     let pending: Promise<boolean> | undefined;
@@ -228,13 +237,14 @@ describe('useAgentChat M4 交互', () => {
 
   it('等待提问时发送消息走插话并关闭提问卡', async () => {
     let finishTurn: (() => void) | undefined;
-    startAgent.mockImplementation(async (request, onEvent) => {
+    startAgent.mockImplementation(async (request) => {
       const base = {
         sessionId: request.sessionId,
         agentId: 'main',
         parentAgentId: null,
+        turnId: 1,
       };
-      onEvent({
+      emit({
         ...base,
         kind: 'toolStarted',
         callId: 'q1',
@@ -242,7 +252,7 @@ describe('useAgentChat M4 交互', () => {
         arguments: '{}',
         workspaceRoot: 'C:\\work',
       });
-      onEvent({
+      emit({
         ...base,
         kind: 'questionRequired',
         callId: 'q1',
@@ -257,26 +267,25 @@ describe('useAgentChat M4 交互', () => {
           },
         ],
       });
-      await new Promise<void>((resolve) => {
-        finishTurn = () => {
-          onEvent({
-            ...base,
-            kind: 'toolFinished',
-            callId: 'q1',
-            output: '用户没有在提问卡上作答',
-            isError: false,
-            meta: { kind: 'question', answered: false, endedByMessage: true },
-          });
-          onEvent({ ...base, kind: 'turnFinished', cancelled: false });
-          resolve();
-        };
-      });
+      finishTurn = () => {
+        emit({
+          ...base,
+          kind: 'toolFinished',
+          callId: 'q1',
+          output: '用户没有在提问卡上作答',
+          isError: false,
+          meta: { kind: 'question', answered: false, endedByMessage: true },
+        });
+        emit({ ...base, kind: 'turnFinished', cancelled: false });
+      };
+      return { turnId: 1 };
     });
-    steerAgent.mockImplementation(async (request, onEvent) => {
+    steerAgent.mockImplementation(async (request) => {
       const base = {
         sessionId: request.sessionId,
         agentId: 'main',
         parentAgentId: null,
+        turnId: 1,
       };
       const event: AgentEventDto = {
         ...base,
@@ -286,8 +295,8 @@ describe('useAgentChat M4 交互', () => {
         waitingApproval: false,
         endsQuestion: true,
       };
-      onEvent(event);
-      return 'queued';
+      emit(event);
+      return { outcome: 'queued', turnId: 1 };
     });
     const { result } = renderChat();
     let pending: Promise<boolean> | undefined;
@@ -312,43 +321,40 @@ describe('useAgentChat M4 交互', () => {
   });
 
   it('批准返回前工具已经结束时，保留成功结果且不改回执行中', async () => {
-    let emit: ((event: AgentEventDto) => void) | undefined;
     let session = '';
     let finishTurn: (() => void) | undefined;
     let releaseApprove: (() => void) | undefined;
-    startAgent.mockImplementation(
-      (request, onEvent) =>
-        new Promise<void>((resolve) => {
-          emit = onEvent;
-          session = request.sessionId;
-          finishTurn = resolve;
-          const base = {
-            sessionId: request.sessionId,
-            agentId: 'main',
-            parentAgentId: null,
-          };
-          onEvent({
-            ...base,
-            kind: 'toolStarted',
-            callId: 'c-list',
-            name: 'list_dir',
-            arguments: JSON.stringify({ path: 'C:\\Users\\Administrator\\m4-outside' }),
-            workspaceRoot: 'C:\\work',
-          });
-          onEvent({
-            ...base,
-            kind: 'approvalRequired',
-            callId: 'c-list',
-            approval: {
-              kind: 'outsideRead',
-              path: 'C:\\Users\\Administrator\\m4-outside',
-              scope: 'directory',
-              validity: '本次运行期间有效',
-              risks: [],
-            },
-          });
-        }),
-    );
+    startAgent.mockImplementation((request) => {
+      session = request.sessionId;
+      finishTurn = () => undefined;
+      const base = {
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+      };
+      emit({
+        ...base,
+        kind: 'toolStarted',
+        callId: 'c-list',
+        name: 'list_dir',
+        arguments: JSON.stringify({ path: 'C:\\Users\\Administrator\\m4-outside' }),
+        workspaceRoot: 'C:\\work',
+      });
+      emit({
+        ...base,
+        kind: 'approvalRequired',
+        callId: 'c-list',
+        approval: {
+          kind: 'outsideRead',
+          path: 'C:\\Users\\Administrator\\m4-outside',
+          scope: 'directory',
+          validity: '本次运行期间有效',
+          risks: [],
+        },
+      });
+      return Promise.resolve({ turnId: 1 });
+    });
     approveAgent.mockImplementation(
       () =>
         new Promise<undefined>((resolve) => {
@@ -378,10 +384,11 @@ describe('useAgentChat M4 交互', () => {
       expect(approveAgent).toHaveBeenCalled();
     });
     act(() => {
-      emit?.({
+      emit({
         sessionId: session,
         agentId: 'main',
         parentAgentId: null,
+        turnId: 1,
         kind: 'toolFinished',
         callId: 'c-list',
         output: 'C:/Users/Administrator/m4-outside/.env',
@@ -394,10 +401,11 @@ describe('useAgentChat M4 交互', () => {
       await approving;
     });
     act(() => {
-      emit?.({
+      emit({
         sessionId: session,
         agentId: 'main',
         parentAgentId: null,
+        turnId: 1,
         kind: 'turnFinished',
         cancelled: false,
       });
@@ -416,44 +424,41 @@ describe('useAgentChat M4 交互', () => {
   });
 
   it('等待审批时连发两条，允许并注入后继续在插话下方输出', async () => {
-    let emit: ((event: AgentEventDto) => void) | undefined;
     let session = '';
     let finishTurn: (() => void) | undefined;
-    startAgent.mockImplementation(
-      (request, onEvent) =>
-        new Promise<void>((resolve) => {
-          emit = onEvent;
-          session = request.sessionId;
-          finishTurn = resolve;
-          const base = {
-            sessionId: request.sessionId,
-            agentId: 'main',
-            parentAgentId: null,
-          };
-          onEvent({
-            ...base,
-            kind: 'toolStarted',
-            callId: 'c1',
-            name: 'run_shell',
-            arguments: JSON.stringify({ command: 'Get-Location' }),
-            workspaceRoot: 'C:\\work',
-          });
-          onEvent({
-            ...base,
-            kind: 'approvalRequired',
-            callId: 'c1',
-            approval: {
-              kind: 'shell',
-              command: 'Get-Location',
-              timeoutSeconds: 120,
-              scripts: [],
-              risks: [],
-            },
-          });
-        }),
-    );
-    steerAgent.mockImplementation(async (request, onEvent) => {
-      onEvent({
+    startAgent.mockImplementation((request) => {
+      session = request.sessionId;
+      finishTurn = () => undefined;
+      const base = {
+        sessionId: request.sessionId,
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+      };
+      emit({
+        ...base,
+        kind: 'toolStarted',
+        callId: 'c1',
+        name: 'run_shell',
+        arguments: JSON.stringify({ command: 'Get-Location' }),
+        workspaceRoot: 'C:\\work',
+      });
+      emit({
+        ...base,
+        kind: 'approvalRequired',
+        callId: 'c1',
+        approval: {
+          kind: 'shell',
+          command: 'Get-Location',
+          timeoutSeconds: 120,
+          scripts: [],
+          risks: [],
+        },
+      });
+      return Promise.resolve({ turnId: 1 });
+    });
+    steerAgent.mockImplementation(async (request) => {
+      emit({
         kind: 'steerQueued',
         sessionId: request.sessionId,
         agentId: 'main',
@@ -463,7 +468,7 @@ describe('useAgentChat M4 交互', () => {
         waitingApproval: true,
         endsQuestion: false,
       });
-      return 'queued';
+      return { outcome: 'queued', turnId: 1 };
     });
     const { result } = renderChat();
     let pending: Promise<boolean> | undefined;
@@ -493,9 +498,10 @@ describe('useAgentChat M4 交互', () => {
       sessionId: session,
       agentId: 'main',
       parentAgentId: null,
+      turnId: 1,
     };
     act(() => {
-      emit?.({
+      emit({
         ...base,
         kind: 'toolFinished',
         callId: 'c1',
@@ -503,7 +509,7 @@ describe('useAgentChat M4 交互', () => {
         isError: false,
         meta: { kind: 'shell', exitCode: 0, timedOut: false, cancelled: false },
       });
-      emit?.({ ...base, kind: 'steerInjected', steerIds: steerIds.slice(0, 1) });
+      emit({ ...base, kind: 'steerInjected', steerIds: steerIds.slice(0, 1) });
     });
     // 仍在排队的插话留在等待气泡下方
     expect(result.current.messages.map((item) => item.role)).toEqual([
@@ -515,7 +521,7 @@ describe('useAgentChat M4 交互', () => {
     ]);
     expect(result.current.messages[3]).toMatchObject({ streaming: true, parts: [] });
     act(() => {
-      emit?.({ ...base, kind: 'steerInjected', steerIds: steerIds.slice(1) });
+      emit({ ...base, kind: 'steerInjected', steerIds: steerIds.slice(1) });
     });
     // 连续注入只保留最后一条插话下方的等待气泡
     expect(result.current.messages.map((item) => item.role)).toEqual([
@@ -528,8 +534,8 @@ describe('useAgentChat M4 交互', () => {
     const waiting = result.current.messages[4];
     expect(waiting).toMatchObject({ streaming: true, parts: [] });
     act(() => {
-      emit?.({ ...base, kind: 'textDelta', text: '已停下，等你决定。' });
-      emit?.({ ...base, kind: 'turnFinished', cancelled: false });
+      emit({ ...base, kind: 'textDelta', text: '已停下，等你决定。' });
+      emit({ ...base, kind: 'turnFinished', cancelled: false });
     });
     await act(async () => {
       finishTurn?.();

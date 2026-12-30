@@ -3,7 +3,7 @@
 /**
  * 用户显式执行计划；模型与推理参数沿用当前输入区设置。
  */
-export type AgentExecutePlanRequestDto = { sessionId: string, planId: string, turnId: number, providerId: string, model: string, reasoningEnabled: boolean, reasoningEffort: string | null, 
+export type AgentExecutePlanRequestDto = { sessionId: string, planId: string, providerId: string, model: string, reasoningEnabled: boolean, reasoningEffort: string | null, 
 /**
  * 当前模型配置的最大输出 token；空则不向上游发送
  */

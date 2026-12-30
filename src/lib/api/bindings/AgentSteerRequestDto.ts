@@ -10,13 +10,9 @@ export type AgentSteerRequestDto = { sessionId: string,
  */
 steerId: string, 
 /**
- * 前端发送插话时认为正在运行的轮次；本轮已结束而开始新一轮时，实际轮次以 TurnStarted 为准
+ * 插话针对的轮次；该轮已取消或失败时标为未生效，已正常结束时另开一轮
  */
-turnId: number, 
-/**
- * 前端发送时本轮是否仍在运行；运行中的插话若早于启动登记到达，先暂存
- */
-expectRunning: boolean, input: string, workspaceId: string, 
+turnId: number, input: string, workspaceId: string, 
 /**
  * 只作用于另开的新一轮；进入当前循环的插话沿用原轮次的模式
  */

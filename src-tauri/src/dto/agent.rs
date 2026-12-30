@@ -207,8 +207,6 @@ pub struct AgentModelParamsDto {
 )]
 pub struct AgentStartRequestDto {
     pub session_id: String,
-    /// 前端本轮序号；取消必须对上同一轮，避免启动前的停止被丢掉或迟到取消误伤下一轮
-    pub turn_id: u32,
     pub input: String,
     #[serde(flatten)]
     #[ts(flatten)]
@@ -230,11 +228,8 @@ pub struct AgentSteerRequestDto {
     pub session_id: String,
     /// 前端生成的插话标识，事件用它对应界面上的插话
     pub steer_id: String,
-    /// 前端发送插话时认为正在运行的轮次；本轮已结束而开始新一轮时，实际轮次以 TurnStarted 为准
+    /// 插话针对的轮次；该轮已取消或失败时标为未生效，已正常结束时另开一轮
     pub turn_id: u32,
-    /// 前端发送时本轮是否仍在运行；运行中的插话若早于启动登记到达，先暂存
-    #[serde(default)]
-    pub expect_running: bool,
     pub input: String,
     #[serde(flatten)]
     #[ts(flatten)]
@@ -255,10 +250,20 @@ pub struct AgentSteerRequestDto {
 pub struct AgentExecutePlanRequestDto {
     pub session_id: String,
     pub plan_id: String,
-    pub turn_id: u32,
     #[serde(flatten)]
     #[ts(flatten)]
     pub model_params: AgentModelParamsDto,
+}
+
+/// 开始一轮后的受理结果；轮次由后端分配
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(
+    export,
+    export_to = "../../src/lib/api/bindings/AgentTurnAcceptedDto.ts"
+)]
+pub struct AgentTurnAcceptedDto {
+    pub turn_id: u32,
 }
 
 /// 插话的处理结果
@@ -270,6 +275,21 @@ pub enum AgentSteerOutcome {
     Queued,
     /// 本轮已经结束，作为普通用户消息开始了新的一轮
     Started,
+    /// 针对已取消或已失败的轮次，未进入队列也未开新一轮
+    Discarded,
+}
+
+/// 插话命令的返回值
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(
+    export,
+    export_to = "../../src/lib/api/bindings/AgentSteerResultDto.ts"
+)]
+pub struct AgentSteerResultDto {
+    pub outcome: AgentSteerOutcome,
+    /// 入队时为针对的轮次；开新一轮时为新轮次；未生效时为请求中的轮次
+    pub turn_id: u32,
 }
 
 /// 经 Channel 推给前端的运行事件；M1 不会发工具相关变体，但先占好字段
@@ -289,6 +309,7 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
         text: String,
     },
     #[serde(rename_all = "camelCase")]
@@ -296,6 +317,7 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
         text: String,
     },
     #[serde(rename_all = "camelCase")]
@@ -303,6 +325,7 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
         call_id: String,
         name: String,
         arguments: String,
@@ -314,6 +337,7 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
         call_id: String,
         output: String,
         is_error: bool,
@@ -324,6 +348,7 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
         call_id: String,
         delta: String,
     },
@@ -332,6 +357,7 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
         call_id: String,
         approval: ApprovalDto,
     },
@@ -340,6 +366,7 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
         call_id: String,
         questions: Vec<QuestionDto>,
     },
@@ -348,6 +375,7 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
         #[ts(type = "number")]
         input_tokens: u64,
         #[ts(type = "number")]
@@ -362,15 +390,17 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
         cancelled: bool,
     },
-    /// 插话开出的新一轮已登记；前端用这个轮次取消和继续插话
+    /// 一轮已登记并即将在后台运行；由插话开启时带上该插话 id
     #[serde(rename_all = "camelCase")]
     TurnStarted {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
         turn_id: u32,
+        steer_id: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     SteerQueued {
@@ -401,12 +431,14 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
     },
     #[serde(rename_all = "camelCase")]
     Error {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        turn_id: u32,
         message: String,
     },
 }
@@ -419,7 +451,6 @@ mod tests {
     fn requests_read_flat_model_params_and_default_to_execute() {
         let start: AgentStartRequestDto = serde_json::from_value(serde_json::json!({
             "sessionId": "s",
-            "turnId": 1,
             "input": "hi",
             "providerId": "deepseek",
             "model": "deepseek-flash",
@@ -448,12 +479,10 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(steer.mode, RunMode::Plan);
-        assert!(!steer.expect_running);
 
         let execute: AgentExecutePlanRequestDto = serde_json::from_value(serde_json::json!({
             "sessionId": "s",
             "planId": "p",
-            "turnId": 2,
             "providerId": "deepseek",
             "model": "deepseek-flash",
             "baseUrl": "http://127.0.0.1:1",
@@ -469,6 +498,7 @@ mod tests {
             session_id: "s".into(),
             agent_id: "main".into(),
             parent_agent_id: None,
+            turn_id: 1,
             text: "你好".into(),
         };
         let value = serde_json::to_value(&event).unwrap();

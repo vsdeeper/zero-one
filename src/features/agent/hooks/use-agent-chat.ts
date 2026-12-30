@@ -7,9 +7,9 @@ import {
   cancelAgent,
   executeAgentPlan,
   getAgentPlan,
-  IpcError,
   startAgent,
   steerAgent,
+  subscribeAgent,
   toErrorMessage,
   type AgentEventDto,
   type AgentModelParamsDto,
@@ -108,10 +108,6 @@ function assistantTarget(messages: ChatMessage[]): { index: number; insertAt: nu
   return { index: -1, insertAt };
 }
 
-function isSteerStatusEvent(kind: AgentEventDto['kind']): boolean {
-  return kind === 'steerQueued' || kind === 'steerInjected' || kind === 'steerDiscarded';
-}
-
 /** 会话运行时：挂在 App 层，切菜单不丢消息、不取消循环 */
 export function useAgentChat() {
   const { message } = App.useApp();
@@ -120,24 +116,16 @@ export function useAgentChat() {
   // 同步挡住 loading 生效前的重复提交；running 只驱动界面
   const runningRef = useRef(false);
   const errorNotifiedRef = useRef(false);
-  // 后端轮次：空闲发送时加一；插话开新一轮后改用 turnStarted 给出的轮次
-  const turnRef = useRef(0);
-  // Channel 可能晚于命令落定；用运行序号丢掉上一跑的迟到事件
-  const runRef = useRef(0);
-  // 当前轮 start / 开新一轮的 steer 尚未返回时大于 0；返回后即使界面仍在等 turnFinished 也不再当插话
-  const commandInFlightRef = useRef(0);
-  // 插话命令尚未返回：上一轮结束事件只收尾消息，等命令结果再决定是否清运行态
-  const steerInFlightRef = useRef(0);
-  const pendingTurnFinishRef = useRef(false);
-  // 用户已点取消、但新一轮 turnStarted 尚未到达时，记下当时的轮次，事件到了再停新一轮
-  const cancelRequestedTurnRef = useRef<number | null>(null);
-  // 最近一次已收到 turnStarted 的轮次；空闲 start 不会发这个事件
-  const turnStartedIdRef = useRef(0);
-  // 连续插话按发送顺序入队，避免并发 steer 抢锁后顺序颠倒
-  const steerChainRef = useRef(Promise.resolve());
-  // 命令已落定但 Channel 未结束时又开了新一轮：旧轮事件只写回这则助手消息
-  const drainingRunRef = useRef(0);
-  const drainingAssistantIdRef = useRef<string | undefined>(undefined);
+  // 已知最新轮次与已结束的最新轮次都只增不减，命令返回和事件谁先到结果都一样
+  const currentTurnRef = useRef(0);
+  const finishedTurnRef = useRef(0);
+  const sendingRef = useRef(0);
+  // 命令返回前点了取消：先停已知轮次，新轮次登记后再停
+  const cancelRequestedRef = useRef(false);
+  // 发送与执行计划共用一个队列，等上一条命令受理后再发下一条
+  const sendChainRef = useRef(Promise.resolve());
+  const executingTurnRef = useRef<number | undefined>(undefined);
+  const subscribedRef = useRef<Promise<void> | undefined>(undefined);
   const [messages, setMessagesState] = useState<ChatMessage[]>([]);
   const messagesRef = useRef<ChatMessage[]>([]);
   const setMessages = (update: ChatMessage[] | ((current: ChatMessage[]) => ChatMessage[])) => {
@@ -351,36 +339,34 @@ export function useAgentChat() {
         return closeStreamingAssistant(item, now);
       }),
     );
-    drainingRunRef.current = 0;
-    drainingAssistantIdRef.current = undefined;
-    pendingTurnFinishRef.current = false;
-    cancelRequestedTurnRef.current = null;
-    runningRef.current = false;
     clearQuestion();
-    setRunning(false);
-    setRunningMode(undefined);
+    syncRunning();
   };
 
-  const closeAssistantById = (assistantId: string) => {
-    const now = Date.now();
-    setMessages((current) =>
-      current.map((item) =>
-        item.role === 'assistant' && item.id === assistantId && item.streaming
-          ? closeStreamingAssistant(item, now)
-          : item,
-      ),
-    );
-  };
-
-  /** 命令已落定又开新一轮时，把仍在等结束事件的上一轮标成收尾 */
-  const beginDrainPreviousRun = () => {
-    if (drainingAssistantIdRef.current) {
-      closeAssistantById(drainingAssistantIdRef.current);
+  const syncRunning = () => {
+    const next = sendingRef.current > 0 || currentTurnRef.current > finishedTurnRef.current;
+    runningRef.current = next;
+    setRunning(next);
+    if (!next) {
+      setRunningMode(undefined);
+      if (
+        executingTurnRef.current !== undefined &&
+        finishedTurnRef.current >= executingTurnRef.current
+      ) {
+        executingTurnRef.current = undefined;
+        setExecutingPlanId(undefined);
+      }
     }
-    const { index } = assistantTarget(messagesRef.current);
-    drainingRunRef.current = runRef.current;
-    drainingAssistantIdRef.current =
-      index >= 0 ? (messagesRef.current[index] as AssistantChatMessage).id : undefined;
+  };
+
+  const noteTurn = (turnId: number) => {
+    if (turnId > currentTurnRef.current) currentTurnRef.current = turnId;
+    syncRunning();
+  };
+
+  const noteFinished = (turnId: number) => {
+    if (turnId > finishedTurnRef.current) finishedTurnRef.current = turnId;
+    syncRunning();
   };
 
   const applySteerQueued = (event: Extract<AgentEventDto, { kind: 'steerQueued' }>) => {
@@ -417,7 +403,7 @@ export function useAgentChat() {
     );
   };
 
-  /** 启动失败时 Channel 事件可能赶不上再次发送，先把仍排队的插话标成未生效 */
+  /** 启动失败时先把仍排队的插话标成未生效，避免界面继续显示等待注入 */
   const discardQueuedSteers = () => {
     setMessages((current) =>
       current.map((item) =>
@@ -467,68 +453,9 @@ export function useAgentChat() {
     });
   };
 
-  /** 收尾轮事件只改上一则助手消息，结束时不清新一轮运行态 */
-  const handleDrainingEvent = (event: AgentEventDto) => {
-    if (event.kind === 'steerDiscarded') {
-      applySteerDiscarded(event.steerIds);
-      return;
-    }
-    if (event.kind === 'steerQueued') {
-      applySteerQueued(event);
-      return;
-    }
-    if (event.kind === 'turnFinished') {
-      const assistantId = drainingAssistantIdRef.current;
-      if (assistantId) closeAssistantById(assistantId);
-      drainingRunRef.current = 0;
-      drainingAssistantIdRef.current = undefined;
-      return;
-    }
-    const assistantId = drainingAssistantIdRef.current;
-    if (event.kind === 'toolFinished') {
-      finishTool(event.callId, event.output, event.isError, event.meta);
-      return;
-    }
-    if (event.kind === 'toolOutputDelta') {
-      applyOutputDelta(event.callId, event.delta);
-      return;
-    }
-    if (event.kind === 'approvalRequired') {
-      applyApprovalRequired(event.callId, event.approval);
-      return;
-    }
-    if (event.kind === 'questionRequired') {
-      applyQuestionRequired(event.callId, event.questions);
-      return;
-    }
-    if (event.kind === 'steerInjected') {
-      applySteerInjected(event.steerIds, false);
-      return;
-    }
-    if (event.kind === 'error') {
-      errorNotifiedRef.current = true;
-      message.error(event.message);
-      return;
-    }
-    if (!assistantId) return;
-    if (event.kind === 'textDelta') {
-      appendAssistantDelta('text', event.text, assistantId);
-      return;
-    }
-    if (event.kind === 'reasoningDelta') {
-      appendAssistantDelta('reasoning', event.text, assistantId);
-      return;
-    }
-    if (event.kind === 'toolStarted') {
-      startTool(event.callId, event.name, event.arguments, event.workspaceRoot, assistantId);
-      return;
-    }
-    if (event.kind === 'limitReached') {
-      updateAssistant((assistant) => ({ ...assistant, limitReached: true }), assistantId);
-    }
-  };
+  const handleEventRef = useRef<(event: AgentEventDto) => void>(() => undefined);
 
-  const handleEvent = (event: AgentEventDto, run: number) => {
+  const handleEvent = (event: AgentEventDto) => {
     if (event.sessionId !== sessionIdRef.current) return;
     if (event.agentId !== MAIN_AGENT_ID) return;
     if (event.kind === 'planUpdated') {
@@ -536,44 +463,54 @@ export function useAgentChat() {
         setPlans((current) => current.filter((plan) => plan.id !== event.plan.id));
         return;
       }
-      if (run !== 0 && run === drainingRunRef.current) return;
-      if (run !== runRef.current || !runningRef.current) return;
+      if (sendingRef.current === 0 && currentTurnRef.current <= finishedTurnRef.current) return;
       setPlans((current) => [
         ...current.filter((plan) => plan.workspaceId !== event.plan.workspaceId),
         event.plan,
       ]);
       return;
     }
-    // 插话状态按 id 回写：命令落定、运行结束或新一轮已开始后，Channel 仍可能晚到
     if (event.kind === 'steerDiscarded') {
       applySteerDiscarded(event.steerIds);
       return;
     }
     if (event.kind === 'steerInjected') {
-      applySteerInjected(event.steerIds, run === runRef.current && runningRef.current);
+      applySteerInjected(event.steerIds, currentTurnRef.current > finishedTurnRef.current);
       return;
     }
     if (event.kind === 'steerQueued') {
       applySteerQueued(event);
       return;
     }
-    if (run !== 0 && run === drainingRunRef.current) {
-      handleDrainingEvent(event);
-      return;
-    }
-    if (run !== runRef.current) return;
     if (event.kind === 'turnStarted') {
-      turnRef.current = event.turnId;
-      turnStartedIdRef.current = event.turnId;
-      const requested = cancelRequestedTurnRef.current;
-      if (requested !== null && requested !== event.turnId) {
+      noteTurn(event.turnId);
+      if (event.steerId) {
+        const steerId = event.steerId;
+        setMessages((current) => {
+          if (current.some((item) => item.role === 'user' && item.id === steerId)) return current;
+          return current.flatMap((item): ChatMessage[] =>
+            item.role === 'system' && item.steerId === steerId
+              ? [
+                  { id: item.id, role: 'user', content: item.content, streaming: false },
+                  newAssistant(Date.now()),
+                ]
+              : [item],
+          );
+        });
+      }
+      if (cancelRequestedRef.current) {
+        cancelRequestedRef.current = false;
         void cancelAgent(event.sessionId, event.turnId);
       }
-      // 取消意图只覆盖当时那一轮及其紧接着开出的新轮，不能带到更后面的发送
-      cancelRequestedTurnRef.current = null;
       return;
     }
-    if (!runningRef.current) return;
+    if ('turnId' in event) {
+      // 事件可能早于命令返回；尚未记下轮次时先收下，已有更新轮次则丢掉旧轮事件
+      if (currentTurnRef.current === 0) {
+        if (sendingRef.current === 0) return;
+        noteTurn(event.turnId);
+      } else if (event.turnId !== currentTurnRef.current && event.kind !== 'turnFinished') return;
+    }
     if (event.kind === 'textDelta') {
       appendAssistantDelta('text', event.text);
       return;
@@ -607,25 +544,18 @@ export function useAgentChat() {
       return;
     }
     if (event.kind === 'turnFinished') {
-      // 插话可能开新一轮；命令返回前先收尾助手消息，避免输入区提前变空闲
-      if (steerInFlightRef.current > 0) {
-        const now = Date.now();
-        setMessages((current) =>
-          current.map((item) =>
-            item.role === 'assistant' && item.streaming ? closeStreamingAssistant(item, now) : item,
-          ),
-        );
-        pendingTurnFinishRef.current = true;
-        return;
-      }
-      finishAssistant();
+      const closing = event.turnId === currentTurnRef.current;
+      noteFinished(event.turnId);
+      if (closing) finishAssistant();
       return;
     }
     if (event.kind === 'error') {
+      if (event.turnId <= finishedTurnRef.current) return;
       errorNotifiedRef.current = true;
       message.error(event.message);
     }
   };
+  handleEventRef.current = handleEvent;
 
   const modelRequest = (): AgentModelParamsDto | undefined => {
     const option = modelOptions.find((item) => item.value === modelValue);
@@ -641,177 +571,29 @@ export function useAgentChat() {
     };
   };
 
-  /** 执行中插话；返回是否已把输入加入消息 */
-  const steer = async (input: string): Promise<boolean> => {
-    const request = modelRequest();
-    const workspace = workspaceRef.current;
-    const requestMode = modeRef.current;
-    if (!request || !workspace) return false;
-    const steerId = createChatId();
-    const wasRunning = runningRef.current;
-    const endsQuestion = Boolean(pendingQuestionRef.current);
-    const waitingApproval = messagesRef.current.some(
-      (item) =>
-        item.role === 'assistant' &&
-        item.parts.some((part) => part.kind === 'tool' && part.approvalStatus === 'pending'),
+  const enqueue = (task: () => Promise<void>) => {
+    const run = sendChainRef.current.then(task, task);
+    sendChainRef.current = run.then(
+      () => undefined,
+      () => undefined,
     );
-    setMessages((current) => [
-      ...current,
-      wasRunning
-        ? {
-            id: steerId,
-            role: 'system',
-            steerId,
-            content: input,
-            status: 'queued',
-            waitingApproval,
-            endsQuestion,
-            streaming: false,
-          }
-        : { id: steerId, role: 'user', content: input, streaming: false },
-    ]);
+    return run;
+  };
 
-    if (!wasRunning) {
-      turnRef.current += 1;
-      runRef.current += 1;
-      runningRef.current = true;
-      errorNotifiedRef.current = false;
-      setRunning(true);
-      setRunningMode(requestMode);
-      setMessages((current) => [...current, newAssistant(Date.now())]);
+  const ensureSubscribed = () => {
+    if (!subscribedRef.current) {
+      const pending = subscribeAgent(sessionIdRef.current, (event) =>
+        handleEventRef.current(event),
+      ).catch((error: unknown) => {
+        // 失败后丢掉这次订阅，下次发送才能重新订上事件流
+        if (subscribedRef.current === pending) {
+          subscribedRef.current = undefined;
+        }
+        throw error;
+      });
+      subscribedRef.current = pending;
     }
-
-    let converted = false;
-    let run = runRef.current;
-    // 命令已拒绝：后端若已尝试开新一轮，登记后失败不会再发 turnFinished
-    let commandFailed = false;
-    // 本条插话的 Channel 出现过开新一轮的事件（含 turnStarted）
-    let sawNewRoundEvent = false;
-    const convertToUserMessage = () => {
-      if (converted || !wasRunning) return;
-      converted = true;
-      pendingTurnFinishRef.current = false;
-      // 发送时仍在运行，但到达后端时本轮已结束：改为普通用户消息并接上新的回复
-      beginDrainPreviousRun();
-      run = ++runRef.current;
-      runningRef.current = true;
-      setRunning(true);
-      setRunningMode(requestMode);
-      setMessages((current) =>
-        current.flatMap((item): ChatMessage[] =>
-          item.role === 'system' && item.steerId === steerId
-            ? [
-                { id: item.id, role: 'user', content: item.content, streaming: false },
-                newAssistant(Date.now()),
-              ]
-            : [item],
-        ),
-      );
-    };
-    /** 开新一轮已失败且不会再有结束事件时，把界面收回空闲 */
-    const settleFailedNewRound = () => {
-      if (wasRunning && !converted) {
-        convertToUserMessage();
-      }
-      discardQueuedSteers();
-      if (runningRef.current) {
-        finishAssistant();
-      }
-    };
-
-    let releaseChain = () => undefined as void;
-    const previous = steerChainRef.current;
-    steerChainRef.current = new Promise<void>((resolve) => {
-      releaseChain = resolve;
-    });
-    let released = false;
-    const releaseOnce = () => {
-      if (released) return;
-      released = true;
-      releaseChain();
-    };
-    commandInFlightRef.current += 1;
-    steerInFlightRef.current += 1;
-    try {
-      await previous;
-      const turn = turnRef.current;
-      run = converted ? run : runRef.current;
-      const outcome = await steerAgent(
-        {
-          sessionId: sessionIdRef.current,
-          steerId,
-          turnId: turn,
-          expectRunning: wasRunning,
-          input,
-          ...request,
-          workspaceId: workspace,
-          mode: requestMode,
-        },
-        (event) => {
-          if (event.kind === 'turnStarted') {
-            turnRef.current = event.turnId;
-          }
-          // 新一轮的输出经插话的 Channel 推送，可能早于命令返回；先改成普通用户消息，输出才会落在它下方
-          if (wasRunning && !isSteerStatusEvent(event.kind)) {
-            sawNewRoundEvent = true;
-            convertToUserMessage();
-          }
-          // 新一轮已登记即可放行后续插话，不必等这一轮跑完
-          if (event.kind === 'turnStarted') {
-            releaseOnce();
-          }
-          handleEvent(event, run);
-          // 命令已拒绝后才到的开新一轮事件：登记后失败不会再发 turnFinished，必须在这里收尾
-          if (
-            commandFailed &&
-            wasRunning &&
-            !isSteerStatusEvent(event.kind) &&
-            run === runRef.current
-          ) {
-            settleFailedNewRound();
-          }
-        },
-      );
-      if (outcome === 'started') {
-        convertToUserMessage();
-      }
-    } catch (error) {
-      commandFailed = true;
-      if (run !== runRef.current) return true;
-      if (!errorNotifiedRef.current) {
-        message.error(toErrorMessage(error));
-      }
-      // 后端带错误码的拒绝说明请求已处理：原轮仍在跑时插话会入队成功，不会走到这里
-      const backendRejected = error instanceof IpcError && error.code !== null;
-      // 原轮仍在输出：不能提前收尾，否则后续增量会被丢掉
-      const originalStillRunning =
-        wasRunning &&
-        runningRef.current &&
-        !pendingTurnFinishRef.current &&
-        !converted &&
-        !sawNewRoundEvent &&
-        !backendRejected;
-      if (originalStillRunning) {
-        setMessages((current) =>
-          current.map((item) =>
-            item.role === 'system' && item.steerId === steerId
-              ? { ...item, status: 'discarded' }
-              : item,
-          ),
-        );
-      } else {
-        // 开新一轮失败时后端可能已记下提问，界面保留为用户消息，与普通发送失败一致
-        settleFailedNewRound();
-      }
-    } finally {
-      steerInFlightRef.current -= 1;
-      commandInFlightRef.current -= 1;
-      if (steerInFlightRef.current === 0 && pendingTurnFinishRef.current) {
-        finishAssistant();
-      }
-      releaseOnce();
-    }
-    return true;
+    return subscribedRef.current;
   };
 
   /** 发送用户消息或执行中插话；返回是否已收下输入，未收下时输入区保留草稿 */
@@ -819,9 +601,6 @@ export function useAgentChat() {
     const input = raw.trim();
     if (!input) return false;
     const requestMode = modeRef.current;
-    if (runningRef.current && commandInFlightRef.current > 0) {
-      return steer(input);
-    }
     const request = modelRequest();
     if (!request) {
       message.warning('请先选择模型，或在设置中添加供应商');
@@ -833,52 +612,122 @@ export function useAgentChat() {
       return false;
     }
 
-    // 命令已返回但结束事件未到：上一轮改走收尾，本条按新一轮启动
-    if (runningRef.current) {
-      beginDrainPreviousRun();
-    }
-    runningRef.current = true;
-    errorNotifiedRef.current = false;
-    const turn = ++turnRef.current;
-    const run = ++runRef.current;
-    setMessages((current) => [
-      ...current,
-      {
-        id: createChatId(),
-        role: 'user',
-        content: input,
-        streaming: false,
-      },
-      newAssistant(Date.now()),
-    ]);
-    setRunning(true);
-    setRunningMode(requestMode);
-
-    commandInFlightRef.current += 1;
-    try {
-      await startAgent(
+    const asSteer = runningRef.current;
+    const steerId = createChatId();
+    const endsQuestion = Boolean(pendingQuestionRef.current);
+    const waitingApproval = messagesRef.current.some(
+      (item) =>
+        item.role === 'assistant' &&
+        item.parts.some((part) => part.kind === 'tool' && part.approvalStatus === 'pending'),
+    );
+    if (asSteer) {
+      setMessages((current) => [
+        ...current,
         {
+          id: steerId,
+          role: 'system',
+          steerId,
+          content: input,
+          status: 'queued',
+          waitingApproval,
+          endsQuestion,
+          streaming: false,
+        },
+      ]);
+    } else {
+      errorNotifiedRef.current = false;
+      setRunningMode(requestMode);
+      setMessages((current) => [
+        ...current,
+        { id: createChatId(), role: 'user', content: input, streaming: false },
+        newAssistant(Date.now()),
+      ]);
+    }
+    sendingRef.current += 1;
+    syncRunning();
+
+    await enqueue(async () => {
+      try {
+        await ensureSubscribed();
+        if (asSteer) {
+          const steer = messagesRef.current.find(
+            (item) => item.role === 'system' && item.steerId === steerId,
+          );
+          if (steer?.role === 'system' && steer.status === 'discarded') return;
+          const result = await steerAgent({
+            sessionId: sessionIdRef.current,
+            steerId,
+            turnId: currentTurnRef.current,
+            input,
+            ...request,
+            workspaceId: workspace,
+            mode: requestMode,
+          });
+          noteTurn(result.turnId);
+          if (result.outcome === 'discarded') {
+            applySteerDiscarded([steerId]);
+          }
+          if (result.outcome === 'started') {
+            setMessages((current) =>
+              current.flatMap((item): ChatMessage[] =>
+                item.role === 'system' && item.steerId === steerId
+                  ? [
+                      { id: item.id, role: 'user', content: item.content, streaming: false },
+                      newAssistant(Date.now()),
+                    ]
+                  : [item],
+              ),
+            );
+          }
+          if (cancelRequestedRef.current && result.outcome === 'started') {
+            cancelRequestedRef.current = false;
+            await cancelAgent(sessionIdRef.current, result.turnId);
+          }
+          return;
+        }
+        const accepted = await startAgent({
           sessionId: sessionIdRef.current,
-          turnId: turn,
           input,
           ...request,
           workspaceId: workspace,
           mode: requestMode,
-        },
-        (event) => handleEvent(event, run),
-      );
-    } catch (error) {
-      if (run !== runRef.current) return true;
-      if (!errorNotifiedRef.current) {
-        message.error(toErrorMessage(error));
+        });
+        noteTurn(accepted.turnId);
+        if (cancelRequestedRef.current) {
+          cancelRequestedRef.current = false;
+          await cancelAgent(sessionIdRef.current, accepted.turnId);
+        }
+      } catch (error) {
+        cancelRequestedRef.current = false;
+        if (!errorNotifiedRef.current) {
+          message.error(toErrorMessage(error));
+        }
+        if (asSteer) {
+          const originalStillRunning = currentTurnRef.current > finishedTurnRef.current;
+          if (originalStillRunning) {
+            applySteerDiscarded([steerId]);
+          } else {
+            setMessages((current) =>
+              current.map((item) =>
+                item.role === 'system' && item.steerId === steerId
+                  ? { id: item.id, role: 'user', content: item.content, streaming: false }
+                  : item,
+              ),
+            );
+            finishAssistant();
+          }
+        } else {
+          discardQueuedSteers();
+          if (currentTurnRef.current > finishedTurnRef.current) {
+            noteFinished(currentTurnRef.current);
+          }
+          finishAssistant();
+        }
+      } finally {
+        sendingRef.current -= 1;
+        syncRunning();
       }
-      discardQueuedSteers();
-      if (runningRef.current) {
-        finishAssistant();
-      }
-    } finally {
-      commandInFlightRef.current -= 1;
-    }
+    });
     return true;
   };
 
@@ -889,6 +738,10 @@ export function useAgentChat() {
   });
   const stableSend = useCallback((input: string) => sendRef.current(input), []);
 
+  useEffect(() => {
+    void ensureSubscribed().catch(() => undefined);
+  }, []);
+
   // 输入区按引用比较取消函数；通过 ref 读取最新的提示实例，保持引用稳定
   const messageRef = useRef(message);
   useEffect(() => {
@@ -896,14 +749,16 @@ export function useAgentChat() {
   });
   const cancel = useCallback(async () => {
     if (!runningRef.current) return;
-    const turn = turnRef.current;
-    // 当前轮已经收到 turnStarted 时不必再等事件；否则记下，等新一轮登记后再停
-    cancelRequestedTurnRef.current = turnStartedIdRef.current === turn ? null : turn;
-    try {
-      await cancelAgent(sessionIdRef.current, turn);
-    } catch (error) {
-      messageRef.current.error(toErrorMessage(error));
+    const turn = currentTurnRef.current;
+    if (turn > finishedTurnRef.current) {
+      try {
+        await cancelAgent(sessionIdRef.current, turn);
+      } catch (error) {
+        messageRef.current.error(toErrorMessage(error));
+      }
+      return;
     }
+    cancelRequestedRef.current = true;
   }, []);
 
   /** 计划卡上的显式执行；不新增用户气泡，由同一主 agent 接续计划。 */
@@ -915,40 +770,46 @@ export function useAgentChat() {
       return false;
     }
     setMode('execute');
-    const turn = ++turnRef.current;
-    const run = ++runRef.current;
-    runningRef.current = true;
     errorNotifiedRef.current = false;
-    setRunning(true);
     setRunningMode('execute');
     setExecutingPlanId(planId);
     setMessages((current) => [...current, newAssistant(Date.now())]);
-    commandInFlightRef.current += 1;
-    try {
-      await executeAgentPlan(
-        {
+    sendingRef.current += 1;
+    syncRunning();
+    let acceptedTurn: number | undefined;
+    await enqueue(async () => {
+      try {
+        await ensureSubscribed();
+        const accepted = await executeAgentPlan({
           sessionId: sessionIdRef.current,
           planId,
-          turnId: turn,
           ...request,
-        },
-        (event) => handleEvent(event, run),
-      );
-      return true;
-    } catch (error) {
-      if (run !== runRef.current) return true;
-      if (!errorNotifiedRef.current) {
-        message.error(toErrorMessage(error));
+        });
+        acceptedTurn = accepted.turnId;
+        executingTurnRef.current = accepted.turnId;
+        noteTurn(accepted.turnId);
+        if (cancelRequestedRef.current) {
+          cancelRequestedRef.current = false;
+          await cancelAgent(sessionIdRef.current, accepted.turnId);
+        }
+      } catch (error) {
+        cancelRequestedRef.current = false;
+        if (!errorNotifiedRef.current) {
+          message.error(toErrorMessage(error));
+        }
+        discardQueuedSteers();
+        if (currentTurnRef.current > finishedTurnRef.current) {
+          noteFinished(currentTurnRef.current);
+        }
+        finishAssistant();
+        setExecutingPlanId(undefined);
+      } finally {
+        sendingRef.current -= 1;
+        syncRunning();
       }
-      discardQueuedSteers();
-      if (runningRef.current) finishAssistant();
-      return false;
-    } finally {
-      commandInFlightRef.current -= 1;
-      setExecutingPlanId((current) => (current === planId ? undefined : current));
-    }
+    });
+    return acceptedTurn !== undefined;
   };
-
   /** 打开前重新读取本机文件状态，正文被外部删除时同步更新计划卡。 */
   const loadPlan = async (planId: string): Promise<PlanDto | undefined> => {
     try {

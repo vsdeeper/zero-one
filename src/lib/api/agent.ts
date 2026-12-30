@@ -5,6 +5,8 @@ import type { AgentModelParamsDto } from './bindings/AgentModelParamsDto';
 import type { AgentStartRequestDto } from './bindings/AgentStartRequestDto';
 import type { AgentSteerOutcome } from './bindings/AgentSteerOutcome';
 import type { AgentSteerRequestDto } from './bindings/AgentSteerRequestDto';
+import type { AgentSteerResultDto } from './bindings/AgentSteerResultDto';
+import type { AgentTurnAcceptedDto } from './bindings/AgentTurnAcceptedDto';
 import type { ApprovalDecision } from './bindings/ApprovalDecision';
 import type { ApprovalDto } from './bindings/ApprovalDto';
 import type { PlanDetailDto } from './bindings/PlanDetailDto';
@@ -22,6 +24,8 @@ export type {
   AgentStartRequestDto,
   AgentSteerOutcome,
   AgentSteerRequestDto,
+  AgentSteerResultDto,
+  AgentTurnAcceptedDto,
   ApprovalDecision,
   ApprovalDto,
   PlanDetailDto,
@@ -43,27 +47,32 @@ function toIpcError(error: unknown): IpcError {
   return new IpcError(toErrorMessage(error), null);
 }
 
-/** 启动一轮流式对话；事件经 Channel 回调，命令在本轮结束后返回 */
-export async function startAgent(
-  request: AgentStartRequestDto,
+/** 订阅会话事件流；重复订阅时后端替换旧 Channel */
+export async function subscribeAgent(
+  sessionId: string,
   onEvent: (event: AgentEventDto) => void,
 ): Promise<void> {
   const channel = new Channel<AgentEventDto>(onEvent);
   try {
-    await invoke(Command.AgentStart, { request, channel });
+    await invoke(Command.AgentSubscribe, { sessionId, channel });
   } catch (error) {
     throw toIpcError(error);
   }
 }
 
-/** 执行中插话；本轮已结束时开始新的一轮，事件经 Channel 回调 */
-export async function steerAgent(
-  request: AgentSteerRequestDto,
-  onEvent: (event: AgentEventDto) => void,
-): Promise<AgentSteerOutcome> {
-  const channel = new Channel<AgentEventDto>(onEvent);
+/** 启动一轮对话；准备成功后返回轮次，事件走会话订阅 */
+export async function startAgent(request: AgentStartRequestDto): Promise<AgentTurnAcceptedDto> {
   try {
-    return await invoke<AgentSteerOutcome>(Command.AgentSteer, { request, channel });
+    return await invoke<AgentTurnAcceptedDto>(Command.AgentStart, { request });
+  } catch (error) {
+    throw toIpcError(error);
+  }
+}
+
+/** 执行中插话；本轮已结束时开始新的一轮 */
+export async function steerAgent(request: AgentSteerRequestDto): Promise<AgentSteerResultDto> {
+  try {
+    return await invoke<AgentSteerResultDto>(Command.AgentSteer, { request });
   } catch (error) {
     throw toIpcError(error);
   }
@@ -74,14 +83,12 @@ export function getAgentPlan(sessionId: string, planId: string): Promise<PlanDet
   return call<PlanDetailDto>(Command.AgentGetPlan, { sessionId, planId });
 }
 
-/** 显式执行计划；命令在本轮结束后返回，事件经 Channel 推送。 */
+/** 显式执行计划；受理后返回轮次，事件走会话订阅。 */
 export async function executeAgentPlan(
   request: AgentExecutePlanRequestDto,
-  onEvent: (event: AgentEventDto) => void,
-): Promise<void> {
-  const channel = new Channel<AgentEventDto>(onEvent);
+): Promise<AgentTurnAcceptedDto> {
   try {
-    await invoke(Command.AgentExecutePlan, { request, channel });
+    return await invoke<AgentTurnAcceptedDto>(Command.AgentExecutePlan, { request });
   } catch (error) {
     throw toIpcError(error);
   }
@@ -105,7 +112,7 @@ export function answerAgent(
   return call<void>(Command.AgentAnswer, { sessionId, callId, answers });
 }
 
-/** 取消指定会话的指定轮次；启动尚未登记时由后端记下 */
+/** 取消指定会话的指定轮次；本轮尚未登记或已经结束时由后端忽略 */
 export function cancelAgent(sessionId: string, turnId: number): Promise<void> {
   return call<void>(Command.AgentCancel, { sessionId, turnId });
 }

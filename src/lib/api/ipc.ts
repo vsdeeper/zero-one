@@ -19,6 +19,7 @@ export const Command = {
   HasProviderSecret: 'has_provider_secret',
   DeleteProviderSecret: 'delete_provider_secret',
   ListProviderModels: 'list_provider_models',
+  AgentSubscribe: 'agent_subscribe',
   AgentStart: 'agent_start',
   AgentCancel: 'agent_cancel',
   AgentSteer: 'agent_steer',

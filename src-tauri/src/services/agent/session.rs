@@ -18,14 +18,23 @@ use super::runner::{self, RunContext, SteerEntry, SteerQueue, SteerSource};
 use super::tools::{PlanContext, PlanTurnState, ReadState};
 use crate::dto::agent::{
     AgentEventDto, AgentExecutePlanRequestDto, AgentModelParamsDto, AgentStartRequestDto,
-    AgentSteerOutcome, AgentSteerRequestDto, ApprovalDecision, PlanDetailDto, PlanDto, PlanStatus,
-    QuestionAnswerDto, RunMode,
+    AgentSteerOutcome, AgentSteerRequestDto, AgentSteerResultDto, AgentTurnAcceptedDto,
+    ApprovalDecision, PlanDetailDto, PlanDto, PlanStatus, QuestionAnswerDto, RunMode,
 };
 use crate::error::{AppError, AppResult};
-use crate::services::llm::{Item, OpenAiChatAdapter};
+use crate::services::llm::{Item, ModelAdapter, OpenAiChatAdapter};
 use crate::services::providers::resolve_base_url;
 use crate::services::secrets;
 use crate::services::workspace::WorkspaceService;
+
+/// 会话事件出口；返回 false 表示对端已断开
+pub type AgentEmit = Arc<dyn Fn(AgentEventDto) -> bool + Send + Sync>;
+
+struct Subscription {
+    emit: AgentEmit,
+    send_lock: Arc<std::sync::Mutex<()>>,
+    active_cancel: Arc<std::sync::Mutex<Option<(u32, CancellationToken)>>>,
+}
 
 /// 一个 agent 的对话历史与运行状态。M2～M6 每个会话只登记主 agent，M7 起同一会话按 agent_id 登记多个，
 /// 取消、插话与轮次判断都只作用于各自的登记。
@@ -40,14 +49,10 @@ struct AgentSlot {
     starting: bool,
     /// 已登记过的最大轮次；用于丢掉本轮结束后的迟到取消
     last_turn: u32,
-    /// 最近一次被取消的轮次；该轮晚到的运行中插话不再开新一轮
+    /// 最近一次被取消的轮次；该轮晚到的插话不再开新一轮
     last_cancelled_turn: u32,
-    /// start 尚未登记时到达的取消
-    pending_cancel_turn: Option<u32>,
-    /// start 尚未登记时到达的插话，按目标轮次暂存
-    pending_steers: Vec<(u32, SteerEntry)>,
-    /// 启动失败或本轮循环失败的轮次；之后迟到的运行中插话不能再进 pending_steers，也不能按空闲路径开新一轮
-    failed_start_turn: u32,
+    /// 本轮循环失败的轮次；之后针对该轮的迟到插话不能按空闲路径开新一轮
+    last_failed_turn: u32,
     runtime: Option<RunContext>,
     mode: RunMode,
     /// 按工作区记录本 agent 读过的文件，写前校验用
@@ -98,24 +103,25 @@ fn ensure_main_slot<'a>(sessions: &'a mut Sessions, session_id: &str) -> &'a mut
 /// 一次模型循环所需的模型与工作区参数
 struct TurnParams {
     session_id: String,
-    turn_id: u32,
     input: String,
     model_params: AgentModelParamsDto,
     workspace_id: String,
     mode: RunMode,
     explicit_plan_execution: bool,
+    /// 由插话开出新一轮时带上，写入 TurnStarted
+    steer_id: Option<String>,
 }
 
 impl From<AgentStartRequestDto> for TurnParams {
     fn from(request: AgentStartRequestDto) -> Self {
         Self {
             session_id: request.session_id,
-            turn_id: request.turn_id,
             input: request.input,
             model_params: request.model_params,
             workspace_id: request.workspace_id,
             mode: request.mode,
             explicit_plan_execution: false,
+            steer_id: None,
         }
     }
 }
@@ -124,14 +130,52 @@ impl From<AgentSteerRequestDto> for TurnParams {
     fn from(request: AgentSteerRequestDto) -> Self {
         Self {
             session_id: request.session_id,
-            turn_id: request.turn_id,
             input: request.input,
             model_params: request.model_params,
             workspace_id: request.workspace_id,
             mode: request.mode,
             explicit_plan_execution: false,
+            steer_id: Some(request.steer_id),
         }
     }
+}
+
+/// 准备阶段的产物；全部成功后才登记轮次
+struct PreparedTurn {
+    params: TurnParams,
+    session_id: String,
+    input: String,
+    workspace_root: PathBuf,
+    turn_plan: Option<PlanContext>,
+    adapter: Arc<dyn ModelAdapter>,
+    emit: AgentEmit,
+}
+
+/// 一轮结束时的收尾入参
+struct FinishTurn<'a> {
+    session_id: &'a str,
+    turn_id: u32,
+    steer: &'a SteerQueue,
+    events: &'a EventSink,
+    interaction: &'a InteractionBroker,
+    outside: &'a OutsideAccess,
+    plan_update: Option<PlanDto>,
+    result: Result<runner::RunOutcome, runner::RunFailure>,
+}
+
+/// 已登记、即将在后台跑的一轮
+struct RunningTurn {
+    session_id: String,
+    turn_id: u32,
+    cancel: CancellationToken,
+    steer: SteerQueue,
+    runtime: RunContext,
+    adapter: Arc<dyn ModelAdapter>,
+    config: AgentConfig,
+    history: Vec<Item>,
+    events: EventSink,
+    interaction: Arc<InteractionBroker>,
+    outside: Arc<OutsideAccess>,
 }
 
 /// 内存会话表，挂在 AppState 上
@@ -139,6 +183,7 @@ pub struct AgentHub {
     sessions: Mutex<Sessions>,
     plans: Mutex<HashMap<String, SharedPlan>>,
     paths: AgentPaths,
+    subscriptions: Mutex<HashMap<String, Subscription>>,
 }
 
 impl AgentHub {
@@ -147,7 +192,63 @@ impl AgentHub {
             sessions: Mutex::new(HashMap::new()),
             plans: Mutex::new(HashMap::new()),
             paths: AgentPaths::isolated(),
+            subscriptions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 订阅会话事件。重复订阅时替换旧出口，开发环境 StrictMode 会订两次。
+    pub async fn subscribe(&self, session_id: &str, emit: AgentEmit) -> AppResult<()> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
+        }
+        let mut subscriptions = self.subscriptions.lock().await;
+        subscriptions.insert(
+            session_id.to_string(),
+            Subscription {
+                emit,
+                send_lock: Arc::new(std::sync::Mutex::new(())),
+                active_cancel: Arc::new(std::sync::Mutex::new(None)),
+            },
+        );
+        Ok(())
+    }
+
+    async fn require_subscription(&self, session_id: &str) -> AppResult<Subscription> {
+        self.subscriptions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|subscription| Subscription {
+                emit: subscription.emit.clone(),
+                send_lock: subscription.send_lock.clone(),
+                active_cancel: subscription.active_cancel.clone(),
+            })
+            .ok_or_else(|| AppError::InvalidArgument("请先订阅会话事件".into()))
+    }
+
+    /// 串行发送；失败时取消本轮。发送时不取会话锁，避免与收尾互相等待。
+    fn serial_emit(&self, session_id: &str, subscription: &Subscription) -> AgentEmit {
+        let emit = subscription.emit.clone();
+        let send_lock = subscription.send_lock.clone();
+        let active_cancel = subscription.active_cancel.clone();
+        let session_id = session_id.to_string();
+        Arc::new(move |event| {
+            let _guard = send_lock.lock().expect("发送锁 poisoned");
+            if emit(event) {
+                return true;
+            }
+            tracing::warn!(session_id = %session_id, "会话事件发送失败，取消本轮");
+            if let Some((_, cancel)) = active_cancel.lock().expect("取消锁 poisoned").clone() {
+                cancel.cancel();
+            }
+            false
+        })
+    }
+
+    async fn session_emit(&self, session_id: &str) -> AppResult<AgentEmit> {
+        let subscription = self.require_subscription(session_id).await?;
+        Ok(self.serial_emit(session_id, &subscription))
     }
 
     pub fn with_paths(mut self, paths: AgentPaths) -> Self {
@@ -374,7 +475,7 @@ impl AgentHub {
         Ok(())
     }
 
-    /// 取消指定轮次；启动尚未登记时记下，本轮已结束后的迟到取消忽略
+    /// 取消指定轮次；本轮尚未登记或已经结束时忽略，避免误伤下一轮
     pub async fn cancel(&self, session_id: &str, turn_id: u32) -> AppResult<()> {
         let session_id = session_id.trim();
         if session_id.is_empty() {
@@ -387,14 +488,7 @@ impl AgentHub {
                 cancel.cancel();
             }
             agent.last_cancelled_turn = turn_id;
-            return Ok(());
         }
-        // 正在跑别的轮次，或本轮已经结束：迟到取消不能记到下一轮
-        if agent.active_turn.is_some() || turn_id <= agent.last_turn {
-            return Ok(());
-        }
-        agent.pending_cancel_turn = Some(turn_id);
-        agent.last_cancelled_turn = turn_id;
         Ok(())
     }
 
@@ -492,55 +586,7 @@ impl AgentHub {
         }
     }
 
-    /// 启动在登记前失败时，丢弃早于登记到达的插话并通知前端未生效
-    async fn discard_pending_steers(
-        &self,
-        session_id: &str,
-        turn_id: u32,
-        emit: &Arc<dyn Fn(AgentEventDto) + Send + Sync>,
-    ) {
-        let mut sessions = self.sessions.lock().await;
-        let agent = ensure_main_slot(&mut sessions, session_id);
-        agent.failed_start_turn = turn_id;
-        let ids: Vec<String> = agent
-            .pending_steers
-            .iter()
-            .filter(|(target, _)| *target == turn_id)
-            .map(|(_, entry)| entry.id.clone())
-            .collect();
-        agent
-            .pending_steers
-            .retain(|(target, _)| *target != turn_id);
-        if !ids.is_empty() {
-            EventSink::main(session_id.to_string(), emit.clone()).steer_discarded(ids);
-        }
-    }
-
-    /// 登记后、进入循环前失败：记下失败轮次，先关插话队列，再释放运行占用
-    async fn abort_setup_failure(
-        &self,
-        session_id: &str,
-        turn_id: u32,
-        steer: &SteerQueue,
-        emit: &Arc<dyn Fn(AgentEventDto) + Send + Sync>,
-    ) {
-        let pending = {
-            let mut sessions = self.sessions.lock().await;
-            let pending = steer.lock().await.close_and_discard();
-            if let Some(agent) = main_slot_mut(&mut sessions, session_id) {
-                agent.failed_start_turn = turn_id;
-                agent.cancel = None;
-                agent.active_turn = None;
-                agent.starting = false;
-                agent.runtime = None;
-            }
-            pending
-        };
-        EventSink::main(session_id.to_string(), emit.clone())
-            .steer_discarded(pending.into_iter().map(|entry| entry.id).collect());
-    }
-
-    /// 启动尚未登记时记下界面已展示的提问，供下一轮上下文使用
+    /// 准备失败时记下界面已展示的提问，供下一轮上下文使用
     async fn remember_unstarted_user_message(&self, session_id: &str, input: String) {
         let mut sessions = self.sessions.lock().await;
         let agent = ensure_main_slot(&mut sessions, session_id);
@@ -551,28 +597,27 @@ impl AgentHub {
     }
 
     /// 按请求中的运行模式启动一轮对话。`api_key` 仅测试传入；生产路径读凭据库。
+    /// 准备成功后登记轮次并立即返回，循环在后台跑完。
     pub async fn start(
-        &self,
+        self: &Arc<Self>,
         http: &Client,
         request: AgentStartRequestDto,
         api_key: Option<&str>,
         workspaces: &WorkspaceService,
-        emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
-    ) -> AppResult<()> {
-        self.run_turn(http, request.into(), api_key, workspaces, emit, false)
+    ) -> AppResult<AgentTurnAcceptedDto> {
+        self.accept_turn(http, request.into(), api_key, workspaces)
             .await
     }
 
     /// 执行中插话：循环仍在接收插话时进入原轮次的队列；本轮已结束时作为普通用户消息，
     /// 按请求中的运行模式开始新的一轮
     pub async fn steer(
-        &self,
+        self: &Arc<Self>,
         http: &Client,
-        request: AgentSteerRequestDto,
+        mut request: AgentSteerRequestDto,
         api_key: Option<&str>,
         workspaces: &WorkspaceService,
-        emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
-    ) -> AppResult<AgentSteerOutcome> {
+    ) -> AppResult<AgentSteerResultDto> {
         let session_id = request.session_id.trim().to_string();
         let input = request.input.trim().to_string();
         if session_id.is_empty() {
@@ -581,11 +626,15 @@ impl AgentHub {
         if input.is_empty() {
             return Err(AppError::InvalidArgument("消息不能为空".into()));
         }
+        let emit = self.session_emit(&session_id).await?;
         let steer_id = if request.steer_id.trim().is_empty() {
             uuid::Uuid::new_v4().to_string()
         } else {
             request.steer_id.trim().to_string()
         };
+        request.steer_id = steer_id.clone();
+        request.session_id = session_id.clone();
+        request.input = input.clone();
 
         let entry = SteerEntry {
             id: steer_id.clone(),
@@ -594,109 +643,102 @@ impl AgentHub {
         };
         loop {
             {
-                let mut sessions = self.sessions.lock().await;
+                let sessions = self.sessions.lock().await;
                 let running =
                     main_slot(&sessions, &session_id).is_some_and(|agent| agent.cancel.is_some());
                 if running {
                     let agent = main_slot(&sessions, &session_id).expect("主 agent 已登记");
-                    // 当前已是别的轮次：旧轮插话不能写入新一轮队列，也不能等新轮结束后再用旧轮次开跑
+                    // 当前已是别的轮次：旧轮插话不能写入新一轮队列
                     if agent.active_turn != Some(request.turn_id) {
-                        if request.expect_running
-                            && request.turn_id != 0
+                        if request.turn_id != 0
                             && (agent.last_cancelled_turn == request.turn_id
+                                || agent.last_failed_turn == request.turn_id
                                 || request.turn_id <= agent.last_turn)
                         {
-                            EventSink::main(session_id.clone(), emit.clone())
+                            drop(sessions);
+                            EventSink::main(session_id.clone(), emit_fn(&emit))
                                 .steer_discarded(vec![steer_id]);
-                            return Ok(AgentSteerOutcome::Queued);
+                            return Ok(AgentSteerResultDto {
+                                outcome: AgentSteerOutcome::Discarded,
+                                turn_id: request.turn_id,
+                            });
                         }
-                        // 非运行中插话仍等当前轮释放，再按空闲路径决定是否开新一轮
                     } else {
                         let mut queue = agent.steer.lock().await;
                         if queue.is_accepting() {
                             queue.push(entry);
-                            // 等待提问时直接消息回复：先发结束提问的插话事件，再唤醒提问工具，保证界面先收到标记
                             let ends_question = agent.interaction.has_pending_question();
                             let waiting_approval = agent.interaction.has_pending_approval();
-                            // 仍握着队列再通知：runner 若已把这条抽进当前请求，随后 drain 后的清理会吃掉这次通知
                             if let Some(runtime) = agent.runtime.as_ref() {
                                 if runtime.allows_steer_interrupt() {
                                     runtime.generation_interrupt.notify_one();
                                 }
                             }
-                            drop(queue);
-                            EventSink::main(session_id.clone(), emit.clone()).steer_queued(
+                            // 仍握着队列再通知，保证 SteerQueued 先于随后的 SteerInjected
+                            EventSink::main(session_id.clone(), emit_fn(&emit)).steer_queued(
                                 steer_id,
                                 input,
                                 waiting_approval,
                                 ends_question,
                             );
+                            drop(queue);
                             if ends_question {
                                 agent.interaction.end_question_by_message();
                             }
-                            return Ok(AgentSteerOutcome::Queued);
+                            return Ok(AgentSteerResultDto {
+                                outcome: AgentSteerOutcome::Queued,
+                                turn_id: request.turn_id,
+                            });
                         }
-                        // 循环已停止接收插话但会话尚未释放运行状态，等它结束后再决定丢弃或开新一轮
                     }
                 } else {
                     let agent = main_slot(&sessions, &session_id);
-                    if request.expect_running
-                        && agent.is_some_and(|agent| {
-                            agent.last_cancelled_turn == request.turn_id && request.turn_id != 0
-                        })
-                    {
-                        EventSink::main(session_id.clone(), emit.clone())
+                    if agent.is_some_and(|agent| {
+                        (agent.last_cancelled_turn == request.turn_id
+                            || agent.last_failed_turn == request.turn_id)
+                            && request.turn_id != 0
+                    }) {
+                        drop(sessions);
+                        EventSink::main(session_id.clone(), emit_fn(&emit))
                             .steer_discarded(vec![steer_id]);
-                        return Ok(AgentSteerOutcome::Queued);
+                        return Ok(AgentSteerResultDto {
+                            outcome: AgentSteerOutcome::Discarded,
+                            turn_id: request.turn_id,
+                        });
                     }
-                    // 已登记过更新轮次：过期插话丢弃，避免用旧 turn_id 开轮并把 last_turn 写回去
-                    if request.expect_running
-                        && agent.is_some_and(|agent| request.turn_id < agent.last_turn)
-                    {
-                        EventSink::main(session_id.clone(), emit.clone())
+                    if agent.is_some_and(|agent| request.turn_id < agent.last_turn) {
+                        drop(sessions);
+                        EventSink::main(session_id.clone(), emit_fn(&emit))
                             .steer_discarded(vec![steer_id]);
-                        return Ok(AgentSteerOutcome::Queued);
+                        return Ok(AgentSteerResultDto {
+                            outcome: AgentSteerOutcome::Discarded,
+                            turn_id: request.turn_id,
+                        });
                     }
-                    // 启动已经失败：迟到的运行中插话不能再暂存，也不能按空闲路径开新一轮
-                    if request.expect_running
-                        && agent.is_some_and(|agent| {
-                            agent.failed_start_turn == request.turn_id && request.turn_id != 0
-                        })
-                    {
-                        EventSink::main(session_id.clone(), emit.clone())
-                            .steer_discarded(vec![steer_id]);
-                        return Ok(AgentSteerOutcome::Queued);
-                    }
-                    let not_started = match agent {
-                        Some(agent) => request.turn_id > agent.last_turn,
-                        None => true,
-                    };
-                    if request.expect_running && not_started {
-                        ensure_main_slot(&mut sessions, &session_id)
-                            .pending_steers
-                            .push((request.turn_id, entry));
-                        return Ok(AgentSteerOutcome::Queued);
-                    }
+                    drop(sessions);
                     break;
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        self.run_turn(http, request.into(), api_key, workspaces, emit, true)
+        let accepted = self
+            .accept_turn(http, request.into(), api_key, workspaces)
             .await?;
-        Ok(AgentSteerOutcome::Started)
+        Ok(AgentSteerResultDto {
+            outcome: AgentSteerOutcome::Started,
+            turn_id: accepted.turn_id,
+        })
     }
 
     /// 用户显式点击计划上的执行。计划归属、正文与会话空闲都在真正登记轮次时校验。
     pub async fn execute_plan(
-        &self,
+        self: &Arc<Self>,
         http: &Client,
         request: AgentExecutePlanRequestDto,
         api_key: Option<&str>,
         workspaces: &WorkspaceService,
-        emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
-    ) -> AppResult<()> {
+    ) -> AppResult<AgentTurnAcceptedDto> {
         let session_id = request.session_id.trim().to_string();
         let plan_id = request.plan_id.trim().to_string();
         if session_id.is_empty() || plan_id.is_empty() {
@@ -738,57 +780,59 @@ impl AgentHub {
         }
         let params = TurnParams {
             session_id,
-            turn_id: request.turn_id,
             input: "执行当前计划".to_string(),
             model_params: request.model_params,
             workspace_id,
             mode: RunMode::Execute,
             explicit_plan_execution: true,
+            steer_id: None,
         };
-        self.run_turn(http, params, api_key, workspaces, emit, false)
-            .await
+        self.accept_turn(http, params, api_key, workspaces).await
     }
 
-    async fn run_turn(
+    async fn accept_turn(
+        self: &Arc<Self>,
+        http: &Client,
+        request: TurnParams,
+        api_key: Option<&str>,
+        workspaces: &WorkspaceService,
+    ) -> AppResult<AgentTurnAcceptedDto> {
+        let prepared = self
+            .prepare_turn(http, request, api_key, workspaces)
+            .await?;
+        let running = self.register_turn(prepared).await?;
+        let turn_id = running.turn_id;
+        self.spawn_turn(running);
+        Ok(AgentTurnAcceptedDto { turn_id })
+    }
+
+    async fn prepare_turn(
         &self,
         http: &Client,
         request: TurnParams,
         api_key: Option<&str>,
         workspaces: &WorkspaceService,
-        emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
-        new_round_from_steer: bool,
-    ) -> AppResult<()> {
+    ) -> AppResult<PreparedTurn> {
         let session_id = request.session_id.trim().to_string();
-        let mut turn_id = request.turn_id;
         let input = request.input.trim().to_string();
         let provider_id = request.model_params.provider_id.trim().to_string();
         let model = request.model_params.model.trim().to_string();
         if session_id.is_empty() {
             return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
         }
-        if turn_id == 0 {
-            return Err(AppError::InvalidArgument("轮次不能为空".into()));
-        }
         if input.is_empty() {
-            self.discard_pending_steers(&session_id, turn_id, &emit)
-                .await;
             return Err(AppError::InvalidArgument("消息不能为空".into()));
         }
         if provider_id.is_empty() {
-            self.discard_pending_steers(&session_id, turn_id, &emit)
-                .await;
             return Err(AppError::InvalidArgument("供应商 id 不能为空".into()));
         }
         if model.is_empty() {
-            self.discard_pending_steers(&session_id, turn_id, &emit)
-                .await;
             return Err(AppError::InvalidArgument("模型不能为空".into()));
         }
+        let emit = self.session_emit(&session_id).await?;
         self.begin_starting(&session_id).await?;
         if workspaces.is_replacing() {
             self.end_starting(&session_id).await;
-            self.discard_pending_steers(&session_id, turn_id, &emit)
-                .await;
             return Err(AppError::Sync(
                 crate::db::manager::SWAP_IN_PROGRESS_MESSAGE.to_string(),
             ));
@@ -800,13 +844,11 @@ impl AgentHub {
                     self.end_starting(&session_id).await;
                     self.remember_unstarted_user_message(&session_id, input)
                         .await;
-                    self.discard_pending_steers(&session_id, turn_id, &emit)
-                        .await;
                     return Err(err);
                 }
             };
 
-        let (turn_plan, _activated_plan) = match self
+        let (turn_plan, _) = match self
             .prepare_turn_plan(
                 &session_id,
                 &request.workspace_id,
@@ -820,104 +862,16 @@ impl AgentHub {
                 self.end_starting(&session_id).await;
                 self.remember_unstarted_user_message(&session_id, input)
                     .await;
-                self.discard_pending_steers(&session_id, turn_id, &emit)
-                    .await;
                 return Err(err);
             }
         };
-        let cancel = CancellationToken::new();
-        let (read_state, outside, interaction) = {
-            let mut sessions = self.sessions.lock().await;
-            let agent = ensure_main_slot(&mut sessions, &session_id);
-            let read_state = agent
-                .read_states
-                .entry(request.workspace_id.clone())
-                .or_insert_with(|| Arc::new(ReadState::new()))
-                .clone();
-            let outside = agent
-                .outside
-                .get_or_insert_with(|| Arc::new(OutsideAccess::new()))
-                .clone();
-            (read_state, outside, agent.interaction.clone())
-        };
-        let plan_turn = Arc::new(PlanTurnState::default());
-        if request.explicit_plan_execution {
-            plan_turn.require_start_before_write();
-        }
-        let runtime = RunContext::with_read_state(workspace_root.clone(), read_state)
-            .with_workspace(request.workspace_id.clone())
-            .with_paths(Arc::new(self.paths.clone()))
-            .with_outside(outside.clone())
-            .with_interaction(interaction.clone())
-            .with_plan(turn_plan)
-            .with_plan_turn(plan_turn.clone());
-        let steer;
-        {
-            let mut sessions = self.sessions.lock().await;
-            let session = sessions.entry(session_id.clone()).or_default();
-            let agent = session.main_mut();
-            if agent.cancel.is_some() {
-                agent.starting = false;
-                return Err(AppError::InvalidArgument("当前会话已有任务在运行".into()));
-            }
-            // 插话开新一轮时请求仍带着已结束的旧轮次，必须换成新轮次，迟到取消才不会误伤
-            if new_round_from_steer && turn_id <= agent.last_turn {
-                turn_id = agent.last_turn + 1;
-            }
-            if turn_id < agent.last_turn {
-                agent.starting = false;
-                return Err(AppError::InvalidArgument("轮次已过期".into()));
-            }
-            // 目标轮次不是本轮的暂存插话不会进入本轮，标记为未生效
-            let stale: Vec<String> = agent
-                .pending_steers
-                .iter()
-                .filter(|(target, _)| *target != turn_id)
-                .map(|(_, entry)| entry.id.clone())
-                .collect();
-            agent
-                .pending_steers
-                .retain(|(target, _)| *target == turn_id);
-            EventSink::main(session_id.clone(), emit.clone()).steer_discarded(stale);
-            agent.cancel = Some(cancel.clone());
-            agent.active_turn = Some(turn_id);
-            agent.starting = false;
-            agent.last_turn = turn_id;
-            if agent.pending_cancel_turn == Some(turn_id) {
-                cancel.cancel();
-                agent.last_cancelled_turn = turn_id;
-            }
-            agent.pending_cancel_turn = None;
-            if agent.failed_start_turn == turn_id {
-                agent.failed_start_turn = 0;
-            }
-            agent.mode = request.mode;
-            agent.runtime = Some(runtime.clone());
-            steer = agent.steer.clone();
-            {
-                let mut queue = steer.lock().await;
-                queue.open();
-                let pending = std::mem::take(&mut agent.pending_steers);
-                for (target_turn, entry) in pending {
-                    if target_turn == turn_id {
-                        queue.push(entry);
-                    }
-                }
-            }
-            // 先写入用户消息：后续解析地址或读密钥失败时，界面上的提问仍能进入下一轮上下文
-            agent.items.push(Item::User { text: input });
-            session.workspace_id = Some(request.workspace_id.trim().to_string());
-        }
-        if new_round_from_steer {
-            EventSink::main(session_id.clone(), emit.clone()).turn_started(turn_id);
-        }
 
-        // 先校验供应商再读密钥：不支持的供应商应报「暂不支持」，而不是误报未配置密钥
         let base_url =
             match resolve_base_url(&provider_id, request.model_params.base_url.as_deref()) {
                 Ok(url) => url,
                 Err(err) => {
-                    self.abort_setup_failure(&session_id, turn_id, &steer, &emit)
+                    self.end_starting(&session_id).await;
+                    self.remember_unstarted_user_message(&session_id, input)
                         .await;
                     return Err(err);
                 }
@@ -927,39 +881,162 @@ impl AgentHub {
             None => match secrets::get_provider_secret(&provider_id) {
                 Ok(key) => key,
                 Err(err) => {
-                    self.abort_setup_failure(&session_id, turn_id, &steer, &emit)
+                    self.end_starting(&session_id).await;
+                    self.remember_unstarted_user_message(&session_id, input)
                         .await;
                     return Err(err);
                 }
             },
         };
+        let adapter: Arc<dyn ModelAdapter> =
+            Arc::new(OpenAiChatAdapter::new(http.clone(), base_url, secret));
+        Ok(PreparedTurn {
+            params: TurnParams {
+                session_id: session_id.clone(),
+                input: input.clone(),
+                model_params: AgentModelParamsDto {
+                    provider_id,
+                    model,
+                    ..request.model_params
+                },
+                workspace_id: request.workspace_id,
+                mode: request.mode,
+                explicit_plan_execution: request.explicit_plan_execution,
+                steer_id: request.steer_id,
+            },
+            session_id,
+            input,
+            workspace_root,
+            turn_plan,
+            adapter,
+            emit,
+        })
+    }
 
-        let history = {
-            let sessions = self.sessions.lock().await;
-            let Some(agent) = main_slot(&sessions, &session_id) else {
-                drop(sessions);
-                self.abort_setup_failure(&session_id, turn_id, &steer, &emit)
-                    .await;
-                return Err(AppError::InvalidArgument("会话不存在".into()));
-            };
-            agent.items.clone()
+    async fn register_turn(&self, prepared: PreparedTurn) -> AppResult<RunningTurn> {
+        let session_id = prepared.session_id.clone();
+        let cancel = CancellationToken::new();
+        let (read_state, outside, interaction) = {
+            let mut sessions = self.sessions.lock().await;
+            let agent = ensure_main_slot(&mut sessions, &session_id);
+            let read_state = agent
+                .read_states
+                .entry(prepared.params.workspace_id.clone())
+                .or_insert_with(|| Arc::new(ReadState::new()))
+                .clone();
+            let outside = agent
+                .outside
+                .get_or_insert_with(|| Arc::new(OutsideAccess::new()))
+                .clone();
+            (read_state, outside, agent.interaction.clone())
         };
-
-        let adapter = Arc::new(OpenAiChatAdapter::new(http.clone(), base_url, secret));
+        let plan_turn = Arc::new(PlanTurnState::default());
+        if prepared.params.explicit_plan_execution {
+            plan_turn.require_start_before_write();
+        }
+        let runtime = RunContext::with_read_state(prepared.workspace_root.clone(), read_state)
+            .with_workspace(prepared.params.workspace_id.clone())
+            .with_paths(Arc::new(self.paths.clone()))
+            .with_outside(outside.clone())
+            .with_interaction(interaction.clone())
+            .with_plan(prepared.turn_plan)
+            .with_plan_turn(plan_turn);
+        let turn_id;
+        let steer;
+        let history;
+        {
+            let mut sessions = self.sessions.lock().await;
+            let session = sessions.entry(session_id.clone()).or_default();
+            let agent = session.main_mut();
+            if agent.cancel.is_some() {
+                agent.starting = false;
+                return Err(AppError::InvalidArgument("当前会话已有任务在运行".into()));
+            }
+            turn_id = agent.last_turn + 1;
+            agent.cancel = Some(cancel.clone());
+            agent.active_turn = Some(turn_id);
+            agent.starting = false;
+            agent.last_turn = turn_id;
+            agent.mode = prepared.params.mode;
+            agent.runtime = Some(runtime.clone());
+            steer = agent.steer.clone();
+            {
+                let mut queue = steer.lock().await;
+                queue.open();
+            }
+            agent.items.push(Item::User {
+                text: prepared.input.clone(),
+            });
+            history = agent.items.clone();
+            session.workspace_id = Some(prepared.params.workspace_id.trim().to_string());
+        }
+        if let Ok(subscription) = self.require_subscription(&session_id).await {
+            *subscription.active_cancel.lock().expect("取消锁 poisoned") =
+                Some((turn_id, cancel.clone()));
+        }
         let mut config = AgentConfig::main_agent(
-            provider_id,
-            model,
-            request.model_params.reasoning_enabled,
-            request.model_params.reasoning_effort.clone(),
-            request.mode,
+            prepared.params.model_params.provider_id.clone(),
+            prepared.params.model_params.model.clone(),
+            prepared.params.model_params.reasoning_enabled,
+            prepared.params.model_params.reasoning_effort.clone(),
+            prepared.params.mode,
             runtime.current_plan.is_some(),
         );
-        config.max_output_tokens = request
+        config.max_output_tokens = prepared
+            .params
             .model_params
             .max_output_tokens
             .filter(|value| *value > 0);
-        let events = EventSink::main(session_id.clone(), emit.clone());
+        let events =
+            EventSink::main(session_id.clone(), emit_fn(&prepared.emit)).with_turn(turn_id);
+        events.turn_started(turn_id, prepared.params.steer_id.clone());
+        Ok(RunningTurn {
+            session_id,
+            turn_id,
+            cancel,
+            steer,
+            runtime,
+            adapter: prepared.adapter,
+            config,
+            history,
+            events,
+            interaction,
+            outside,
+        })
+    }
+
+    fn spawn_turn(self: &Arc<Self>, running: RunningTurn) {
+        let hub = Arc::clone(self);
+        let session_id = running.session_id.clone();
+        let turn_id = running.turn_id;
+        let join = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move { hub.execute_turn(running).await }
+        });
+        tokio::spawn(async move {
+            if join.await.is_err() {
+                tracing::error!(session_id = %session_id, turn_id, "对话循环异常结束");
+                hub.finish_crashed(&session_id, turn_id).await;
+            }
+        });
+    }
+
+    async fn execute_turn(&self, running: RunningTurn) {
+        let RunningTurn {
+            session_id,
+            turn_id,
+            cancel,
+            steer,
+            runtime,
+            adapter,
+            config,
+            history,
+            events,
+            interaction,
+            outside,
+        } = running;
         let run_plan = runtime.current_plan.clone();
+        let plan_turn = runtime.plan_turn.clone();
         let result = runner::run(
             config,
             history,
@@ -997,53 +1074,145 @@ impl AgentHub {
                 Err(failure) => redact_plan_history(&mut failure.items, &path, &title, &summary),
             }
         }
-        let leftover = {
+        self.finish_turn(FinishTurn {
+            session_id: &session_id,
+            turn_id,
+            steer: &steer,
+            events: &events,
+            interaction: &interaction,
+            outside: &outside,
+            plan_update,
+            result,
+        })
+        .await;
+    }
+
+    /// 后台任务崩溃时补发错误与结束，并把执行中的计划退回待执行
+    async fn finish_crashed(&self, session_id: &str, turn_id: u32) {
+        let (steer, interaction, outside, plan) = {
+            let sessions = self.sessions.lock().await;
+            let Some(agent) = main_slot(&sessions, session_id) else {
+                return;
+            };
+            if agent.active_turn != Some(turn_id) {
+                return;
+            }
+            (
+                agent.steer.clone(),
+                agent.interaction.clone(),
+                agent
+                    .outside
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(OutsideAccess::new())),
+                agent
+                    .runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.current_plan.clone()),
+            )
+        };
+        let mut plan_update = None;
+        if let Some(plan_ctx) = plan {
+            let mut record = plan_ctx.record.lock().await;
+            if record.status == PlanStatus::Running {
+                record.status = PlanStatus::Pending;
+                record.clear_execution_state();
+                plan_update = Some(record.dto());
+            }
+        }
+        let emit = match self.session_emit(session_id).await {
+            Ok(emit) => emit,
+            Err(_) => Arc::new(|_| true),
+        };
+        let events = EventSink::main(session_id.to_string(), emit_fn(&emit)).with_turn(turn_id);
+        self.finish_turn(FinishTurn {
+            session_id,
+            turn_id,
+            steer: &steer,
+            events: &events,
+            interaction: &interaction,
+            outside: &outside,
+            plan_update,
+            result: Err(crate::services::agent::runner::RunFailure {
+                error: AppError::InvalidArgument("对话循环异常结束".into()),
+                items: {
+                    let sessions = self.sessions.lock().await;
+                    main_slot(&sessions, session_id)
+                        .map(|agent| agent.items.clone())
+                        .unwrap_or_default()
+                },
+            }),
+        })
+        .await;
+    }
+
+    async fn finish_turn(&self, finish: FinishTurn<'_>) {
+        let FinishTurn {
+            session_id,
+            turn_id,
+            steer,
+            events,
+            interaction,
+            outside,
+            plan_update,
+            result,
+        } = finish;
+        {
             let mut sessions = self.sessions.lock().await;
             let leftover = steer.lock().await.close_and_discard();
-            if let Some(agent) = main_slot_mut(&mut sessions, &session_id) {
-                agent.cancel = None;
-                agent.active_turn = None;
-                agent.starting = false;
-                agent.runtime = None;
-                match &result {
-                    Ok(outcome) => {
-                        agent.items = outcome.items.clone();
-                        if outcome.cancelled {
-                            agent.last_cancelled_turn = turn_id;
+            interaction.clear_all();
+            outside.clear_denials();
+            events.steer_discarded(leftover.into_iter().map(|entry| entry.id).collect());
+            if let Some(plan) = plan_update {
+                events.plan_updated(plan);
+            }
+            if let Err(failure) = &result {
+                events.error(failure.error.to_string());
+            }
+            let mut finished = false;
+            if let Some(agent) = main_slot_mut(&mut sessions, session_id) {
+                if agent.active_turn == Some(turn_id) {
+                    agent.cancel = None;
+                    agent.active_turn = None;
+                    agent.starting = false;
+                    agent.runtime = None;
+                    match &result {
+                        Ok(outcome) => {
+                            agent.items = outcome.items.clone();
+                            if outcome.cancelled {
+                                agent.last_cancelled_turn = turn_id;
+                            }
+                        }
+                        Err(failure) => {
+                            agent.items = failure.items.clone();
+                            agent.last_failed_turn = turn_id;
                         }
                     }
-                    Err(failure) => {
-                        agent.items = failure.items.clone();
-                        // 流失败、长度截断等循环错误与取消一样：迟到的运行中插话不能按空闲路径开新一轮
-                        agent.failed_start_turn = turn_id;
-                    }
+                    finished = true;
                 }
             }
-            leftover
-        };
-        interaction.clear_all();
-        outside.clear_denials();
-        events.steer_discarded(leftover.into_iter().map(|entry| entry.id).collect());
-        if let Some(plan) = plan_update {
-            events.plan_updated(plan);
-        }
-
-        match result {
-            Ok(outcome) => {
-                events.turn_finished(outcome.cancelled);
-                Ok(())
+            if finished {
+                let cancelled = matches!(&result, Ok(outcome) if outcome.cancelled);
+                events.turn_finished(cancelled);
             }
-            Err(failure) => {
-                emit(AgentEventDto::Error {
-                    session_id,
-                    agent_id: MAIN_AGENT_ID.to_string(),
-                    parent_agent_id: None,
-                    message: failure.error.to_string(),
-                });
-                Err(failure.error)
+        }
+        if let Ok(subscription) = self.require_subscription(session_id).await {
+            let mut slot = subscription.active_cancel.lock().expect("取消锁 poisoned");
+            // TurnFinished 发出后下一轮可能已写入新令牌，只能清本轮
+            if slot
+                .as_ref()
+                .is_some_and(|(active_turn, _)| *active_turn == turn_id)
+            {
+                *slot = None;
             }
         }
     }
+}
+
+fn emit_fn(emit: &AgentEmit) -> Arc<dyn Fn(AgentEventDto) + Send + Sync> {
+    let emit = emit.clone();
+    Arc::new(move |event| {
+        let _ = emit(event);
+    })
 }
 
 impl Default for AgentHub {
@@ -1171,16 +1340,137 @@ mod tests {
         "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()
     }
 
+    async fn wait_turn_finished(events: &Arc<std::sync::Mutex<Vec<AgentEventDto>>>, turn_id: u32) {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if events.lock().unwrap().iter().any(|event| {
+                    matches!(event, AgentEventDto::TurnFinished { turn_id: id, .. } if *id == turn_id)
+                }) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("等待轮次结束超时");
+    }
+
+    fn turn_error(events: &[AgentEventDto], turn_id: u32) -> Option<String> {
+        events.iter().find_map(|event| match event {
+            AgentEventDto::Error {
+                turn_id: id,
+                message,
+                ..
+            } if *id == turn_id => Some(message.clone()),
+            _ => None,
+        })
+    }
+
+    impl AgentHub {
+        async fn start_and_wait(
+            self: &Arc<Self>,
+            http: &Client,
+            request: AgentStartRequestDto,
+            api_key: Option<&str>,
+            workspaces: &WorkspaceService,
+            emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
+        ) -> AppResult<()> {
+            let session_id = request.session_id.trim().to_string();
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let collected = events.clone();
+            self.subscribe(
+                &session_id,
+                Arc::new(move |event| {
+                    collected.lock().unwrap().push(event.clone());
+                    emit(event);
+                    true
+                }),
+            )
+            .await?;
+            let accepted = self.start(http, request, api_key, workspaces).await?;
+            wait_turn_finished(&events, accepted.turn_id).await;
+            if let Some(message) = turn_error(&events.lock().unwrap(), accepted.turn_id) {
+                return Err(AppError::Config(message));
+            }
+            Ok(())
+        }
+
+        async fn execute_plan_and_wait(
+            self: &Arc<Self>,
+            http: &Client,
+            request: AgentExecutePlanRequestDto,
+            api_key: Option<&str>,
+            workspaces: &WorkspaceService,
+            emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
+        ) -> AppResult<()> {
+            let session_id = request.session_id.trim().to_string();
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let collected = events.clone();
+            self.subscribe(
+                &session_id,
+                Arc::new(move |event| {
+                    collected.lock().unwrap().push(event.clone());
+                    emit(event);
+                    true
+                }),
+            )
+            .await?;
+            let accepted = self
+                .execute_plan(http, request, api_key, workspaces)
+                .await?;
+            wait_turn_finished(&events, accepted.turn_id).await;
+            if let Some(message) = turn_error(&events.lock().unwrap(), accepted.turn_id) {
+                return Err(AppError::Config(message));
+            }
+            Ok(())
+        }
+
+        async fn steer_and_wait(
+            self: &Arc<Self>,
+            http: &Client,
+            request: AgentSteerRequestDto,
+            api_key: Option<&str>,
+            workspaces: &WorkspaceService,
+            emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
+        ) -> AppResult<AgentSteerOutcome> {
+            let session_id = request.session_id.trim().to_string();
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let collected = events.clone();
+            let previous = self
+                .subscriptions
+                .lock()
+                .await
+                .get(&session_id)
+                .map(|subscription| subscription.emit.clone());
+            self.subscribe(
+                &session_id,
+                Arc::new(move |event| {
+                    collected.lock().unwrap().push(event.clone());
+                    emit(event.clone());
+                    previous.as_ref().is_none_or(|prev| prev(event))
+                }),
+            )
+            .await?;
+            let result = self.steer(http, request, api_key, workspaces).await?;
+            if result.outcome == AgentSteerOutcome::Started {
+                wait_turn_finished(&events, result.turn_id).await;
+                if let Some(message) = turn_error(&events.lock().unwrap(), result.turn_id) {
+                    return Err(AppError::Config(message));
+                }
+            }
+            Ok(result.outcome)
+        }
+    }
+
     #[tokio::test]
     async fn rejects_blank_fields_before_secret_lookup() {
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let err = hub
-            .start(
+            .start_and_wait(
                 &Client::new(),
                 AgentStartRequestDto {
                     mode: RunMode::Execute,
                     session_id: " ".into(),
-                    turn_id: 1,
                     input: "hi".into(),
                     model_params: AgentModelParamsDto {
                         provider_id: "deepseek".into(),
@@ -1205,7 +1495,7 @@ mod tests {
     async fn plan_metadata_tracks_submit_external_change_and_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let plans_dir = dir.path().join("plans");
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let first = hub
             .prepare_turn_plan("s-plan", "w-plan", RunMode::Plan, &plans_dir)
             .await
@@ -1281,7 +1571,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let added = workspaces.add(&project.to_string_lossy()).await.unwrap();
         let plans_dir = dir.path().join("plans");
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan = hub
             .prepare_turn_plan("s-remove", &added.id, RunMode::Plan, &plans_dir)
             .await
@@ -1308,7 +1598,7 @@ mod tests {
     async fn workspace_plan_cleanup_failure_still_clears_plan_state() {
         let dir = tempfile::tempdir().unwrap();
         let plans_dir = dir.path().join("plans");
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let first = hub
             .prepare_turn_plan("s-clean-fail", "w-clean-fail", RunMode::Plan, &plans_dir)
             .await
@@ -1332,7 +1622,7 @@ mod tests {
     async fn discarded_plan_is_not_reused_in_plan_ask_or_execute_mode() {
         let dir = tempfile::tempdir().unwrap();
         let plans_dir = dir.path().join("plans");
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let first = hub
             .prepare_turn_plan("s-discard", "w-discard", RunMode::Plan, &plans_dir)
             .await
@@ -1372,7 +1662,7 @@ mod tests {
     #[tokio::test]
     async fn plan_stays_pending_when_execution_setup_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan = hub
             .prepare_turn_plan(
                 "s-setup-plan",
@@ -1394,12 +1684,11 @@ mod tests {
         }
         let plan_id = plan.record.lock().await.id.clone();
         let err = hub
-            .execute_plan(
+            .execute_plan_and_wait(
                 &Client::new(),
                 AgentExecutePlanRequestDto {
                     session_id: "s-setup-plan".into(),
                     plan_id: plan_id.clone(),
-                    turn_id: 1,
                     model_params: AgentModelParamsDto {
                         provider_id: "unknown".into(),
                         model: "deepseek-flash".into(),
@@ -1469,13 +1758,12 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let hub = AgentHub::new();
-        hub.start_with_mode(
+        let hub = Arc::new(AgentHub::new());
+        hub.start_with_mode_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s-plan-run".into(),
-                turn_id: 1,
                 input: "先整理方案".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -1553,10 +1841,10 @@ mod tests {
         .await;
         mount_once(&server, sse_hello(), 0).await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
-        hub.start_with_mode(
+        hub.start_with_mode_and_wait(
             &Client::new(),
             start_request("s-plan-edit-blocked", 1, "执行计划", &server.uri()),
             RunMode::Plan,
@@ -1621,10 +1909,10 @@ mod tests {
         .await;
         mount_once(&server, sse_hello(), 0).await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
-        hub.start_with_mode(
+        hub.start_with_mode_and_wait(
             &Client::new(),
             start_request("s-ask-readonly", 1, "写个简历模板", &server.uri()),
             RunMode::Ask,
@@ -1695,7 +1983,7 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let workspaces = open_test_workspaces(runtime.path());
         let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan = hub
             .prepare_turn_plan(
                 "s-missing-plan-body",
@@ -1738,12 +2026,11 @@ mod tests {
 
         let plan_id = plan.record.lock().await.id.clone();
         let error = hub
-            .execute_plan(
+            .execute_plan_and_wait(
                 &Client::new(),
                 AgentExecutePlanRequestDto {
                     session_id: "s-missing-plan-body".into(),
                     plan_id,
-                    turn_id: 1,
                     model_params: AgentModelParamsDto {
                         provider_id: "deepseek".into(),
                         model: "deepseek-flash".into(),
@@ -1778,7 +2065,7 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let workspaces = open_test_workspaces(runtime.path());
         let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan = hub
             .prepare_turn_plan(
                 "s-plan-question",
@@ -1808,7 +2095,7 @@ mod tests {
         ] {
             let mut request = start_request("s-plan-question", turn, input, &server.uri());
             request.workspace_id = workspace_id.clone();
-            hub.start_with_mode(
+            hub.start_with_mode_and_wait(
                 &Client::new(),
                 request,
                 mode,
@@ -1862,10 +2149,10 @@ mod tests {
         let workspace_root = PathBuf::from(&listed[0].root_path);
         std::fs::write(workspace_root.join("note.txt"), "old\n").unwrap();
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let mut plan_request = start_request("s-changed-files", 1, "先读文件", &server.uri());
         plan_request.workspace_id = workspace_id.clone();
-        hub.start_with_mode(
+        hub.start_with_mode_and_wait(
             &Client::new(),
             plan_request,
             RunMode::Plan,
@@ -1898,7 +2185,7 @@ mod tests {
 
         let mut question = start_request("s-changed-files", 2, "只是讨论一下", &server.uri());
         question.workspace_id = workspace_id.clone();
-        hub.start_with_mode(
+        hub.start_with_mode_and_wait(
             &Client::new(),
             question,
             RunMode::Execute,
@@ -1909,12 +2196,11 @@ mod tests {
         .await
         .unwrap();
 
-        hub.execute_plan(
+        hub.execute_plan_and_wait(
             &Client::new(),
             AgentExecutePlanRequestDto {
                 session_id: "s-changed-files".into(),
                 plan_id,
-                turn_id: 3,
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
                     model: "deepseek-flash".into(),
@@ -1963,7 +2249,7 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let workspaces = open_test_workspaces(runtime.path());
         let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan = hub
             .prepare_turn_plan(
                 "s-failed-plan",
@@ -1985,12 +2271,11 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
 
-        hub.execute_plan(
+        hub.execute_plan_and_wait(
             &Client::new(),
             AgentExecutePlanRequestDto {
                 session_id: "s-failed-plan".into(),
                 plan_id: plan_id.clone(),
-                turn_id: 1,
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
                     model: "deepseek-flash".into(),
@@ -2069,7 +2354,7 @@ mod tests {
         let listed = workspaces.list().await.unwrap();
         let workspace_id = listed[0].id.clone();
         let workspace_root = PathBuf::from(&listed[0].root_path);
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan = hub
             .prepare_turn_plan(
                 "s-ignore-external",
@@ -2090,12 +2375,11 @@ mod tests {
         }
         let plan_id = plan.record.lock().await.id.clone();
 
-        hub.execute_plan(
+        hub.execute_plan_and_wait(
             &Client::new(),
             AgentExecutePlanRequestDto {
                 session_id: "s-ignore-external".into(),
                 plan_id: plan_id.clone(),
-                turn_id: 1,
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
                     model: "deepseek-flash".into(),
@@ -2155,13 +2439,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         for (turn, input, mode) in [
             (1, "先问", RunMode::Ask),
             (2, "再执行", RunMode::Execute),
             (3, "继续", RunMode::Execute),
         ] {
-            hub.start_with_mode(
+            hub.start_with_mode_and_wait(
                 &Client::new(),
                 start_request("s-prefix", turn, input, &server.uri()),
                 mode,
@@ -2215,9 +2499,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         for (turn, input) in [(1, "执行"), (2, "执行计划")] {
-            hub.start_with_mode(
+            hub.start_with_mode_and_wait(
                 &Client::new(),
                 start_request("s-current-mode", turn, input, &server.uri()),
                 RunMode::Plan,
@@ -2304,7 +2588,7 @@ mod tests {
         let workspace_id = listed[0].id.clone();
         let workspace_root = PathBuf::from(&listed[0].root_path);
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan_ctx = hub
             .prepare_turn_plan(
                 "s-execute-plan",
@@ -2335,12 +2619,11 @@ mod tests {
 
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
-        hub.execute_plan(
+        hub.execute_plan_and_wait(
             &Client::new(),
             AgentExecutePlanRequestDto {
                 session_id: "s-execute-plan".into(),
                 plan_id: plan_id.clone(),
-                turn_id: 1,
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
                     model: "deepseek-flash".into(),
@@ -2476,7 +2759,7 @@ mod tests {
         let workspace_root = PathBuf::from(&listed[0].root_path);
         std::fs::write(workspace_root.join("note.txt"), "原内容\n").unwrap();
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan_ctx = hub
             .prepare_turn_plan(
                 "s-update-plan",
@@ -2501,12 +2784,11 @@ mod tests {
 
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
-        hub.start_with_mode(
+        hub.start_with_mode_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s-update-plan".into(),
-                turn_id: 1,
                 input: "增加教育背景，暂不执行".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -2592,7 +2874,7 @@ mod tests {
         let listed = workspaces.list().await.unwrap();
         let workspace_id = listed[0].id.clone();
         let workspace_root = PathBuf::from(&listed[0].root_path);
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan_ctx = hub
             .prepare_turn_plan(
                 "s-execute-message",
@@ -2616,12 +2898,11 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
 
-        hub.start_with_mode(
+        hub.start_with_mode_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s-execute-message".into(),
-                turn_id: 1,
                 input: "按计划执行".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -2692,7 +2973,7 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let workspaces = open_test_workspaces(runtime.path());
         let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan_ctx = hub
             .prepare_turn_plan(
                 "s-partial",
@@ -2720,12 +3001,11 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
 
-        hub.start_with_mode(
+        hub.start_with_mode_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s-partial".into(),
-                turn_id: 1,
                 input: "按计划执行".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -2788,7 +3068,7 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let workspaces = open_test_workspaces(runtime.path());
         let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan = hub
             .prepare_turn_plan(
                 "s-execute-idle",
@@ -2808,12 +3088,11 @@ mod tests {
         }
         let plan_id = plan.record.lock().await.id.clone();
 
-        hub.execute_plan(
+        hub.execute_plan_and_wait(
             &Client::new(),
             AgentExecutePlanRequestDto {
                 session_id: "s-execute-idle".into(),
                 plan_id: plan_id.clone(),
-                turn_id: 1,
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
                     model: "deepseek-flash".into(),
@@ -2866,7 +3145,7 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let workspaces = open_test_workspaces(runtime.path());
         let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan = hub
             .prepare_turn_plan(
                 session_id,
@@ -2888,12 +3167,11 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
 
-        hub.execute_plan(
+        hub.execute_plan_and_wait(
             &Client::new(),
             AgentExecutePlanRequestDto {
                 session_id: session_id.into(),
                 plan_id: plan_id.clone(),
-                turn_id: 1,
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
                     model: "deepseek-flash".into(),
@@ -3011,7 +3289,7 @@ mod tests {
         let listed = workspaces.list().await.unwrap();
         let workspace_id = listed[0].id.clone();
         let workspace_root = PathBuf::from(&listed[0].root_path);
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let plan = hub
             .prepare_turn_plan(
                 "s-ordinary-write",
@@ -3031,12 +3309,11 @@ mod tests {
         }
         let plan_id = plan.record.lock().await.id.clone();
 
-        hub.start_with_mode(
+        hub.start_with_mode_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s-ordinary-write".into(),
-                turn_id: 1,
                 input: "把 note.txt 改一下".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3077,15 +3354,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 1,
                 input: "在吗".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3119,7 +3395,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_second_start_while_running() {
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         {
             let mut sessions = hub.sessions.lock().await;
             let agent = ensure_main_slot(&mut sessions, "s1");
@@ -3129,12 +3405,11 @@ mod tests {
         }
 
         let err = hub
-            .start(
+            .start_and_wait(
                 &Client::new(),
                 AgentStartRequestDto {
                     mode: RunMode::Execute,
                     session_id: s1_id(),
-                    turn_id: 1,
                     input: "hi".into(),
                     model_params: AgentModelParamsDto {
                         provider_id: "deepseek".into(),
@@ -3160,7 +3435,7 @@ mod tests {
 
     #[tokio::test]
     async fn idle_hub_is_not_busy() {
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         assert!(!hub.is_busy().await);
     }
 
@@ -3172,14 +3447,13 @@ mod tests {
         let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
         workspaces.db().begin_swap();
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let err = hub
-            .start(
+            .start_and_wait(
                 &Client::new(),
                 AgentStartRequestDto {
                     mode: RunMode::Execute,
                     session_id: "s1".into(),
-                    turn_id: 1,
                     input: "hi".into(),
                     model_params: AgentModelParamsDto {
                         provider_id: "deepseek".into(),
@@ -3208,21 +3482,20 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_unknown_session_is_ok() {
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         hub.cancel("missing", 1).await.unwrap();
         hub.cancel_all().await;
     }
 
     #[tokio::test]
     async fn failed_start_releases_running_slot() {
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let err = hub
-            .start(
+            .start_and_wait(
                 &Client::new(),
                 AgentStartRequestDto {
                     mode: RunMode::Execute,
                     session_id: "s1".into(),
-                    turn_id: 1,
                     input: "hi".into(),
                     model_params: AgentModelParamsDto {
                         provider_id: "unknown".into(),
@@ -3253,12 +3526,11 @@ mod tests {
             .mount(&server)
             .await;
 
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 1,
                 input: "再试".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3299,13 +3571,12 @@ mod tests {
 
     #[tokio::test]
     async fn failed_start_keeps_user_message_for_next_turn() {
-        let hub = AgentHub::new();
-        hub.start(
+        let hub = Arc::new(AgentHub::new());
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 1,
                 input: "先问一句".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "unknown".into(),
@@ -3335,12 +3606,11 @@ mod tests {
             .mount(&server)
             .await;
 
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 1,
                 input: "再试".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3372,14 +3642,13 @@ mod tests {
         let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
         std::fs::write(workspaces.plans_dir(), "blocked").unwrap();
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let first = hub
-            .start_with_mode(
+            .start_with_mode_and_wait(
                 &Client::new(),
                 AgentStartRequestDto {
                     mode: RunMode::Execute,
                     session_id: "s-plan-failed".into(),
-                    turn_id: 1,
                     input: "先记住这句".into(),
                     model_params: AgentModelParamsDto {
                         provider_id: "deepseek".into(),
@@ -3412,12 +3681,11 @@ mod tests {
             .mount(&server)
             .await;
 
-        hub.start_with_mode(
+        hub.start_with_mode_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s-plan-failed".into(),
-                turn_id: 1,
                 input: "再试".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3468,13 +3736,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
-        hub.start(
+        let hub = Arc::new(AgentHub::new());
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 1,
                 input: "在吗".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3493,12 +3760,11 @@ mod tests {
         .await
         .unwrap_err();
 
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 1,
                 input: "继续".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3549,16 +3815,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
         let err = hub
-            .start(
+            .start_and_wait(
                 &Client::new(),
                 AgentStartRequestDto {
                     mode: RunMode::Execute,
                     session_id: "s1".into(),
-                    turn_id: 1,
                     input: "写长文".into(),
                     model_params: AgentModelParamsDto {
                         provider_id: "deepseek".into(),
@@ -3584,12 +3849,11 @@ mod tests {
             AgentEventDto::Error { message, .. } if message.contains("长度上限")
         )));
 
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 1,
                 input: "接着写".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3640,14 +3904,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let err = hub
-            .start(
+            .start_and_wait(
                 &Client::new(),
                 AgentStartRequestDto {
                     mode: RunMode::Execute,
                     session_id: "s1".into(),
-                    turn_id: 1,
                     input: "在吗".into(),
                     model_params: AgentModelParamsDto {
                         provider_id: "deepseek".into(),
@@ -3667,12 +3930,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, AppError::Config(ref msg) if msg.contains("failed to generate")));
 
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 1,
                 input: "继续".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3720,12 +3982,11 @@ mod tests {
         let start_hub = hub.clone();
         let start = tokio::spawn(async move {
             start_hub
-                .start(
+                .start_and_wait(
                     &Client::new(),
                     AgentStartRequestDto {
                         mode: RunMode::Execute,
                         session_id: "s1".into(),
-                        turn_id: 1,
                         input: "在吗".into(),
                         model_params: AgentModelParamsDto {
                             provider_id: "deepseek".into(),
@@ -3746,7 +4007,21 @@ mod tests {
                 .await
         });
 
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, AgentEventDto::TurnStarted { turn_id: 1, .. }))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("应先登记本轮");
         hub.cancel("s1", 1).await.unwrap();
         start.await.unwrap().unwrap();
 
@@ -3769,16 +4044,16 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
+        // 轮次由后端分配；尚未开始的取消会被忽略，前端在命令返回后再取消新轮次
         hub.cancel("s1", 1).await.unwrap();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 1,
                 input: "在吗".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3802,10 +4077,10 @@ mod tests {
         {
             let got = events.lock().unwrap();
             assert!(got.iter().any(
-                |event| matches!(event, AgentEventDto::TurnFinished { cancelled, .. } if *cancelled)
+                |event| matches!(event, AgentEventDto::TurnFinished { cancelled, .. } if !*cancelled)
             ));
         }
-        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -3821,13 +4096,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
-        hub.start(
+        let hub = Arc::new(AgentHub::new());
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 1,
                 input: "先问".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3850,12 +4124,11 @@ mod tests {
 
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "s1".into(),
-                turn_id: 2,
                 input: "再问".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "deepseek".into(),
@@ -3905,8 +4178,8 @@ mod tests {
     }
 
     impl AgentHub {
-        async fn start_with_mode(
-            &self,
+        async fn start_with_mode_and_wait(
+            self: &Arc<Self>,
             http: &Client,
             mut request: AgentStartRequestDto,
             mode: RunMode,
@@ -3915,15 +4188,15 @@ mod tests {
             emit: Arc<dyn Fn(AgentEventDto) + Send + Sync>,
         ) -> AppResult<()> {
             request.mode = mode;
-            self.start(http, request, api_key, workspaces, emit).await
+            self.start_and_wait(http, request, api_key, workspaces, emit)
+                .await
         }
     }
 
-    fn start_request(session: &str, turn: u32, input: &str, base: &str) -> AgentStartRequestDto {
+    fn start_request(session: &str, _turn: u32, input: &str, base: &str) -> AgentStartRequestDto {
         AgentStartRequestDto {
             mode: RunMode::Execute,
             session_id: session.into(),
-            turn_id: turn,
             input: input.into(),
             model_params: AgentModelParamsDto {
                 provider_id: "deepseek".into(),
@@ -3959,7 +4232,6 @@ mod tests {
                 max_output_tokens: None,
             },
             workspace_id: test_workspace_id(),
-            expect_running: true,
         }
     }
 
@@ -4011,10 +4283,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let mut first = start_request("workspace-change", 1, "当前在哪个目录", &server.uri());
         first.workspace_id = default_id;
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             first,
             Some("sk-test"),
@@ -4026,7 +4298,7 @@ mod tests {
 
         let mut second = start_request("workspace-change", 2, "当前在哪个目录", &server.uri());
         second.workspace_id = project.id.clone();
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             second,
             Some("sk-test"),
@@ -4042,7 +4314,7 @@ mod tests {
             .unwrap();
         let mut third = start_request("workspace-change", 3, "当前在哪个目录", &server.uri());
         third.workspace_id = project.id.clone();
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             third,
             Some("sk-test"),
@@ -4054,7 +4326,7 @@ mod tests {
 
         let mut fourth = start_request("workspace-change", 4, "还在哪个目录", &server.uri());
         fourth.workspace_id = project.id.clone();
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             fourth,
             Some("sk-test"),
@@ -4151,10 +4423,10 @@ mod tests {
         .await;
         mount_once(&server, sse_hello(), 0).await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             start_request("tools", 1, "看看 note", &server.uri()),
             Some("sk-test"),
@@ -4240,10 +4512,10 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             start_request("limit", 1, "一直查", &server.uri()),
             Some("sk-test"),
@@ -4296,7 +4568,7 @@ mod tests {
         let uri = server.uri();
         let start = tokio::spawn(async move {
             start_hub
-                .start(
+                .start_and_wait(
                     &Client::new(),
                     start_request("steer", 1, "问", &uri),
                     Some("sk-test"),
@@ -4316,7 +4588,7 @@ mod tests {
         .await
         .unwrap();
         let outcome = hub
-            .steer(
+            .steer_and_wait(
                 &Client::new(),
                 steer_request("steer", "st1", 1, "补充一句", &server.uri()),
                 Some("sk-test"),
@@ -4356,8 +4628,8 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let hub = AgentHub::new();
-        hub.start(
+        let hub = Arc::new(AgentHub::new());
+        hub.start_and_wait(
             &Client::new(),
             start_request("after", 1, "问", &server.uri()),
             Some("sk-test"),
@@ -4369,10 +4641,9 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
         let outcome = hub
-            .steer(
+            .steer_and_wait(
                 &Client::new(),
                 AgentSteerRequestDto {
-                    expect_running: false,
                     ..steer_request("after", "st2", 2, "结束后再问", &server.uri())
                 },
                 Some("sk-test"),
@@ -4397,7 +4668,7 @@ mod tests {
         mount_once(&server, sse_hello(), 800).await;
 
         let hub = Arc::new(AgentHub::new());
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             start_request("steer-cancel", 1, "先问", &server.uri()),
             Some("sk-test"),
@@ -4413,7 +4684,7 @@ mod tests {
         let uri = server.uri();
         let steer = tokio::spawn(async move {
             steer_hub
-                .steer(
+                .steer_and_wait(
                     &Client::new(),
                     steer_request("steer-cancel", "st-new", 1, "结束后再问", &uri),
                     Some("sk-test"),
@@ -4469,7 +4740,7 @@ mod tests {
         let uri = server.uri();
         let start = tokio::spawn(async move {
             start_hub
-                .start(
+                .start_and_wait(
                     &Client::new(),
                     start_request("cancel-steer", 1, "问", &uri),
                     Some("sk-test"),
@@ -4488,7 +4759,7 @@ mod tests {
         })
         .await
         .unwrap();
-        hub.steer(
+        hub.steer_and_wait(
             &Client::new(),
             steer_request("cancel-steer", "st3", 1, "不要带入", &server.uri()),
             Some("sk-test"),
@@ -4500,7 +4771,7 @@ mod tests {
         hub.cancel("cancel-steer", 1).await.unwrap();
         start.await.unwrap().unwrap();
 
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             start_request("cancel-steer", 2, "下一轮", &server.uri()),
             Some("sk-test"),
@@ -4534,7 +4805,7 @@ mod tests {
         let uri = server.uri();
         let start = tokio::spawn(async move {
             start_hub
-                .start(
+                .start_and_wait(
                     &Client::new(),
                     start_request("late-steer", 1, "问", &uri),
                     Some("sk-test"),
@@ -4557,7 +4828,7 @@ mod tests {
         start.await.unwrap().unwrap();
 
         let outcome = hub
-            .steer(
+            .steer_and_wait(
                 &Client::new(),
                 steer_request("late-steer", "st-late", 1, "取消后才到", &server.uri()),
                 Some("sk-test"),
@@ -4569,7 +4840,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(outcome, AgentSteerOutcome::Queued);
+        assert_eq!(outcome, AgentSteerOutcome::Discarded);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
         assert!(events.lock().unwrap().iter().any(|event| matches!(
             event,
@@ -4589,7 +4860,7 @@ mod tests {
         let uri = server.uri();
         let start = tokio::spawn(async move {
             start_hub
-                .start(
+                .start_and_wait(
                     &Client::new(),
                     start_request("next-turn-steer", 1, "问", &uri),
                     Some("sk-test"),
@@ -4616,7 +4887,7 @@ mod tests {
         let uri = server.uri();
         let second = tokio::spawn(async move {
             second_hub
-                .start(
+                .start_and_wait(
                     &Client::new(),
                     start_request("next-turn-steer", 2, "下一轮", &uri),
                     Some("sk-test"),
@@ -4637,7 +4908,7 @@ mod tests {
         .unwrap();
 
         let outcome = hub
-            .steer(
+            .steer_and_wait(
                 &Client::new(),
                 steer_request("next-turn-steer", "st-next", 1, "不要带入", &server.uri()),
                 Some("sk-test"),
@@ -4649,7 +4920,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(outcome, AgentSteerOutcome::Queued);
+        assert_eq!(outcome, AgentSteerOutcome::Discarded);
         second.await.unwrap().unwrap();
 
         let requests = server.received_requests().await.unwrap();
@@ -4676,8 +4947,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
-        hub.start(
+        let hub = Arc::new(AgentHub::new());
+        hub.start_and_wait(
             &Client::new(),
             start_request("stale-steer", 1, "第一问", &server.uri()),
             Some("sk-test"),
@@ -4686,7 +4957,7 @@ mod tests {
         )
         .await
         .unwrap();
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             start_request("stale-steer", 2, "第二问", &server.uri()),
             Some("sk-test"),
@@ -4699,7 +4970,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
         let outcome = hub
-            .steer(
+            .steer_and_wait(
                 &Client::new(),
                 steer_request("stale-steer", "st-stale", 1, "不要带入", &server.uri()),
                 Some("sk-test"),
@@ -4708,14 +4979,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(outcome, AgentSteerOutcome::Queued);
+        assert_eq!(outcome, AgentSteerOutcome::Discarded);
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
         assert!(events.lock().unwrap().iter().any(|event| matches!(
             event,
             AgentEventDto::SteerDiscarded { steer_ids, .. } if steer_ids.contains(&"st-stale".to_string())
         )));
 
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             start_request("stale-steer", 3, "第三问", &server.uri()),
             Some("sk-test"),
@@ -4739,7 +5010,7 @@ mod tests {
         mount_once(&server, sse_hello(), 800).await;
 
         let hub = Arc::new(AgentHub::new());
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             start_request("stale-wait", 1, "第一问", &server.uri()),
             Some("sk-test"),
@@ -4753,7 +5024,7 @@ mod tests {
         let uri = server.uri();
         let second = tokio::spawn(async move {
             start_hub
-                .start(
+                .start_and_wait(
                     &Client::new(),
                     start_request("stale-wait", 2, "第二问", &uri),
                     Some("sk-test"),
@@ -4776,7 +5047,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let outcome = tokio::time::timeout(
             std::time::Duration::from_millis(300),
-            hub.steer(
+            hub.steer_and_wait(
                 &Client::new(),
                 steer_request("stale-wait", "st-wait", 1, "不要带入", &server.uri()),
                 Some("sk-test"),
@@ -4790,7 +5061,7 @@ mod tests {
         .await
         .expect("过期插话应立即丢弃，不能等新轮结束")
         .unwrap();
-        assert_eq!(outcome, AgentSteerOutcome::Queued);
+        assert_eq!(outcome, AgentSteerOutcome::Discarded);
         assert!(events.lock().unwrap().iter().any(|event| matches!(
             event,
             AgentEventDto::SteerDiscarded { steer_ids, .. } if steer_ids.contains(&"st-wait".to_string())
@@ -4800,7 +5071,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steer_before_start_registers_is_injected() {
+    async fn idle_steer_starts_a_new_turn() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -4812,29 +5083,27 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_clone = events.clone();
         let outcome = hub
-            .steer(
+            .steer_and_wait(
                 &Client::new(),
-                steer_request("before-start", "st-early", 1, "先补充", &server.uri()),
+                steer_request("before-start", "st-early", 0, "先补充", &server.uri()),
                 Some("sk-test"),
                 test_workspaces(),
-                Arc::new(|_| {}),
+                Arc::new(move |event| events_clone.lock().unwrap().push(event)),
             )
             .await
             .unwrap();
-        assert_eq!(outcome, AgentSteerOutcome::Queued);
-
-        hub.start(
-            &Client::new(),
-            start_request("before-start", 1, "问", &server.uri()),
-            Some("sk-test"),
-            test_workspaces(),
-            Arc::new(|_| {}),
-        )
-        .await
-        .unwrap();
-
+        assert_eq!(outcome, AgentSteerOutcome::Started);
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            AgentEventDto::TurnStarted {
+                steer_id: Some(id),
+                ..
+            } if id == "st-early"
+        )));
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
         assert!(request_body(&requests[0]).contains("先补充"));
@@ -4842,10 +5111,10 @@ mod tests {
 
     #[tokio::test]
     async fn late_steer_after_failed_start_before_register_is_discarded() {
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let mut request = start_request("fail-before", 1, "问", "http://127.0.0.1:1");
         request.workspace_id = "missing".into();
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             request,
             Some("sk-test"),
@@ -4855,43 +5124,38 @@ mod tests {
         .await
         .unwrap_err();
 
-        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let events_clone = events.clone();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
         let outcome = hub
-            .steer(
+            .steer_and_wait(
                 &Client::new(),
-                steer_request(
-                    "fail-before",
-                    "st-late",
-                    1,
-                    "迟到补充",
-                    "http://127.0.0.1:1",
-                ),
+                steer_request("fail-before", "st-late", 1, "迟到补充", &server.uri()),
                 Some("sk-test"),
                 test_workspaces(),
-                Arc::new(move |event| events_clone.lock().unwrap().push(event)),
+                Arc::new(|_| {}),
             )
             .await
             .unwrap();
-        assert_eq!(outcome, AgentSteerOutcome::Queued);
-        assert!(events.lock().unwrap().iter().any(|event| matches!(
-            event,
-            AgentEventDto::SteerDiscarded { steer_ids, .. } if steer_ids.contains(&"st-late".to_string())
-        )));
-        let sessions = hub.sessions.lock().await;
-        assert!(main_slot(&sessions, "fail-before")
-            .is_some_and(|agent| agent.pending_steers.is_empty()));
+        assert_eq!(outcome, AgentSteerOutcome::Started);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn late_steer_after_failed_start_after_register_is_discarded() {
-        let hub = AgentHub::new();
-        hub.start(
+        let hub = Arc::new(AgentHub::new());
+        hub.start_and_wait(
             &Client::new(),
             AgentStartRequestDto {
                 mode: RunMode::Execute,
                 session_id: "fail-after".into(),
-                turn_id: 1,
                 input: "问".into(),
                 model_params: AgentModelParamsDto {
                     provider_id: "unknown".into(),
@@ -4924,7 +5188,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
         let outcome = hub
-            .steer(
+            .steer_and_wait(
                 &Client::new(),
                 steer_request("fail-after", "st-late", 1, "迟到补充", &server.uri()),
                 Some("sk-test"),
@@ -4933,20 +5197,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(outcome, AgentSteerOutcome::Queued);
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(events.lock().unwrap().iter().any(|event| matches!(
-            event,
-            AgentEventDto::SteerDiscarded { steer_ids, .. } if steer_ids.contains(&"st-late".to_string())
-        )));
+        assert_eq!(outcome, AgentSteerOutcome::Started);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
         let sessions = hub.sessions.lock().await;
         assert_eq!(main_slot(&sessions, "fail-after").unwrap().last_turn, 1);
-        assert_eq!(
-            main_slot(&sessions, "fail-after")
-                .unwrap()
-                .failed_start_turn,
-            1
-        );
     }
 
     #[tokio::test]
@@ -4964,8 +5218,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let hub = AgentHub::new();
-        hub.start(
+        let hub = Arc::new(AgentHub::new());
+        hub.start_and_wait(
             &Client::new(),
             start_request("fail-loop", 1, "问", &server.uri()),
             Some("sk-test"),
@@ -4978,7 +5232,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let events_clone = events.clone();
         let outcome = hub
-            .steer(
+            .steer_and_wait(
                 &Client::new(),
                 steer_request("fail-loop", "st-late", 1, "迟到补充", &server.uri()),
                 Some("sk-test"),
@@ -4987,7 +5241,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(outcome, AgentSteerOutcome::Queued);
+        assert_eq!(outcome, AgentSteerOutcome::Discarded);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
         assert!(events.lock().unwrap().iter().any(|event| matches!(
             event,
@@ -4996,18 +5250,18 @@ mod tests {
         let sessions = hub.sessions.lock().await;
         assert_eq!(main_slot(&sessions, "fail-loop").unwrap().last_turn, 1);
         assert_eq!(
-            main_slot(&sessions, "fail-loop").unwrap().failed_start_turn,
+            main_slot(&sessions, "fail-loop").unwrap().last_failed_turn,
             1
         );
     }
 
     #[tokio::test]
     async fn unavailable_or_unknown_workspace_rejects_start() {
-        let hub = AgentHub::new();
+        let hub = Arc::new(AgentHub::new());
         let mut request = start_request("ws", 1, "先问一句", "http://127.0.0.1:1");
         request.workspace_id = "missing".into();
         let err = hub
-            .start(
+            .start_and_wait(
                 &Client::new(),
                 request,
                 Some("sk-test"),
@@ -5029,7 +5283,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             start_request("ws", 2, "再试", &server.uri()),
             Some("sk-test"),
@@ -5046,89 +5300,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_start_closes_steer_queue_before_releasing_slot() {
+    async fn failed_prepare_releases_running_slot_without_starting() {
         let hub = Arc::new(AgentHub::new());
-        let queue = {
-            let mut sessions = hub.sessions.lock().await;
-            ensure_main_slot(&mut sessions, "fail-order").steer.clone()
-        };
-
-        // 先卡住队列，等启动停在 open；再让接手任务排进等待队列，打开后由它握住，失败收尾便停在关队列
-        let gate = queue.clone().lock_owned().await;
-        let start_hub = hub.clone();
-        let start = tokio::spawn(async move {
-            start_hub
-                .start(
-                    &Client::new(),
-                    AgentStartRequestDto {
-                        mode: RunMode::Execute,
-                        session_id: "fail-order".into(),
-                        turn_id: 1,
-                        input: "hi".into(),
-                        model_params: AgentModelParamsDto {
-                            provider_id: "unknown".into(),
-                            model: "deepseek-flash".into(),
-                            base_url: None,
-                            reasoning_enabled: false,
-                            reasoning_effort: None,
-                            max_output_tokens: None,
-                        },
-                        workspace_id: test_workspace_id(),
-                    },
-                    Some("sk-test"),
-                    test_workspaces(),
-                    Arc::new(|_| {}),
-                )
-                .await
-        });
-
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if hub.sessions.try_lock().is_err() {
-                    break;
-                }
-                if start.is_finished() {
-                    panic!("启动未在插话队列上等待");
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("启动应在登记时等待插话队列");
-
-        let grab_queue = queue.clone();
-        let grab = tokio::spawn(async move {
-            loop {
-                let guard = grab_queue.clone().lock_owned().await;
-                if guard.is_accepting() {
-                    return guard;
-                }
-            }
-        });
-        tokio::task::yield_now().await;
-        drop(gate);
-
-        let held = tokio::time::timeout(std::time::Duration::from_secs(2), grab)
+        hub.subscribe("fail-order", Arc::new(|_| true))
             .await
-            .expect("应在队列打开后重新握住")
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if hub.sessions.try_lock().is_err() && !start.is_finished() {
-                    break;
-                }
-                if start.is_finished() {
-                    panic!("失败收尾未在会话锁上等待队列");
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("失败收尾应先持有会话锁再等待插话队列");
-        drop(held);
-        assert!(start.await.unwrap().is_err());
+        let err = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    mode: RunMode::Execute,
+                    session_id: "fail-order".into(),
+                    input: "hi".into(),
+                    model_params: AgentModelParamsDto {
+                        provider_id: "unknown".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: None,
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
+                    workspace_id: test_workspace_id(),
+                },
+                Some("sk-test"),
+                test_workspaces(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("暂不支持供应商"));
         let sessions = hub.sessions.lock().await;
-        assert!(main_slot(&sessions, "fail-order").is_some_and(|agent| agent.cancel.is_none()));
+        let agent = main_slot(&sessions, "fail-order").unwrap();
+        assert!(agent.cancel.is_none());
+        assert!(!agent.starting);
+        assert_eq!(agent.last_turn, 0);
     }
 
     #[tokio::test]
@@ -5142,7 +5346,7 @@ mod tests {
         let uri = server.uri();
         let start = tokio::spawn(async move {
             start_hub
-                .start(
+                .start_and_wait(
                     &Client::new(),
                     start_request("deadlock", 1, "问", &uri),
                     Some("sk-test"),
@@ -5171,7 +5375,7 @@ mod tests {
         let steer_uri = server.uri();
         let steer = tokio::spawn(async move {
             steer_hub
-                .steer(
+                .steer_and_wait(
                     &Client::new(),
                     steer_request("deadlock", "st-lock", 1, "补充", &steer_uri),
                     Some("sk-test"),
@@ -5222,7 +5426,7 @@ mod tests {
         let uri = server.uri();
         let start = tokio::spawn(async move {
             start_hub
-                .start(
+                .start_and_wait(
                     &Client::new(),
                     start_request("finish-slot", 1, "第一问", &uri),
                     Some("sk-test"),
@@ -5239,7 +5443,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), finished.notified())
             .await
             .expect("应收到本轮结束事件");
-        hub.start(
+        hub.start_and_wait(
             &Client::new(),
             start_request("finish-slot", 2, "第二问", &server.uri()),
             Some("sk-test"),
@@ -5275,7 +5479,7 @@ mod tests {
         let uri = server.uri();
         let start = tokio::spawn(async move {
             start_hub
-                .start(
+                .start_and_wait(
                     &Client::new(),
                     start_request("approve-steer", 1, "看一下路径", &uri),
                     Some("sk-test"),
@@ -5302,7 +5506,7 @@ mod tests {
         for (id, text) in [("st1", "先停一下，等我决定"), ("st2", "先停一下，等我决定")]
         {
             let outcome = hub
-                .steer(
+                .steer_and_wait(
                     &Client::new(),
                     steer_request("approve-steer", id, 1, text, &server.uri()),
                     Some("sk-test"),
@@ -5332,5 +5536,434 @@ mod tests {
             event,
             AgentEventDto::TextDelta { text, .. } if text == "已停下，等你决定。"
         )));
+    }
+
+    #[tokio::test]
+    async fn rejects_start_before_subscribe() {
+        let hub = Arc::new(AgentHub::new());
+        let err = hub
+            .start(
+                &Client::new(),
+                start_request("no-sub", 1, "问", "http://127.0.0.1:1"),
+                Some("sk-test"),
+                test_workspaces(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("请先订阅会话事件"));
+    }
+
+    #[tokio::test]
+    async fn resubscribe_replaces_previous_listener() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let hub = Arc::new(AgentHub::new());
+        let first = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let second = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_clone = first.clone();
+        hub.subscribe(
+            "resub",
+            Arc::new(move |event| {
+                first_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        let second_clone = second.clone();
+        hub.subscribe(
+            "resub",
+            Arc::new(move |event| {
+                second_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        let accepted = hub
+            .start(
+                &Client::new(),
+                start_request("resub", 1, "问", &server.uri()),
+                Some("sk-test"),
+                test_workspaces(),
+            )
+            .await
+            .unwrap();
+        wait_turn_finished(&second, accepted.turn_id).await;
+        assert!(first.lock().unwrap().is_empty());
+        assert!(second
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, AgentEventDto::TurnFinished { .. })));
+    }
+
+    #[tokio::test]
+    async fn send_failure_cancels_the_turn() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let hub = Arc::new(AgentHub::new());
+        hub.subscribe("send-fail", Arc::new(|_| false))
+            .await
+            .unwrap();
+        let accepted = hub
+            .start(
+                &Client::new(),
+                start_request("send-fail", 1, "问", &server.uri()),
+                Some("sk-test"),
+                test_workspaces(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let sessions = hub.sessions.lock().await;
+                if main_slot(&sessions, "send-fail")
+                    .is_some_and(|agent| agent.active_turn.is_none())
+                {
+                    break;
+                }
+                drop(sessions);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("发送失败后本轮应结束");
+        assert_eq!(accepted.turn_id, 1);
+    }
+
+    #[tokio::test]
+    async fn stale_finish_does_not_clear_next_turn_cancel() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(800))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let hub = Arc::new(AgentHub::new());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fail_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let events_clone = events.clone();
+        let fail_clone = fail_send.clone();
+        hub.subscribe(
+            "stale-finish",
+            Arc::new(move |event| {
+                events_clone.lock().unwrap().push(event);
+                !fail_clone.load(std::sync::atomic::Ordering::SeqCst)
+            }),
+        )
+        .await
+        .unwrap();
+
+        let first = hub
+            .start(
+                &Client::new(),
+                start_request("stale-finish", 1, "问", &server.uri()),
+                Some("sk-test"),
+                test_workspaces(),
+            )
+            .await
+            .unwrap();
+        wait_turn_finished(&events, first.turn_id).await;
+
+        let second = hub
+            .start(
+                &Client::new(),
+                start_request("stale-finish", 2, "再问", &server.uri()),
+                Some("sk-test"),
+                test_workspaces(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let sessions = hub.sessions.lock().await;
+                if main_slot(&sessions, "stale-finish")
+                    .is_some_and(|agent| agent.active_turn == Some(second.turn_id))
+                {
+                    break;
+                }
+                drop(sessions);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("第二轮应已登记");
+
+        let (steer, interaction, outside) = {
+            let sessions = hub.sessions.lock().await;
+            let agent = main_slot(&sessions, "stale-finish").expect("会话应存在");
+            (
+                agent.steer.clone(),
+                agent.interaction.clone(),
+                agent
+                    .outside
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(OutsideAccess::new())),
+            )
+        };
+        let emit = hub.session_emit("stale-finish").await.unwrap();
+        let sink = EventSink::main("stale-finish", emit_fn(&emit)).with_turn(first.turn_id);
+        hub.finish_turn(FinishTurn {
+            session_id: "stale-finish",
+            turn_id: first.turn_id,
+            steer: &steer,
+            events: &sink,
+            interaction: &interaction,
+            outside: &outside,
+            plan_update: None,
+            result: Ok(runner::RunOutcome {
+                items: Vec::new(),
+                cancelled: false,
+                hit_max_turns: false,
+            }),
+        })
+        .await;
+
+        {
+            let subscriptions = hub.subscriptions.lock().await;
+            let slot = subscriptions
+                .get("stale-finish")
+                .expect("订阅应存在")
+                .active_cancel
+                .lock()
+                .expect("取消锁 poisoned");
+            assert_eq!(
+                slot.as_ref().map(|(turn_id, _)| *turn_id),
+                Some(second.turn_id)
+            );
+        }
+
+        fail_send.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let sessions = hub.sessions.lock().await;
+                if main_slot(&sessions, "stale-finish").is_some_and(|agent| {
+                    agent.active_turn.is_none() && agent.last_cancelled_turn == second.turn_id
+                }) {
+                    break;
+                }
+                drop(sessions);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("旧轮收尾后，第二轮发送失败仍应能取消");
+    }
+
+    #[tokio::test]
+    async fn turn_events_keep_start_content_and_finish_order() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let hub = Arc::new(AgentHub::new());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_clone = events.clone();
+        hub.subscribe(
+            "order",
+            Arc::new(move |event| {
+                events_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        let first = hub
+            .start(
+                &Client::new(),
+                start_request("order", 1, "第一问", &server.uri()),
+                Some("sk-test"),
+                test_workspaces(),
+            )
+            .await
+            .unwrap();
+        wait_turn_finished(&events, first.turn_id).await;
+        let second = hub
+            .start(
+                &Client::new(),
+                start_request("order", 2, "第二问", &server.uri()),
+                Some("sk-test"),
+                test_workspaces(),
+            )
+            .await
+            .unwrap();
+        wait_turn_finished(&events, second.turn_id).await;
+        let got = events.lock().unwrap();
+        let started: Vec<_> = got
+            .iter()
+            .filter_map(|event| match event {
+                AgentEventDto::TurnStarted { turn_id, .. } => Some(*turn_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, vec![1, 2]);
+        let first_finish = got
+            .iter()
+            .position(|event| matches!(event, AgentEventDto::TurnFinished { turn_id: 1, .. }))
+            .unwrap();
+        let second_start = got
+            .iter()
+            .position(|event| matches!(event, AgentEventDto::TurnStarted { turn_id: 2, .. }))
+            .unwrap();
+        assert!(first_finish < second_start);
+        let text = got
+            .iter()
+            .position(|event| matches!(event, AgentEventDto::TextDelta { turn_id: 1, .. }))
+            .unwrap();
+        let first_start = got
+            .iter()
+            .position(|event| matches!(event, AgentEventDto::TurnStarted { turn_id: 1, .. }))
+            .unwrap();
+        assert!(first_start < text && text < first_finish);
+    }
+
+    #[tokio::test]
+    async fn steer_queued_arrives_before_injected() {
+        let server = MockServer::start().await;
+        mount_once(
+            &server,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"先答\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into(),
+            400,
+        )
+        .await;
+        mount_once(&server, sse_hello(), 0).await;
+        let hub = Arc::new(AgentHub::new());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_clone = events.clone();
+        let start_hub = hub.clone();
+        let uri = server.uri();
+        let start = tokio::spawn(async move {
+            start_hub
+                .start_and_wait(
+                    &Client::new(),
+                    start_request("steer-order", 1, "问", &uri),
+                    Some("sk-test"),
+                    test_workspaces(),
+                    Arc::new(move |event| events_clone.lock().unwrap().push(event)),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if !server.received_requests().await.unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        hub.steer_and_wait(
+            &Client::new(),
+            steer_request("steer-order", "st-order", 1, "补充", &server.uri()),
+            Some("sk-test"),
+            test_workspaces(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        start.await.unwrap().unwrap();
+        let got = events.lock().unwrap();
+        let queued = got
+            .iter()
+            .position(|event| matches!(event, AgentEventDto::SteerQueued { steer_id, .. } if steer_id == "st-order"))
+            .unwrap();
+        let injected = got
+            .iter()
+            .position(|event| matches!(event, AgentEventDto::SteerInjected { steer_ids, .. } if steer_ids.iter().any(|id| id == "st-order")))
+            .unwrap();
+        assert!(queued < injected);
+    }
+
+    #[tokio::test]
+    async fn crashed_turn_emits_error_and_finish() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(800))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let hub = Arc::new(AgentHub::new());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_clone = events.clone();
+        hub.subscribe(
+            "crash",
+            Arc::new(move |event| {
+                events_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        let accepted = hub
+            .start(
+                &Client::new(),
+                start_request("crash", 1, "问", &server.uri()),
+                Some("sk-test"),
+                test_workspaces(),
+            )
+            .await
+            .unwrap();
+        hub.finish_crashed("crash", accepted.turn_id).await;
+        let (error_at, finish_at) = {
+            let got = events.lock().unwrap();
+            let error_at = got
+                .iter()
+                .position(|event| matches!(event, AgentEventDto::Error { .. }))
+                .unwrap();
+            let finish_at = got
+                .iter()
+                .position(|event| matches!(event, AgentEventDto::TurnFinished { turn_id: 1, .. }))
+                .unwrap();
+            (error_at, finish_at)
+        };
+        assert!(error_at < finish_at);
+        let sessions = hub.sessions.lock().await;
+        assert!(main_slot(&sessions, "crash").is_some_and(|agent| agent.active_turn.is_none()));
     }
 }

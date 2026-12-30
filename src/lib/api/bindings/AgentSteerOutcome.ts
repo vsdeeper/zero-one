@@ -3,4 +3,4 @@
 /**
  * 插话的处理结果
  */
-export type AgentSteerOutcome = "queued" | "started";
+export type AgentSteerOutcome = "queued" | "started" | "discarded";
