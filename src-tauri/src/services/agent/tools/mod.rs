@@ -749,6 +749,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grep_reads_approved_outside_directory_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("note.txt"), "outside needle\n").unwrap();
+        let ctx = context(dir.path());
+        ctx.outside.record_read_grant(
+            &ctx.workspace_id,
+            outside.path(),
+            crate::dto::agent::ApprovalScope::Directory,
+        );
+        let tools = ToolRegistry::readonly().all();
+        let directory = tools
+            .execute(
+                &ctx,
+                "grep",
+                &serde_json::json!({
+                    "pattern": "outside needle",
+                    "path": outside.path().to_string_lossy(),
+                })
+                .to_string(),
+            )
+            .await;
+        assert!(!directory.is_error, "{}", directory.output);
+        assert!(directory.output.contains("outside needle"));
+
+        let file = outside.path().join("solo.txt");
+        std::fs::write(&file, "solo needle\n").unwrap();
+        ctx.outside.record_read_grant(
+            &ctx.workspace_id,
+            &file,
+            crate::dto::agent::ApprovalScope::File,
+        );
+        let single = tools
+            .execute(
+                &ctx,
+                "grep",
+                &serde_json::json!({
+                    "pattern": "solo needle",
+                    "path": file.to_string_lossy(),
+                })
+                .to_string(),
+            )
+            .await;
+        assert!(!single.is_error, "{}", single.output);
+        assert!(single.output.contains("solo needle"));
+    }
+
+    #[tokio::test]
+    async fn grep_skips_symlink_escaping_approved_outside_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let leaked = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "kept needle\n").unwrap();
+        std::fs::write(leaked.path().join("secret.txt"), "leaked needle\n").unwrap();
+        let link = outside.path().join("alias.txt");
+        if !link_file(&leaked.path().join("secret.txt"), &link) {
+            return;
+        }
+        let ctx = context(dir.path());
+        ctx.outside.record_read_grant(
+            &ctx.workspace_id,
+            outside.path(),
+            crate::dto::agent::ApprovalScope::Directory,
+        );
+        let output = ToolRegistry::readonly()
+            .all()
+            .execute(
+                &ctx,
+                "grep",
+                &serde_json::json!({
+                    "pattern": "needle",
+                    "path": outside.path().to_string_lossy(),
+                })
+                .to_string(),
+            )
+            .await;
+        assert!(!output.is_error, "{}", output.output);
+        assert!(output.output.contains("kept needle"));
+        assert!(!output.output.contains("leaked needle"));
+    }
+
+    #[tokio::test]
+    async fn grep_skips_workspace_file_symlink_pointing_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "kept needle\n").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "leaked needle\n").unwrap();
+        let link = dir.path().join("alias.txt");
+        if !link_file(&outside.path().join("secret.txt"), &link) {
+            return;
+        }
+        let output = ToolRegistry::readonly()
+            .all()
+            .execute(&context(dir.path()), "grep", r#"{"pattern":"needle"}"#)
+            .await;
+        assert!(!output.is_error, "{}", output.output);
+        assert!(output.output.contains("kept needle"));
+        assert!(!output.output.contains("leaked needle"));
+    }
+
+    #[tokio::test]
     async fn symlink_escape_is_rejected_and_directory_cycle_terminates() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();

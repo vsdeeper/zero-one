@@ -130,6 +130,7 @@ impl Tool for GrepTool {
             search(
                 &ctx,
                 &path,
+                target,
                 &matcher,
                 glob_matcher.as_ref(),
                 glob.as_deref(),
@@ -224,12 +225,19 @@ fn is_searchable_file(entry: &ignore::DirEntry) -> bool {
 fn search(
     ctx: &ToolContext,
     path: &std::path::Path,
+    target: FileTarget,
     matcher: &grep_regex::RegexMatcher,
     glob: Option<&(GlobMatcher, bool)>,
     glob_pattern: Option<&str>,
     pattern: &str,
 ) -> ToolOutput {
     let root = crate::services::workspace::normalize_for_compare(&ctx.workspace_root);
+    // 工作区内搜索以工作区为界；计划文件和已批准的区外搜索只允许本次解析到的路径
+    let allowed_root = if target == FileTarget::Workspace {
+        root.clone()
+    } else {
+        crate::services::workspace::normalize_for_compare(path)
+    };
     let paths = ctx.paths.clone();
     let mut lines = Vec::new();
     let mut searcher = SearcherBuilder::new()
@@ -298,10 +306,10 @@ fn search(
         if ctx.cancel.is_cancelled() {
             return cancelled_output();
         }
-        // 符号链接文件若指向工作区外，跳过
+        // 符号链接若把真实路径带出本次已授权范围，跳过以免读到未批准内容
         if let Ok(real) = std::fs::canonicalize(&file) {
             let real = crate::services::workspace::clean_path(&real);
-            if !crate::services::workspace::is_same_or_within(&real, &root) {
+            if !crate::services::workspace::is_same_or_within(&real, &allowed_root) {
                 continue;
             }
         }
