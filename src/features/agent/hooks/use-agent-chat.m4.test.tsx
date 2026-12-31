@@ -13,6 +13,10 @@ const {
   getAgentPlan,
   approveAgent,
   answerAgent,
+  openAgentWorkspace,
+  listAgentItems,
+  getAgentUsage,
+  updateAgentSession,
 } = vi.hoisted(() => ({
   startAgent: vi.fn(),
   subscribeAgent: vi.fn(),
@@ -22,6 +26,10 @@ const {
   getAgentPlan: vi.fn(),
   approveAgent: vi.fn(async () => undefined),
   answerAgent: vi.fn(async () => undefined),
+  openAgentWorkspace: vi.fn(),
+  listAgentItems: vi.fn(),
+  getAgentUsage: vi.fn(),
+  updateAgentSession: vi.fn(),
 }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -36,6 +44,10 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getAgentPlan,
     approveAgent,
     answerAgent,
+    openAgentWorkspace,
+    listAgentItems,
+    getAgentUsage,
+    updateAgentSession,
   };
 });
 
@@ -58,11 +70,9 @@ const flashModel = {
   ],
 };
 
-function renderChat() {
+async function renderChat() {
   const rendered = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
-  act(() => {
-    rendered.result.current.selectWorkspace('default');
-  });
+  await waitFor(() => expect(rendered.result.current.sessionReady).toBe(true));
   return rendered;
 }
 
@@ -81,6 +91,33 @@ describe('useAgentChat M4 交互', () => {
     approveAgent.mockResolvedValue(undefined);
     answerAgent.mockResolvedValue(undefined);
     steerAgent.mockResolvedValue({ outcome: 'queued', turnId: 1 });
+    openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
+      id: workspaceId === 'other' ? 's-other' : 's1',
+      workspaceId: workspaceId || 'default',
+      providerId: 'deepseek',
+      model: 'deepseek-flash',
+      mode: 'execute',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: null,
+      lastTurn: 0,
+      pendingApproval: null,
+      pendingQuestion: null,
+    }));
+    listAgentItems.mockResolvedValue({ items: [], hasMore: false });
+    getAgentUsage.mockResolvedValue({
+      inputTokens: null,
+      contextWindow: 128000,
+      occupancy: null,
+      totals: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheHitTokens: null,
+        cacheMissTokens: null,
+      },
+    });
+    updateAgentSession.mockResolvedValue({});
     await setProvidersSettings({ items: [{ id: 'deepseek', models: [flashModel] }] });
   });
 
@@ -132,7 +169,7 @@ describe('useAgentChat M4 交互', () => {
       };
       return { turnId: 1 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     let pending: Promise<boolean> | undefined;
     act(() => {
       pending = result.current.send('跑命令');
@@ -206,7 +243,7 @@ describe('useAgentChat M4 交互', () => {
       };
       return { turnId: 1 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     let pending: Promise<boolean> | undefined;
     act(() => {
       pending = result.current.send('提问');
@@ -298,7 +335,7 @@ describe('useAgentChat M4 交互', () => {
       emit(event);
       return { outcome: 'queued', turnId: 1 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     let pending: Promise<boolean> | undefined;
     act(() => {
       pending = result.current.send('先提问');
@@ -363,7 +400,7 @@ describe('useAgentChat M4 交互', () => {
           };
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     let pending: Promise<boolean> | undefined;
     act(() => {
       pending = result.current.send('列出区外目录');
@@ -470,7 +507,7 @@ describe('useAgentChat M4 交互', () => {
       });
       return { outcome: 'queued', turnId: 1 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     let pending: Promise<boolean> | undefined;
     act(() => {
       pending = result.current.send('看一下路径');

@@ -1,0 +1,10 @@
+.list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 var(--app-padding-xs) var(--app-padding-xs);
+}
+
+.header {
+  padding: var(--app-padding-xs) var(--app-padding-sm);
+}

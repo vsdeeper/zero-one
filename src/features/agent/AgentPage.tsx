@@ -6,18 +6,14 @@ import PlanCards from './components/PlanCards';
 import PlanTabs from './components/PlanTabs';
 import QuestionCard from './components/QuestionCard';
 import SenderArea from './components/SenderArea';
-import WorkspaceBar from './components/WorkspaceBar';
-import { useWorkspaces } from './hooks/use-workspaces';
 import type { AgentPageProps } from './types';
 import styles from './AgentPage.module.css';
 
-/** 聊天页：消息、工具调用、插话、工作区与模型选择 */
-export default function AgentPage({ chat }: AgentPageProps) {
+/** 聊天页：消息、工具调用、插话与模型选择 */
+export default function AgentPage({ chat, workspace, unavailable }: AgentPageProps) {
   const { message } = App.useApp();
-  const workspaces = useWorkspaces(chat.selectWorkspace);
-  const unavailable = workspaces.selected ? !workspaces.selected.available : true;
   const hasModels = chat.modelOptions.length > 0;
-  const inputDisabled = !hasModels || unavailable;
+  const inputDisabled = !hasModels || unavailable || !chat.sessionReady;
   const [hiddenPlanId, setHiddenPlanId] = useState<string>();
   const currentPlan = chat.plans.find(
     (plan) => plan.status === 'pending' || plan.status === 'running',
@@ -35,37 +31,26 @@ export default function AgentPage({ chat }: AgentPageProps) {
 
   return (
     <Flex vertical className={styles.page}>
-      <WorkspaceBar
-        workspaces={workspaces.workspaces}
-        selectedId={workspaces.selectedId}
-        disabled={chat.running}
-        onSelect={workspaces.choose}
-        onAdd={() => {
-          void workspaces.add();
-        }}
-        onRelocate={(id) => {
-          void workspaces.relocate(id);
-        }}
-        onRemove={(id) => {
-          void workspaces.remove(id);
-        }}
-        onRefresh={() => {
-          void workspaces.reload();
-        }}
+      <MessageArea
+        messages={chat.messages}
+        onSend={chat.send}
+        onApprove={chat.sessionReady ? chat.approve : async () => undefined}
+        hasMore={chat.hasMoreHistory}
+        onLoadMore={chat.loadMoreHistory}
       />
-      <MessageArea messages={chat.messages} onSend={chat.send} onApprove={chat.approve} />
       <PlanCards
         plan={planVisible && !questionOpen ? currentPlan : undefined}
         runningMode={chat.runningMode}
         executingPlanId={chat.executingPlanId}
-        running={chat.running}
+        running={chat.running || !chat.sessionReady}
         onExecute={(planId) => {
+          if (!chat.sessionReady) return;
           void chat.executePlan(planId);
         }}
         onOpen={(planId) => {
           void chat.loadPlan(planId).then((plan) => {
             if (!plan?.bodyAvailable || !plan.bodyPath) return;
-            return openPath(plan.bodyPath, workspaces.selected?.rootPath ?? '').catch((error) => {
+            return openPath(plan.bodyPath, workspace?.rootPath ?? '').catch((error) => {
               message.error(toErrorMessage(error));
             });
           });
@@ -79,13 +64,14 @@ export default function AgentPage({ chat }: AgentPageProps) {
           questions={chat.pendingQuestion.questions}
           drafts={chat.questionDrafts}
           onDraftChange={chat.updateQuestionDraft}
-          onSubmit={chat.submitQuestionAnswers}
+          onSubmit={chat.sessionReady ? chat.submitQuestionAnswers : async () => false}
         />
       )}
       <SenderArea
         running={chat.running}
         mode={chat.mode}
         inputDisabled={inputDisabled}
+        sessionReady={chat.sessionReady}
         unavailable={unavailable}
         hasModels={hasModels}
         cascaderOptions={chat.cascaderOptions}
@@ -94,6 +80,7 @@ export default function AgentPage({ chat }: AgentPageProps) {
         onModeChange={chat.setMode}
         onSend={chat.send}
         onCancel={chat.cancel}
+        usage={chat.usage}
       />
     </Flex>
   );

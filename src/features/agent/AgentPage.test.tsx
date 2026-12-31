@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { useEffect } from 'react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderWithProviders } from '@tests/render';
@@ -133,7 +134,41 @@ vi.mock('@ant-design/x-markdown', async (importOriginal) => {
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
-  return { ...actual, listWorkspaces, addWorkspace, openPath, startAgent, subscribeAgent };
+  return {
+    ...actual,
+    listWorkspaces,
+    addWorkspace,
+    openPath,
+    startAgent,
+    subscribeAgent,
+    openAgentWorkspace: async () => ({
+      id: 's1',
+      workspaceId: 'default',
+      providerId: 'deepseek',
+      model: 'deepseek-flash',
+      mode: 'execute',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: null,
+      lastTurn: 0,
+      pendingApproval: null,
+      pendingQuestion: null,
+    }),
+    listAgentItems: async () => ({ items: [], hasMore: false }),
+    getAgentUsage: async () => ({
+      inputTokens: null,
+      contextWindow: 128000,
+      occupancy: null,
+      totals: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheHitTokens: null,
+        cacheMissTokens: null,
+      },
+    }),
+    updateAgentSession: async () => ({}),
+  };
 });
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
@@ -181,6 +216,9 @@ class ImmediateResizeObserver {
 function createChat(overrides: Partial<AgentChatController> = {}): AgentChatController {
   return {
     messages: [],
+    usage: undefined,
+    hasMoreHistory: false,
+    loadMoreHistory: vi.fn(async () => undefined),
     running: false,
     runningMode: undefined,
     mode: 'execute',
@@ -219,7 +257,9 @@ function createChat(overrides: Partial<AgentChatController> = {}): AgentChatCont
     cascaderValue: ['deepseek::deepseek-flash', 'high'],
     setCascaderValue: vi.fn(),
     workspaceId: 'default',
+    sessionReady: true,
     selectWorkspace: vi.fn(),
+    openWorkspace: vi.fn(async () => 'default'),
     send: vi.fn(async () => true),
     executePlan: vi.fn(async () => true),
     loadPlan: vi.fn(async () => undefined),
@@ -229,6 +269,7 @@ function createChat(overrides: Partial<AgentChatController> = {}): AgentChatCont
     updateQuestionDraft: vi.fn(),
     submitQuestionAnswers: vi.fn(async () => true),
     approve: vi.fn(async () => undefined),
+    reloadFromStore: vi.fn(),
     ...overrides,
   };
 }
@@ -264,7 +305,7 @@ describe('AgentPage', () => {
   it('空会话展示欢迎与快捷提示，点击提示会发送', async () => {
     const user = userEvent.setup();
     const chat = createChat();
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
 
     expect(screen.getByText('开始一段对话')).toBeInTheDocument();
     await user.click(screen.getByText('解释这段代码'));
@@ -295,7 +336,7 @@ describe('AgentPage', () => {
       ],
     });
     const user = userEvent.setup();
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     expect(screen.getByText('你好')).toBeInTheDocument();
     expect(findTurnTitle('已完成 用时 2秒')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '已完成 用时 2秒' }));
@@ -326,16 +367,20 @@ describe('AgentPage', () => {
 
   it('输入框展示当前草稿', async () => {
     const user = userEvent.setup();
-    renderWithProviders(<AgentPage chat={createChat()} />);
-    const input = await screen.findByPlaceholderText('请输入');
+    renderWithProviders(
+      <AgentPage chat={createChat()} workspace={defaultWorkspace} unavailable={false} />,
+    );
+    const input = await screen.findByRole('textbox');
     await user.type(input, 'rust 怎么样');
     expect(input).toHaveValue('rust 怎么样');
   });
 
   it('模型选择在底部且不展示“模型”标签', () => {
-    renderWithProviders(<AgentPage chat={createChat()} />);
+    renderWithProviders(
+      <AgentPage chat={createChat()} workspace={defaultWorkspace} unavailable={false} />,
+    );
     expect(screen.queryByText('模型')).not.toBeInTheDocument();
-    expect(screen.getAllByRole('combobox')).toHaveLength(2);
+    expect(screen.getAllByRole('combobox')).toHaveLength(1);
     expect(screen.getByText('Flash / high')).toBeInTheDocument();
     expect(screen.getByText('Flash / high').closest('.ant-select-content')).not.toHaveAttribute(
       'title',
@@ -353,6 +398,8 @@ describe('AgentPage', () => {
           cascaderOptions: [],
           cascaderValue: undefined,
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
     const moreActions = screen.getByRole('button', { name: '更多操作' });
@@ -362,14 +409,16 @@ describe('AgentPage', () => {
   });
 
   it('模型选择不展示清除按钮', () => {
-    const { container } = renderWithProviders(<AgentPage chat={createChat()} />);
+    const { container } = renderWithProviders(
+      <AgentPage chat={createChat()} workspace={defaultWorkspace} unavailable={false} />,
+    );
     expect(container.querySelector('.ant-select-clear')).toBeNull();
   });
 
   it('级联可展开模型下的推理档位', async () => {
     const user = userEvent.setup();
     const chat = createChat();
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     await user.click(modelCombobox());
     await user.click(await screen.findByText('Flash'));
     await user.click(await screen.findByText('low'));
@@ -378,14 +427,18 @@ describe('AgentPage', () => {
 
   it('打开级联后第一列上方显示弱化的模型标题', async () => {
     const user = userEvent.setup();
-    renderWithProviders(<AgentPage chat={createChat()} />);
+    renderWithProviders(
+      <AgentPage chat={createChat()} workspace={defaultWorkspace} unavailable={false} />,
+    );
     await user.click(modelCombobox());
     expect(await screen.findByText('模型')).toBeInTheDocument();
   });
 
   it('展开带推理的模型后第二列上方显示推理等级标题', async () => {
     const user = userEvent.setup();
-    renderWithProviders(<AgentPage chat={createChat()} />);
+    renderWithProviders(
+      <AgentPage chat={createChat()} workspace={defaultWorkspace} unavailable={false} />,
+    );
     await user.click(modelCombobox());
     await user.click(await screen.findByText('Flash'));
     expect(await screen.findByText('推理等级')).toBeInTheDocument();
@@ -423,7 +476,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     await user.click(screen.getByRole('button', { name: '已完成 用时 4秒' }));
 
     const titles = Array.from(document.querySelectorAll('.ant-think-status-text'));
@@ -462,7 +515,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
 
     expect(document.querySelector('.ant-think-status-text')).toBeNull();
     expect(screen.getByText('答复正文')).toBeInTheDocument();
@@ -499,6 +552,8 @@ describe('AgentPage', () => {
             },
           ],
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
 
@@ -524,6 +579,8 @@ describe('AgentPage', () => {
             },
           ],
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
     await act(async () => {
@@ -566,6 +623,8 @@ describe('AgentPage', () => {
             },
           ],
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
 
@@ -591,6 +650,8 @@ describe('AgentPage', () => {
             },
           ],
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
     await act(async () => {
@@ -625,7 +686,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
 
     const title = findTurnTitle('已完成 用时 2秒');
     expect(screen.queryByRole('button', { name: '已完成 用时 2秒' })).not.toBeInTheDocument();
@@ -653,7 +714,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
 
     const button = screen.getByRole('button', { name: '已完成 用时 2秒' });
     expect(button.querySelector('.anticon-down')).not.toBeNull();
@@ -676,7 +737,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     expect(findTurnTitle('工作中 用时 8秒')).toBeInTheDocument();
     expect(
       findTurnTitle('工作中 用时 8秒').querySelector(`.${durationTextStyles.duration}`),
@@ -699,7 +760,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     expect(screen.getByText('正在回答')).toBeInTheDocument();
     expect(screen.queryByRole('status', { name: '正在等待回复' })).not.toBeInTheDocument();
   });
@@ -718,7 +779,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     expect(screen.queryByRole('status', { name: '正在等待回复' })).not.toBeInTheDocument();
   });
 
@@ -731,6 +792,8 @@ describe('AgentPage', () => {
           cascaderOptions: [{ value: 'deepseek::deepseek-flash', label: 'Flash', title: '' }],
           cascaderValue: ['deepseek::deepseek-flash'],
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
     expect(screen.getByText('Flash')).toBeInTheDocument();
@@ -747,6 +810,8 @@ describe('AgentPage', () => {
           cascaderOptions: [{ value: 'deepseek::deepseek-flash', label: 'Flash', title: '' }],
           cascaderValue: ['deepseek::deepseek-flash'],
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
     await user.click(modelCombobox());
@@ -765,6 +830,8 @@ describe('AgentPage', () => {
           cascaderOptions: [],
           cascaderValue: undefined,
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
     expect(
@@ -777,50 +844,27 @@ describe('AgentPage', () => {
   });
 
   it('空会话说明可以询问代码库相关问题', () => {
-    renderWithProviders(<AgentPage chat={createChat()} />);
+    renderWithProviders(
+      <AgentPage chat={createChat()} workspace={defaultWorkspace} unavailable={false} />,
+    );
     expect(screen.getByText(/可以询问当前工作区代码库的相关问题/)).toBeInTheDocument();
   });
 
-  it('展示默认工作区路径，默认工作区没有移除和重新指定路径', async () => {
-    renderWithProviders(<AgentPage chat={createChat()} />);
-    expect(await screen.findByText('C:\\app\\workspaces\\default')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /添加工作区/ })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^移除$/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /重新指定路径/ })).not.toBeInTheDocument();
+  it('聊天页不再展示工作区栏', () => {
+    renderWithProviders(
+      <AgentPage chat={createChat()} workspace={defaultWorkspace} unavailable={false} />,
+    );
+    expect(screen.queryByRole('combobox', { name: '工作区' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /添加工作区/ })).not.toBeInTheDocument();
   });
 
-  it('添加工作区失败时提示错误', async () => {
-    const user = userEvent.setup();
-    openDialog.mockResolvedValue('D:\\work\\taken');
-    addWorkspace.mockRejectedValue(new Error('该目录已登记为工作区 taken'));
-    renderWithProviders(<AgentPage chat={createChat()} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
-    await user.click(screen.getByRole('button', { name: /添加工作区/ }));
-    expect(await screen.findByText('该目录已登记为工作区 taken')).toBeInTheDocument();
-    expect(openDialog).toHaveBeenCalledWith(expect.objectContaining({ directory: true }));
-  });
-
-  it('不可用的工作区标明不可用，并提供重新指定路径和移除确认', async () => {
-    const user = userEvent.setup();
-    const chat = createChat();
-    renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
-
-    await user.click(screen.getByRole('combobox', { name: '工作区' }));
-    await user.click(await screen.findByText('project（不可用）'));
-    expect(chat.selectWorkspace).toHaveBeenCalledWith('project');
-    expect(await screen.findByText('不可用')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /重新指定路径/ })).toBeInTheDocument();
+  it('不可用的工作区禁用输入', () => {
+    renderWithProviders(
+      <AgentPage chat={createChat()} workspace={projectWorkspace} unavailable={true} />,
+    );
     expect(
       screen.getByPlaceholderText('当前工作区不可用，请选择其他工作区或重新指定路径。'),
     ).toBeDisabled();
-
-    await user.click(screen.getByRole('button', { name: /^移\s*除$/ }));
-    expect(
-      await screen.findByText(
-        '移除后会删除工作区登记与本机计划文件，不会删除项目文件夹。确定移除？',
-      ),
-    ).toBeInTheDocument();
   });
 
   it.each([
@@ -833,8 +877,10 @@ describe('AgentPage', () => {
     async ({ running, draft }) => {
       const user = userEvent.setup();
       const chat = createChat({ running });
-      const { container } = renderWithProviders(<AgentPage chat={chat} />);
-      await screen.findByText('C:\\app\\workspaces\\default');
+      const { container } = renderWithProviders(
+        <AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />,
+      );
+      await screen.findByRole('textbox');
       if (draft) {
         await user.click(screen.getByRole('textbox'));
         await user.paste(draft);
@@ -858,8 +904,10 @@ describe('AgentPage', () => {
   it('有内容时可以按回车发送', async () => {
     const user = userEvent.setup();
     const chat = createChat();
-    const { container } = renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    const { container } = renderWithProviders(
+      <AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />,
+    );
+    await screen.findByRole('textbox');
 
     const input = screen.getByRole('textbox');
     await user.type(input, '问一句');
@@ -895,8 +943,14 @@ describe('AgentPage', () => {
       status: 'injected',
       streaming: false,
     });
-    renderWithProviders(<AgentPage chat={createChat({ messages })} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    renderWithProviders(
+      <AgentPage
+        chat={createChat({ messages })}
+        workspace={defaultWorkspace}
+        unavailable={false}
+      />,
+    );
+    await screen.findByRole('textbox');
     expect(screen.getByText('回答 5')).toBeInTheDocument();
     expect(screen.getByText('插话内容')).toBeInTheDocument();
 
@@ -910,8 +964,8 @@ describe('AgentPage', () => {
   it('发送未被收下时保留输入', async () => {
     const user = userEvent.setup();
     const chat = createChat({ send: vi.fn(async () => false) });
-    renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
+    await screen.findByRole('textbox');
 
     const input = screen.getByRole('textbox');
     await user.type(input, '问一句{Enter}');
@@ -922,8 +976,10 @@ describe('AgentPage', () => {
   it('执行中只显示停止按钮，输入有内容时仍用于取消', async () => {
     const user = userEvent.setup();
     const chat = createChat({ running: true });
-    const { container } = renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    const { container } = renderWithProviders(
+      <AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />,
+    );
+    await screen.findByRole('textbox');
     const cancel = screen.getByRole('button', { name: '取消' });
     expect(cancel).toHaveClass('ant-sender-actions-btn-loading-button');
     expect(cancel.querySelector('rect')).not.toBeNull();
@@ -944,8 +1000,8 @@ describe('AgentPage', () => {
   it('执行中输入插话后可以按回车发送', async () => {
     const user = userEvent.setup();
     const chat = createChat({ running: true });
-    renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
+    await screen.findByRole('textbox');
     const input = screen.getByRole('textbox');
     await user.type(input, '插一句{Enter}');
     expect(chat.send).toHaveBeenCalledWith('插一句');
@@ -962,14 +1018,22 @@ describe('AgentPage', () => {
         }),
     );
     const chat = createChat({ send });
-    const { rerender } = renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    const { rerender } = renderWithProviders(
+      <AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />,
+    );
+    await screen.findByRole('textbox');
     const input = screen.getByRole('textbox');
     await user.type(input, '问一句{Enter}');
     expect(send).toHaveBeenCalledWith('问一句');
     expect(input).toHaveValue('');
 
-    rerender(<AgentPage chat={{ ...chat, running: true }} />);
+    rerender(
+      <AgentPage
+        chat={{ ...chat, running: true }}
+        workspace={defaultWorkspace}
+        unavailable={false}
+      />,
+    );
     expect(screen.getByRole('button', { name: '取消' })).toBeEnabled();
     expect(input).toHaveValue('');
     finishSend(true);
@@ -1017,7 +1081,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
 
     expect(screen.queryByText('我会先读取工作区的目录结构和关键文件。')).not.toBeInTheDocument();
     expect(screen.queryByText('读取目录')).not.toBeInTheDocument();
@@ -1075,7 +1139,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     // jsdom 里指针坐标会落到工作区选择上，这里只切换折叠，避免带出选择框清除按钮
     fireEvent.click(screen.getByRole('button', { name: '已完成 用时 2秒' }));
 
@@ -1111,7 +1175,7 @@ describe('AgentPage', () => {
     expect(document.querySelector('.anticon-check-circle')).toBeNull();
     expect(document.querySelector('[class*="motion-blink"]')).toBeNull();
 
-    await screen.findByText('C:\\app\\workspaces\\default');
+    await screen.findByRole('textbox');
     await user.click(screen.getByText('搜索内容'));
     const output = await screen.findByText(/正则表达式无效/);
     expect(output.closest('.ant-card')).toBeNull();
@@ -1191,7 +1255,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
 
     const writeNode = screen.getByText('写入文件').closest('.ant-thought-chain-node');
     expect(writeNode?.querySelector('.ant-thought-chain-node-description')).toHaveTextContent(
@@ -1233,6 +1297,8 @@ describe('AgentPage', () => {
             },
           ],
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
 
@@ -1259,6 +1325,8 @@ describe('AgentPage', () => {
             },
           ],
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
 
@@ -1293,7 +1361,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
 
     const title = screen.getByText('读取目录');
     expect(title.closest('[class*="motion-blink"]')).not.toBeNull();
@@ -1340,7 +1408,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     expect(screen.getByText('读取目录')).toBeInTheDocument();
     expect(screen.getByText('查找文件')).toBeInTheDocument();
   });
@@ -1373,8 +1441,8 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
+    await screen.findByRole('textbox');
     await user.click(screen.getByText('读取目录'));
     const summary = await screen.findByText(
       combinedTextMatcher('读取 D:\\work\\zero-one 目录，共 2 个结果。'),
@@ -1435,8 +1503,8 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
+    await screen.findByRole('textbox');
     await user.click(screen.getByText('读取文件'));
     const link = await screen.findByRole('link', { name: expected });
     expect(link).not.toHaveAttribute('title');
@@ -1477,8 +1545,10 @@ describe('AgentPage', () => {
         },
       ],
     });
-    const { container } = renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    const { container } = renderWithProviders(
+      <AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />,
+    );
+    await screen.findByRole('textbox');
     await user.click(screen.getByText('读取目录'));
 
     expect(
@@ -1542,8 +1612,8 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
+    await screen.findByRole('textbox');
     const titles = screen.getAllByText('读取目录');
     await user.click(titles[0]);
     await user.click(titles[1]);
@@ -1605,8 +1675,8 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
+    await screen.findByRole('textbox');
     await user.click(screen.getByText('查找文件'));
 
     const grepPatterns = await screen.findAllByText('工作经历|工作年限|履历|任职|就职');
@@ -1654,8 +1724,8 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
+    await screen.findByRole('textbox');
     const description = screen
       .getByText('搜索内容')
       .closest('.ant-thought-chain-node')
@@ -1696,7 +1766,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     const labels = screen.getAllByText('插话');
     expect(labels).toHaveLength(2);
     expect(screen.getByText('补充要求')).toBeInTheDocument();
@@ -1722,7 +1792,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     const hint = screen.getByText('等待审批，审批处理后交给智能助手');
     expect(hint.closest('.ant-bubble')).toHaveClass('ant-bubble-system');
     expect(hint.closest('.ant-bubble-content')).toHaveClass('ant-bubble-content-shadow');
@@ -1744,7 +1814,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     expect(screen.getByText('先停一下')).toBeInTheDocument();
     expect(screen.queryByText('等待审批，审批处理后交给智能助手')).not.toBeInTheDocument();
     expect(screen.queryByText('未交给智能助手')).not.toBeInTheDocument();
@@ -1807,7 +1877,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     expect(screen.getAllByText('先停一下，等我决定')).toHaveLength(2);
     expect(screen.getByText('已停下，等你决定。')).toBeInTheDocument();
     expect(screen.queryByText('等待审批，审批处理后交给智能助手')).not.toBeInTheDocument();
@@ -1827,7 +1897,7 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     expect(screen.getByText('已达上限')).toBeInTheDocument();
   });
 
@@ -1847,8 +1917,8 @@ describe('AgentPage', () => {
         },
       ],
     });
-    renderWithProviders(<AgentPage chat={chat} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
+    await screen.findByRole('textbox');
 
     expect(screen.getByText('修复同步')).toBeInTheDocument();
     const tab = screen.getByRole('button', { name: '计划' });
@@ -1870,8 +1940,10 @@ describe('AgentPage', () => {
   });
 
   it('没有当前计划时不显示计划标签栏和计划卡', async () => {
-    renderWithProviders(<AgentPage chat={createChat()} />);
-    await screen.findByText('C:\\app\\workspaces\\default');
+    renderWithProviders(
+      <AgentPage chat={createChat()} workspace={defaultWorkspace} unavailable={false} />,
+    );
+    await screen.findByRole('textbox');
     expect(screen.queryByRole('button', { name: '计划' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '隐藏计划' })).not.toBeInTheDocument();
   });
@@ -1893,9 +1965,11 @@ describe('AgentPage', () => {
             },
           ],
         })}
+        workspace={defaultWorkspace}
+        unavailable={false}
       />,
     );
-    await screen.findByText('C:\\app\\workspaces\\default');
+    await screen.findByRole('textbox');
     expect(screen.queryByRole('button', { name: '计划' })).not.toBeInTheDocument();
     expect(screen.queryByText('修复同步')).not.toBeInTheDocument();
   });
@@ -1903,7 +1977,11 @@ describe('AgentPage', () => {
   describe('流式输出时的渲染', () => {
     function ChatHarness() {
       const chat = useAgentChat();
-      return <AgentPage chat={chat} />;
+      const { selectWorkspace, workspaceId } = chat;
+      useEffect(() => {
+        if (workspaceId !== 'default') selectWorkspace('default');
+      }, [selectWorkspace, workspaceId]);
+      return <AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />;
     }
 
     const sessions: { id: string; emit: (event: AgentEventDto) => void; finish: () => void }[] = [];
@@ -1961,6 +2039,7 @@ describe('AgentPage', () => {
 
     async function sendMessage(user: ReturnType<typeof userEvent.setup>, text: string) {
       const input = screen.getByRole('textbox');
+      await waitFor(() => expect(input).toBeEnabled());
       await user.click(input);
       await user.type(input, `${text}{Enter}`);
     }
@@ -1977,12 +2056,12 @@ describe('AgentPage', () => {
     it('流式更新当前回复时，历史助手内容、未变化的工具卡片和输入区不重新渲染', async () => {
       const user = userEvent.setup();
       renderWithProviders(<ChatHarness />);
-      await screen.findByText('C:\\app\\workspaces\\default');
+      await screen.findByRole('textbox');
       await screen.findByText('Flash / high');
 
       await sendMessage(user, '第一问');
-      await waitFor(() => expect(sessions).toHaveLength(1));
-      const first = sessions[0]!;
+      await waitFor(() => expect(sessions.length).toBeGreaterThan(0));
+      const first = sessions[sessions.length - 1]!;
       emit(first, { kind: 'textDelta', turnId: 1, text: '历史回答' });
       emit(first, { kind: 'turnFinished', turnId: 1, cancelled: false });
       await screen.findByText('历史回答');
@@ -2028,12 +2107,12 @@ describe('AgentPage', () => {
     it('流式正文保留逐字显示使用的布尔流式配置', async () => {
       const user = userEvent.setup();
       renderWithProviders(<ChatHarness />);
-      await screen.findByText('C:\\app\\workspaces\\default');
+      await screen.findByRole('textbox');
       await screen.findByText('Flash / high');
 
       await sendMessage(user, '问一句');
-      await waitFor(() => expect(sessions).toHaveLength(1));
-      emit(sessions[0]!, { kind: 'textDelta', turnId: 1, text: '逐字正文' });
+      await waitFor(() => expect(sessions.length).toBeGreaterThan(0));
+      emit(sessions[sessions.length - 1]!, { kind: 'textDelta', turnId: 1, text: '逐字正文' });
       await screen.findByText('逐字正文');
 
       const active = markdownStreaming.filter((item) => item.content === '逐字正文');
@@ -2044,7 +2123,7 @@ describe('AgentPage', () => {
     it('模型选择变化后输入区仍更新所选档位', async () => {
       const user = userEvent.setup();
       renderWithProviders(<ChatHarness />);
-      await screen.findByText('C:\\app\\workspaces\\default');
+      await screen.findByRole('textbox');
       await screen.findByText('Flash / high');
 
       await user.click(modelCombobox());

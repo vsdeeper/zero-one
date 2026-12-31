@@ -3,6 +3,7 @@ import { Sender } from '@ant-design/x';
 import { Button, Dropdown, Flex, Tag } from 'antd';
 import { memo, useState } from 'react';
 import ModelCascader from './components/ModelCascader';
+import UsageBar from './components/UsageBar';
 import { MODE_MENU_ITEMS } from './constants';
 import type { SenderAreaProps } from './types';
 import styles from './SenderArea.module.css';
@@ -12,6 +13,7 @@ function SenderArea({
   running,
   mode,
   inputDisabled,
+  sessionReady = true,
   unavailable,
   hasModels,
   cascaderOptions,
@@ -20,6 +22,7 @@ function SenderArea({
   onModeChange,
   onSend,
   onCancel,
+  usage,
 }: SenderAreaProps) {
   const [draft, setDraft] = useState('');
   const blankDraft = !draft.trim();
@@ -100,7 +103,7 @@ function SenderArea({
                   shape="circle"
                   icon={<PlusOutlined />}
                   aria-label="更多操作"
-                  disabled={!hasModels}
+                  disabled={!hasModels || !sessionReady}
                   styles={{ root: { borderColor: 'transparent' } }}
                 />
               </Dropdown>
@@ -119,13 +122,13 @@ function SenderArea({
               <ModelCascader
                 options={cascaderOptions}
                 value={cascaderValue}
-                disabled={running || !hasModels}
+                disabled={running || !hasModels || !sessionReady}
                 empty={!hasModels}
                 onChange={onCascaderChange}
               />
               {running ? (
                 // 输入区不可用时仍允许取消当前任务
-                <components.LoadingButton aria-label="取消" disabled={false} />
+                <components.LoadingButton aria-label="取消" disabled={!sessionReady} />
               ) : (
                 <components.SendButton disabled={inputDisabled || blankDraft} />
               )}
@@ -133,6 +136,7 @@ function SenderArea({
           </Flex>
         )}
       />
+      <UsageBar usage={usage} />
     </div>
   );
 }

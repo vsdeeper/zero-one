@@ -7,12 +7,18 @@ import {
   cancelAgent,
   executeAgentPlan,
   getAgentPlan,
+  getAgentUsage,
+  listAgentItems,
+  openAgentWorkspace,
   startAgent,
   steerAgent,
   subscribeAgent,
   toErrorMessage,
+  updateAgentSession,
   type AgentEventDto,
   type AgentModelParamsDto,
+  type AgentSessionDto,
+  type AgentUsageDto,
   type ApprovalDto,
   type ApprovalDecision,
   type PlanDto,
@@ -26,6 +32,7 @@ import {
   capOutput,
   closeAssistantParts,
   createChatId,
+  itemsToMessages,
   draftToAnswer,
   emptyQuestionDrafts,
   findProviderModel,
@@ -38,6 +45,7 @@ import {
   toChatCascaderValue,
 } from '../utils';
 import { MAIN_AGENT_ID } from '../constants';
+import { emptySessionRuntime, type SessionRuntime } from './session-runtime';
 import type {
   AssistantChatMessage,
   ChatMessage,
@@ -45,6 +53,34 @@ import type {
   ChatPartKind,
   QuestionDraft,
 } from '../types';
+
+type FieldRef<T> = { current: T };
+
+/** 把会话运行时上的字段收成与 useRef 相同的读写口，事件处理仍走 `.current` */
+function fieldRef<K extends keyof SessionRuntime>(
+  runtimes: { current: Map<string, SessionRuntime> },
+  sessionIdOf: () => string,
+  key: K,
+  fallback: SessionRuntime[K],
+): FieldRef<SessionRuntime[K]> {
+  return {
+    get current() {
+      const id = sessionIdOf();
+      const runtime = id ? runtimes.current.get(id) : undefined;
+      return runtime ? runtime[key] : fallback;
+    },
+    set current(value) {
+      const id = sessionIdOf();
+      if (!id) return;
+      let runtime = runtimes.current.get(id);
+      if (!runtime) {
+        runtime = emptySessionRuntime();
+        runtimes.current.set(id, runtime);
+      }
+      runtime[key] = value;
+    },
+  };
+}
 
 function newAssistant(now: number): AssistantChatMessage {
   return {
@@ -112,60 +148,130 @@ function assistantTarget(messages: ChatMessage[]): { index: number; insertAt: nu
 export function useAgentChat() {
   const { message } = App.useApp();
   const { settings } = useProvidersSettings();
-  const sessionIdRef = useRef(createChatId());
+  const sessionIdRef = useRef('');
+  const boundSessionRef = useRef<{ workspaceId: string; sessionId: string } | undefined>(undefined);
+  const sessionReadyRef = useRef(false);
+  const runtimesRef = useRef(new Map<string, SessionRuntime>());
+  const processingSessionRef = useRef<string | undefined>(undefined);
+  const subscribedRef = useRef(new Map<string, Promise<void>>());
+  const openGenerationRef = useRef(0);
+  const userPrefsDirtyRef = useRef(false);
+  const [storeEpoch, setStoreEpoch] = useState(0);
+  const activeSessionId = () => processingSessionRef.current || sessionIdRef.current;
+  const viewingCurrent = () =>
+    !processingSessionRef.current || processingSessionRef.current === sessionIdRef.current;
+  const runtimeOf = (sessionId: string) => {
+    let runtime = runtimesRef.current.get(sessionId);
+    if (!runtime) {
+      runtime = emptySessionRuntime();
+      runtimesRef.current.set(sessionId, runtime);
+    }
+    return runtime;
+  };
+  const [hasMoreHistory, setHasMoreHistoryState] = useState(false);
+  const [usage, setUsageState] = useState<AgentUsageDto>();
   // 同步挡住 loading 生效前的重复提交；running 只驱动界面
-  const runningRef = useRef(false);
-  const errorNotifiedRef = useRef(false);
+  const runningRef = {
+    get current() {
+      return sendingRef.current > 0 || currentTurnRef.current > finishedTurnRef.current;
+    },
+  };
+  const errorNotifiedRef = fieldRef(runtimesRef, activeSessionId, 'errorNotified', false);
   // 已知最新轮次与已结束的最新轮次都只增不减，命令返回和事件谁先到结果都一样
-  const currentTurnRef = useRef(0);
-  const finishedTurnRef = useRef(0);
-  const sendingRef = useRef(0);
+  const currentTurnRef = fieldRef(runtimesRef, activeSessionId, 'currentTurn', 0);
+  const finishedTurnRef = fieldRef(runtimesRef, activeSessionId, 'finishedTurn', 0);
+  const sendingRef = fieldRef(runtimesRef, activeSessionId, 'sending', 0);
   // 命令返回前点了取消：先停已知轮次，新轮次登记后再停
-  const cancelRequestedRef = useRef(false);
+  const cancelRequestedRef = fieldRef(runtimesRef, activeSessionId, 'cancelRequested', false);
   // 发送与执行计划共用一个队列，等上一条命令受理后再发下一条
   const sendChainRef = useRef(Promise.resolve());
-  const executingTurnRef = useRef<number | undefined>(undefined);
-  const subscribedRef = useRef<Promise<void> | undefined>(undefined);
+  const executingTurnRef = fieldRef(runtimesRef, activeSessionId, 'executingTurn', undefined);
   const [messages, setMessagesState] = useState<ChatMessage[]>([]);
   const messagesRef = useRef<ChatMessage[]>([]);
   const setMessages = (update: ChatMessage[] | ((current: ChatMessage[]) => ChatMessage[])) => {
-    setMessagesState((current) => {
-      const next = typeof update === 'function' ? update(current) : update;
+    const id = activeSessionId();
+    const current = id ? runtimeOf(id).messages : messagesRef.current;
+    const next = typeof update === 'function' ? update(current) : update;
+    if (id) runtimeOf(id).messages = next;
+    if (viewingCurrent()) {
       messagesRef.current = next;
-      return next;
-    });
+      setMessagesState(next);
+    }
   };
-  const [running, setRunning] = useState(false);
+  const [running, setRunningState] = useState(false);
   const [pendingQuestion, setPendingQuestionState] = useState<{
     callId: string;
     questions: QuestionDto[];
   }>();
-  const pendingQuestionRef = useRef<typeof pendingQuestion>(undefined);
+  const pendingQuestionRef = fieldRef(runtimesRef, activeSessionId, 'pendingQuestion', undefined);
   const setPendingQuestion = (value: typeof pendingQuestion) => {
     pendingQuestionRef.current = value;
-    setPendingQuestionState(value);
+    if (viewingCurrent()) setPendingQuestionState(value);
   };
   const [questionDrafts, setQuestionDraftsState] = useState<QuestionDraft[]>([]);
-  const questionDraftsRef = useRef<QuestionDraft[]>([]);
+  const questionDraftsRef = fieldRef(runtimesRef, activeSessionId, 'questionDrafts', []);
   const setQuestionDrafts = (value: QuestionDraft[]) => {
     questionDraftsRef.current = value;
-    setQuestionDraftsState(value);
+    if (viewingCurrent()) setQuestionDraftsState(value);
   };
   const [mode, setModeState] = useState<RunMode>('execute');
-  const modeRef = useRef<RunMode>('execute');
+  const modeRef = fieldRef(runtimesRef, activeSessionId, 'mode', 'execute');
   const setMode = useCallback((next: RunMode) => {
     modeRef.current = next;
     setModeState(next);
+    userPrefsDirtyRef.current = true;
   }, []);
-  const [runningMode, setRunningMode] = useState<RunMode>();
-  const [plans, setPlans] = useState<PlanDto[]>([]);
-  const [executingPlanId, setExecutingPlanId] = useState<string>();
+  const [runningMode, setRunningModeState] = useState<RunMode>();
+  const runningModeRef = fieldRef(runtimesRef, activeSessionId, 'runningMode', undefined);
+  const setRunningMode = (value: RunMode | undefined) => {
+    runningModeRef.current = value;
+    if (viewingCurrent()) setRunningModeState(value);
+  };
+  const [plans, setPlansState] = useState<PlanDto[]>([]);
+  const plansRef = fieldRef(runtimesRef, activeSessionId, 'plans', []);
+  const setPlans = (update: PlanDto[] | ((current: PlanDto[]) => PlanDto[])) => {
+    const id = activeSessionId();
+    const current = id ? runtimeOf(id).plans : plansRef.current;
+    const next = typeof update === 'function' ? update(current) : update;
+    plansRef.current = next;
+    if (viewingCurrent()) setPlansState(next);
+  };
+  const [executingPlanId, setExecutingPlanIdState] = useState<string>();
+  const executingPlanIdRef = fieldRef(runtimesRef, activeSessionId, 'executingPlanId', undefined);
+  const setExecutingPlanId = (value: string | undefined) => {
+    executingPlanIdRef.current = value;
+    if (viewingCurrent()) setExecutingPlanIdState(value);
+  };
   const [workspaceId, setWorkspaceId] = useState<string>();
   const workspaceRef = useRef<string | undefined>(undefined);
+  const [sessionReady, setSessionReadyState] = useState(false);
+  const setSessionReady = (value: boolean) => {
+    sessionReadyRef.current = value;
+    setSessionReadyState(value);
+  };
   // undefined：尚未手选，跟默认模型；null：用户点了清空
-  const [selectedModel, setSelectedModel] = useState<string | null>();
+  const [selectedModel, setSelectedModelState] = useState<string | null>();
+  const selectedModelRef = fieldRef(runtimesRef, activeSessionId, 'selectedModel', undefined);
+  const setSelectedModel = (value: string | null | undefined) => {
+    selectedModelRef.current = value;
+    if (viewingCurrent()) setSelectedModelState(value);
+  };
   // undefined：尚未手选档位，跟默认 high
-  const [selectedReasoning, setSelectedReasoning] = useState<ReasoningTier>();
+  const [selectedReasoning, setSelectedReasoningState] = useState<ReasoningTier>();
+  const selectedReasoningRef = fieldRef(
+    runtimesRef,
+    activeSessionId,
+    'selectedReasoning',
+    undefined,
+  );
+  const setSelectedReasoning = (value: ReasoningTier | undefined) => {
+    selectedReasoningRef.current = value;
+    if (viewingCurrent()) setSelectedReasoningState(value);
+  };
+  const changeSelectedReasoning = (value: ReasoningTier | undefined) => {
+    setSelectedReasoning(value);
+    userPrefsDirtyRef.current = true;
+  };
 
   const modelOptions = useMemo(() => listChatModelOptions(settings.items), [settings.items]);
   // 手选模型若已不在当前列表，回落默认项，避免级联框画出内部 value
@@ -191,10 +297,260 @@ export function useAgentChat() {
     [modelValue, reasoningValue],
   );
 
-  // 工作区列表的加载依赖这个回调，保持引用稳定，避免重新加载后把选择重置为默认工作区
-  const selectWorkspace = useCallback((id: string | undefined) => {
-    workspaceRef.current = id;
-    setWorkspaceId(id);
+  const withBoundSession = <T>(sessionId: string, run: () => T): T => {
+    const previous = processingSessionRef.current;
+    processingSessionRef.current = sessionId;
+    try {
+      return run();
+    } finally {
+      processingSessionRef.current = previous;
+    }
+  };
+
+  const contextWindowOf = (sessionId: string) => {
+    const runtime = runtimesRef.current.get(sessionId);
+    const options = listChatModelOptions(settings.items);
+    const selected =
+      runtime?.selectedModel === null
+        ? undefined
+        : runtime?.selectedModel && options.some((item) => item.value === runtime.selectedModel)
+          ? runtime.selectedModel
+          : pickDefaultModelValue(options);
+    const option = options.find((item) => item.value === selected);
+    if (!option) return null;
+    return (
+      findProviderModel(settings.items, option.providerId, option.modelId)?.contextWindow ?? null
+    );
+  };
+
+  const refreshUsage = useCallback(
+    async (sessionId: string) => {
+      try {
+        const next = await getAgentUsage(sessionId, contextWindowOf(sessionId));
+        const usageValue = next.inputTokens == null ? undefined : next;
+        runtimeOf(sessionId).usage = usageValue;
+        if (sessionId === sessionIdRef.current) setUsageState(usageValue);
+      } catch {
+        // 用量读取失败不影响对话
+      }
+    },
+    [settings.items],
+  );
+
+  const applyRuntimeToView = (runtime: SessionRuntime) => {
+    messagesRef.current = runtime.messages;
+    setMessagesState(runtime.messages);
+    setHasMoreHistoryState(runtime.hasMoreHistory);
+    setUsageState(runtime.usage);
+    const nextRunning = runtime.sending > 0 || runtime.currentTurn > runtime.finishedTurn;
+    setRunningState(nextRunning);
+    setPendingQuestionState(runtime.pendingQuestion);
+    setQuestionDraftsState(runtime.questionDrafts);
+    setModeState(runtime.mode);
+    setRunningModeState(runtime.runningMode);
+    setPlansState(runtime.plans);
+    setExecutingPlanIdState(runtime.executingPlanId);
+    setSelectedModelState(runtime.selectedModel);
+    setSelectedReasoningState(runtime.selectedReasoning);
+  };
+
+  const persistUserPrefs = () => {
+    const binding = boundSessionRef.current;
+    const request = modelRequestRef.current?.();
+    if (!sessionReadyRef.current || !binding) return;
+    void updateAgentSession({
+      sessionId: binding.sessionId,
+      providerId: request?.providerId ?? null,
+      model: request?.model ?? null,
+      mode: modeRef.current,
+      reasoningEnabled: request?.reasoningEnabled ?? false,
+      reasoningEffort: request?.reasoningEffort ?? null,
+    }).catch(() => undefined);
+  };
+
+  const persistSessionPrefs = (session: {
+    id: string;
+    mode: RunMode;
+    providerId: string | null;
+    model: string | null;
+    reasoningEnabled: boolean;
+    reasoningEffort: string | null;
+  }) => {
+    const runtime = runtimeOf(session.id);
+    runtime.mode = session.mode;
+    if (session.providerId && session.model) {
+      runtime.selectedModel = `${session.providerId}::${session.model}`;
+    } else {
+      runtime.selectedModel = undefined;
+    }
+    if (session.reasoningEffort) {
+      runtime.selectedReasoning = session.reasoningEffort as ReasoningTier;
+    } else if (!session.reasoningEnabled) {
+      runtime.selectedReasoning = 'off';
+    } else {
+      runtime.selectedReasoning = undefined;
+    }
+  };
+
+  const applyPendingSnapshot = (runtime: SessionRuntime, session: AgentSessionDto) => {
+    if (session.pendingApproval) {
+      const pending = session.pendingApproval;
+      runtime.messages = runtime.messages.map((message) => {
+        if (message.role !== 'assistant') return message;
+        return {
+          ...message,
+          parts: message.parts.map((part) =>
+            part.kind === 'tool' && part.callId === pending.callId
+              ? {
+                  ...part,
+                  approval: pending.approval,
+                  approvalStatus: 'pending' as const,
+                  toolStatus: 'loading' as const,
+                }
+              : part,
+          ),
+        };
+      });
+    }
+    if (session.pendingQuestion) {
+      const pending = session.pendingQuestion;
+      if (runtime.pendingQuestion?.callId !== pending.callId) {
+        runtime.questionDrafts = emptyQuestionDrafts(pending.questions);
+      }
+      runtime.pendingQuestion = { callId: pending.callId, questions: pending.questions };
+      runtime.messages = runtime.messages.map((message) => {
+        if (message.role !== 'assistant') return message;
+        return {
+          ...message,
+          parts: message.parts.map((part) =>
+            part.kind === 'tool' && part.callId === pending.callId
+              ? { ...part, questions: pending.questions }
+              : part,
+          ),
+        };
+      });
+      return;
+    }
+    runtime.pendingQuestion = undefined;
+    runtime.questionDrafts = [];
+  };
+
+  const applyTurnSnapshot = (
+    runtime: SessionRuntime,
+    session: { activeTurn: number | null; lastTurn: number },
+  ) => {
+    if (session.activeTurn != null) {
+      runtime.currentTurn = Math.max(runtime.currentTurn, session.activeTurn);
+      runtime.finishedTurn = Math.max(runtime.finishedTurn, session.activeTurn - 1);
+      return;
+    }
+    runtime.currentTurn = Math.max(runtime.currentTurn, session.lastTurn);
+    runtime.finishedTurn = Math.max(runtime.finishedTurn, session.lastTurn);
+  };
+
+  const openWorkspace = useCallback(
+    async (id?: string, forceReload = false) => {
+      const generation = ++openGenerationRef.current;
+      setSessionReady(false);
+      boundSessionRef.current = undefined;
+      userPrefsDirtyRef.current = false;
+      try {
+        const session = await openAgentWorkspace(id);
+        if (generation !== openGenerationRef.current) return session.workspaceId;
+        const runtime = runtimeOf(session.id);
+        const cached = !forceReload && runtime.loaded;
+        if (!cached) {
+          persistSessionPrefs(session);
+          runtime.plans = session.currentPlan ? [session.currentPlan] : [];
+          const page = await listAgentItems(session.id);
+          if (generation !== openGenerationRef.current) return session.workspaceId;
+          runtime.messages = itemsToMessages(page.items, session.activeTurn);
+          runtime.historyCursor = page.items[0]?.seq;
+          runtime.hasMoreHistory = page.hasMore;
+          runtime.loaded = true;
+        } else if (session.currentPlan) {
+          runtime.plans = [
+            ...runtime.plans.filter(
+              (plan) => plan.workspaceId !== session.currentPlan?.workspaceId,
+            ),
+            session.currentPlan,
+          ];
+        }
+        applyTurnSnapshot(runtime, session);
+        applyPendingSnapshot(runtime, session);
+        try {
+          await subscribeAgent(session.id, (event) => handleEventRef.current(event));
+          subscribedRef.current.set(session.id, Promise.resolve());
+        } catch {
+          // 订阅失败时仍打开会话，发送时再订一次
+          subscribedRef.current.delete(session.id);
+        }
+        await refreshUsage(session.id);
+        if (generation !== openGenerationRef.current) return session.workspaceId;
+        // 打开完成后再切界面，避免消息区停在半新半旧状态
+        sessionIdRef.current = session.id;
+        workspaceRef.current = session.workspaceId;
+        setWorkspaceId(session.workspaceId);
+        applyRuntimeToView(runtime);
+        boundSessionRef.current = { workspaceId: session.workspaceId, sessionId: session.id };
+        setSessionReady(true);
+        return session.workspaceId;
+      } catch (error) {
+        if (generation === openGenerationRef.current) {
+          setSessionReady(false);
+          message.error(toErrorMessage(error));
+        }
+        return undefined;
+      }
+    },
+    [message, refreshUsage],
+  );
+
+  const selectWorkspace = useCallback(
+    (id: string | undefined) => {
+      if (!id) return;
+      void openWorkspace(id);
+    },
+    [openWorkspace],
+  );
+
+  const reloadFromStore = useCallback(() => {
+    runtimesRef.current.clear();
+    subscribedRef.current.clear();
+    setSessionReady(false);
+    boundSessionRef.current = undefined;
+    setStoreEpoch((value) => value + 1);
+  }, []);
+
+  useEffect(() => {
+    void openWorkspace();
+  }, [openWorkspace, storeEpoch]);
+
+  const loadMoreHistory = useCallback(async () => {
+    const binding = boundSessionRef.current;
+    if (!sessionReadyRef.current || !binding) return;
+    const sessionId = binding.sessionId;
+    const runtime = runtimeOf(sessionId);
+    const beforeSeq = runtime.historyCursor;
+    if (beforeSeq == null || !runtime.hasMoreHistory) return;
+    const page = await listAgentItems(sessionId, beforeSeq);
+    withBoundSession(sessionId, () => {
+      const current = runtimeOf(sessionId);
+      current.messages = [
+        ...itemsToMessages(
+          page.items,
+          current.currentTurn > current.finishedTurn ? current.currentTurn : null,
+        ),
+        ...current.messages,
+      ];
+      current.historyCursor = page.items[0]?.seq ?? beforeSeq;
+      current.hasMoreHistory = page.hasMore;
+      if (sessionIdRef.current === sessionId) {
+        messagesRef.current = current.messages;
+        setMessagesState(current.messages);
+        setHasMoreHistoryState(current.hasMoreHistory);
+      }
+    });
   }, []);
 
   const updateAssistant = (
@@ -345,8 +701,7 @@ export function useAgentChat() {
 
   const syncRunning = () => {
     const next = sendingRef.current > 0 || currentTurnRef.current > finishedTurnRef.current;
-    runningRef.current = next;
-    setRunning(next);
+    if (viewingCurrent()) setRunningState(next);
     if (!next) {
       setRunningMode(undefined);
       if (
@@ -456,8 +811,17 @@ export function useAgentChat() {
   const handleEventRef = useRef<(event: AgentEventDto) => void>(() => undefined);
 
   const handleEvent = (event: AgentEventDto) => {
-    if (event.sessionId !== sessionIdRef.current) return;
     if (event.agentId !== MAIN_AGENT_ID) return;
+    processingSessionRef.current = event.sessionId;
+    runtimeOf(event.sessionId);
+    try {
+      handleSessionEvent(event);
+    } finally {
+      processingSessionRef.current = undefined;
+    }
+  };
+
+  const handleSessionEvent = (event: AgentEventDto) => {
     if (event.kind === 'planUpdated') {
       if (event.plan.status === 'completed' || event.plan.status === 'discarded') {
         setPlans((current) => current.filter((plan) => plan.id !== event.plan.id));
@@ -549,14 +913,24 @@ export function useAgentChat() {
       if (closing) finishAssistant();
       return;
     }
+    if (event.kind === 'usage') {
+      const usageValue =
+        event.usage.inputTokens == null
+          ? undefined
+          : { ...event.usage, contextWindow: contextWindowOf(event.sessionId) };
+      runtimeOf(event.sessionId).usage = usageValue;
+      if (event.sessionId === sessionIdRef.current) setUsageState(usageValue);
+      return;
+    }
     if (event.kind === 'error') {
       if (event.turnId <= finishedTurnRef.current) return;
       errorNotifiedRef.current = true;
-      message.error(event.message);
+      if (viewingCurrent()) message.error(event.message);
     }
   };
   handleEventRef.current = handleEvent;
 
+  const modelRequestRef = useRef<() => AgentModelParamsDto | undefined>(() => undefined);
   const modelRequest = (): AgentModelParamsDto | undefined => {
     const option = modelOptions.find((item) => item.value === modelValue);
     if (!option) return undefined;
@@ -570,6 +944,13 @@ export function useAgentChat() {
       maxOutputTokens: model?.maxOutputTokens ?? null,
     };
   };
+  modelRequestRef.current = modelRequest;
+
+  useEffect(() => {
+    if (!userPrefsDirtyRef.current || !sessionReady) return;
+    persistUserPrefs();
+    userPrefsDirtyRef.current = false;
+  }, [mode, selectedModel, selectedReasoning, modelValue, reasoningValue, sessionReady]);
 
   const enqueue = (task: () => Promise<void>) => {
     const run = sendChainRef.current.then(task, task);
@@ -580,152 +961,176 @@ export function useAgentChat() {
     return run;
   };
 
-  const ensureSubscribed = () => {
-    if (!subscribedRef.current) {
-      const pending = subscribeAgent(sessionIdRef.current, (event) =>
-        handleEventRef.current(event),
-      ).catch((error: unknown) => {
+  const ensureSubscribed = (sessionId: string) => {
+    const existing = subscribedRef.current.get(sessionId);
+    if (existing) return existing;
+    const pending = subscribeAgent(sessionId, (event) => handleEventRef.current(event)).catch(
+      (error: unknown) => {
         // 失败后丢掉这次订阅，下次发送才能重新订上事件流
-        if (subscribedRef.current === pending) {
-          subscribedRef.current = undefined;
+        if (subscribedRef.current.get(sessionId) === pending) {
+          subscribedRef.current.delete(sessionId);
         }
         throw error;
-      });
-      subscribedRef.current = pending;
-    }
-    return subscribedRef.current;
+      },
+    );
+    subscribedRef.current.set(sessionId, pending);
+    return pending;
   };
 
   /** 发送用户消息或执行中插话；返回是否已收下输入，未收下时输入区保留草稿 */
   const send = async (raw: string): Promise<boolean> => {
     const input = raw.trim();
     if (!input) return false;
+    const binding = boundSessionRef.current;
+    if (!sessionReadyRef.current || !binding) return false;
+    const sessionId = binding.sessionId;
+    const workspace = binding.workspaceId;
     const requestMode = modeRef.current;
     const request = modelRequest();
     if (!request) {
       message.warning('请先选择模型，或在设置中添加供应商');
       return false;
     }
-    const workspace = workspaceRef.current;
-    if (!workspace) {
-      message.warning('请先选择工作区');
-      return false;
-    }
 
-    const asSteer = runningRef.current;
     const steerId = createChatId();
-    const endsQuestion = Boolean(pendingQuestionRef.current);
-    const waitingApproval = messagesRef.current.some(
-      (item) =>
-        item.role === 'assistant' &&
-        item.parts.some((part) => part.kind === 'tool' && part.approvalStatus === 'pending'),
-    );
-    if (asSteer) {
-      setMessages((current) => [
-        ...current,
-        {
-          id: steerId,
-          role: 'system',
-          steerId,
-          content: input,
-          status: 'queued',
-          waitingApproval,
-          endsQuestion,
-          streaming: false,
-        },
-      ]);
-    } else {
-      errorNotifiedRef.current = false;
-      setRunningMode(requestMode);
-      setMessages((current) => [
-        ...current,
-        { id: createChatId(), role: 'user', content: input, streaming: false },
-        newAssistant(Date.now()),
-      ]);
-    }
-    sendingRef.current += 1;
-    syncRunning();
+    let asSteer = false;
+    withBoundSession(sessionId, () => {
+      asSteer = runningRef.current;
+      const endsQuestion = Boolean(pendingQuestionRef.current);
+      const waitingApproval = messagesRef.current.some(
+        (item) =>
+          item.role === 'assistant' &&
+          item.parts.some((part) => part.kind === 'tool' && part.approvalStatus === 'pending'),
+      );
+      if (asSteer) {
+        setMessages((current) => [
+          ...current,
+          {
+            id: steerId,
+            role: 'system',
+            steerId,
+            content: input,
+            status: 'queued',
+            waitingApproval,
+            endsQuestion,
+            streaming: false,
+          },
+        ]);
+      } else {
+        errorNotifiedRef.current = false;
+        setRunningMode(requestMode);
+        setMessages((current) => [
+          ...current,
+          { id: createChatId(), role: 'user', content: input, streaming: false },
+          newAssistant(Date.now()),
+        ]);
+      }
+      sendingRef.current += 1;
+      syncRunning();
+    });
 
     await enqueue(async () => {
       try {
-        await ensureSubscribed();
+        await ensureSubscribed(sessionId);
         if (asSteer) {
-          const steer = messagesRef.current.find(
-            (item) => item.role === 'system' && item.steerId === steerId,
-          );
-          if (steer?.role === 'system' && steer.status === 'discarded') return;
+          let discarded = false;
+          let turnId = 0;
+          withBoundSession(sessionId, () => {
+            const steer = runtimeOf(sessionId).messages.find(
+              (item) => item.role === 'system' && item.steerId === steerId,
+            );
+            discarded = steer?.role === 'system' && steer.status === 'discarded';
+            turnId = currentTurnRef.current;
+          });
+          if (discarded) return;
           const result = await steerAgent({
-            sessionId: sessionIdRef.current,
+            sessionId,
             steerId,
-            turnId: currentTurnRef.current,
+            turnId,
             input,
             ...request,
             workspaceId: workspace,
             mode: requestMode,
           });
-          noteTurn(result.turnId);
-          if (result.outcome === 'discarded') {
-            applySteerDiscarded([steerId]);
-          }
-          if (result.outcome === 'started') {
-            setMessages((current) =>
-              current.flatMap((item): ChatMessage[] =>
-                item.role === 'system' && item.steerId === steerId
-                  ? [
-                      { id: item.id, role: 'user', content: item.content, streaming: false },
-                      newAssistant(Date.now()),
-                    ]
-                  : [item],
-              ),
-            );
-          }
-          if (cancelRequestedRef.current && result.outcome === 'started') {
-            cancelRequestedRef.current = false;
-            await cancelAgent(sessionIdRef.current, result.turnId);
+          let shouldCancel = false;
+          withBoundSession(sessionId, () => {
+            noteTurn(result.turnId);
+            if (result.outcome === 'discarded') {
+              applySteerDiscarded([steerId]);
+            }
+            if (result.outcome === 'started') {
+              setMessages((current) =>
+                current.flatMap((item): ChatMessage[] =>
+                  item.role === 'system' && item.steerId === steerId
+                    ? [
+                        { id: item.id, role: 'user', content: item.content, streaming: false },
+                        newAssistant(Date.now()),
+                      ]
+                    : [item],
+                ),
+              );
+            }
+            if (cancelRequestedRef.current && result.outcome === 'started') {
+              cancelRequestedRef.current = false;
+              shouldCancel = true;
+            }
+          });
+          if (shouldCancel) {
+            await cancelAgent(sessionId, result.turnId);
           }
           return;
         }
         const accepted = await startAgent({
-          sessionId: sessionIdRef.current,
+          sessionId,
           input,
           ...request,
           workspaceId: workspace,
           mode: requestMode,
         });
-        noteTurn(accepted.turnId);
-        if (cancelRequestedRef.current) {
-          cancelRequestedRef.current = false;
-          await cancelAgent(sessionIdRef.current, accepted.turnId);
+        let shouldCancel = false;
+        withBoundSession(sessionId, () => {
+          noteTurn(accepted.turnId);
+          if (cancelRequestedRef.current) {
+            cancelRequestedRef.current = false;
+            shouldCancel = true;
+          }
+        });
+        if (shouldCancel) {
+          await cancelAgent(sessionId, accepted.turnId);
         }
       } catch (error) {
-        cancelRequestedRef.current = false;
-        if (!errorNotifiedRef.current) {
-          message.error(toErrorMessage(error));
-        }
-        if (asSteer) {
-          const originalStillRunning = currentTurnRef.current > finishedTurnRef.current;
-          if (originalStillRunning) {
-            applySteerDiscarded([steerId]);
+        withBoundSession(sessionId, () => {
+          cancelRequestedRef.current = false;
+          if (!errorNotifiedRef.current) {
+            message.error(toErrorMessage(error));
+          }
+          if (asSteer) {
+            const originalStillRunning = currentTurnRef.current > finishedTurnRef.current;
+            if (originalStillRunning) {
+              applySteerDiscarded([steerId]);
+            } else {
+              setMessages((current) =>
+                current.map((item) =>
+                  item.role === 'system' && item.steerId === steerId
+                    ? { id: item.id, role: 'user', content: item.content, streaming: false }
+                    : item,
+                ),
+              );
+              finishAssistant();
+            }
           } else {
-            setMessages((current) =>
-              current.map((item) =>
-                item.role === 'system' && item.steerId === steerId
-                  ? { id: item.id, role: 'user', content: item.content, streaming: false }
-                  : item,
-              ),
-            );
+            discardQueuedSteers();
+            if (currentTurnRef.current > finishedTurnRef.current) {
+              noteFinished(currentTurnRef.current);
+            }
             finishAssistant();
           }
-        } else {
-          discardQueuedSteers();
-          if (currentTurnRef.current > finishedTurnRef.current) {
-            noteFinished(currentTurnRef.current);
-          }
-          finishAssistant();
-        }
+        });
       } finally {
-        sendingRef.current -= 1;
-        syncRunning();
+        withBoundSession(sessionId, () => {
+          sendingRef.current -= 1;
+          syncRunning();
+        });
       }
     });
     return true;
@@ -738,90 +1143,120 @@ export function useAgentChat() {
   });
   const stableSend = useCallback((input: string) => sendRef.current(input), []);
 
-  useEffect(() => {
-    void ensureSubscribed().catch(() => undefined);
-  }, []);
-
   // 输入区按引用比较取消函数；通过 ref 读取最新的提示实例，保持引用稳定
   const messageRef = useRef(message);
   useEffect(() => {
     messageRef.current = message;
   });
   const cancel = useCallback(async () => {
-    if (!runningRef.current) return;
-    const turn = currentTurnRef.current;
-    if (turn > finishedTurnRef.current) {
+    const binding = boundSessionRef.current;
+    if (!sessionReadyRef.current || !binding) return;
+    const sessionId = binding.sessionId;
+    let turn = 0;
+    let running = false;
+    let finished = 0;
+    withBoundSession(sessionId, () => {
+      running = runningRef.current;
+      turn = currentTurnRef.current;
+      finished = finishedTurnRef.current;
+      if (running && turn <= finished) {
+        cancelRequestedRef.current = true;
+      }
+    });
+    if (!running) return;
+    if (turn > finished) {
       try {
-        await cancelAgent(sessionIdRef.current, turn);
+        await cancelAgent(sessionId, turn);
       } catch (error) {
         messageRef.current.error(toErrorMessage(error));
       }
-      return;
     }
-    cancelRequestedRef.current = true;
   }, []);
 
   /** 计划卡上的显式执行；不新增用户气泡，由同一主 agent 接续计划。 */
   const executePlan = async (planId: string): Promise<boolean> => {
-    if (runningRef.current) return false;
+    const binding = boundSessionRef.current;
+    if (!sessionReadyRef.current || !binding) return false;
+    const sessionId = binding.sessionId;
+    let busy = false;
+    withBoundSession(sessionId, () => {
+      busy = runningRef.current;
+    });
+    if (busy) return false;
     const request = modelRequest();
     if (!request) {
       message.warning('请先选择模型，或在设置中添加供应商');
       return false;
     }
     setMode('execute');
-    errorNotifiedRef.current = false;
-    setRunningMode('execute');
-    setExecutingPlanId(planId);
-    setMessages((current) => [...current, newAssistant(Date.now())]);
-    sendingRef.current += 1;
-    syncRunning();
+    withBoundSession(sessionId, () => {
+      errorNotifiedRef.current = false;
+      setRunningMode('execute');
+      setExecutingPlanId(planId);
+      setMessages((current) => [...current, newAssistant(Date.now())]);
+      sendingRef.current += 1;
+      syncRunning();
+    });
     let acceptedTurn: number | undefined;
     await enqueue(async () => {
       try {
-        await ensureSubscribed();
+        await ensureSubscribed(sessionId);
         const accepted = await executeAgentPlan({
-          sessionId: sessionIdRef.current,
+          sessionId,
           planId,
           ...request,
         });
         acceptedTurn = accepted.turnId;
-        executingTurnRef.current = accepted.turnId;
-        noteTurn(accepted.turnId);
-        if (cancelRequestedRef.current) {
-          cancelRequestedRef.current = false;
-          await cancelAgent(sessionIdRef.current, accepted.turnId);
+        let shouldCancel = false;
+        withBoundSession(sessionId, () => {
+          executingTurnRef.current = accepted.turnId;
+          noteTurn(accepted.turnId);
+          if (cancelRequestedRef.current) {
+            cancelRequestedRef.current = false;
+            shouldCancel = true;
+          }
+        });
+        if (shouldCancel) {
+          await cancelAgent(sessionId, accepted.turnId);
         }
       } catch (error) {
-        cancelRequestedRef.current = false;
-        if (!errorNotifiedRef.current) {
-          message.error(toErrorMessage(error));
-        }
-        discardQueuedSteers();
-        if (currentTurnRef.current > finishedTurnRef.current) {
-          noteFinished(currentTurnRef.current);
-        }
-        finishAssistant();
-        setExecutingPlanId(undefined);
+        withBoundSession(sessionId, () => {
+          cancelRequestedRef.current = false;
+          if (!errorNotifiedRef.current) {
+            message.error(toErrorMessage(error));
+          }
+          discardQueuedSteers();
+          if (currentTurnRef.current > finishedTurnRef.current) {
+            noteFinished(currentTurnRef.current);
+          }
+          finishAssistant();
+          setExecutingPlanId(undefined);
+        });
       } finally {
-        sendingRef.current -= 1;
-        syncRunning();
+        withBoundSession(sessionId, () => {
+          sendingRef.current -= 1;
+          syncRunning();
+        });
       }
     });
     return acceptedTurn !== undefined;
   };
   /** 打开前重新读取本机文件状态，正文被外部删除时同步更新计划卡。 */
   const loadPlan = async (planId: string): Promise<PlanDto | undefined> => {
+    const binding = boundSessionRef.current;
+    if (!binding) return undefined;
     try {
-      const detail = await getAgentPlan(sessionIdRef.current, planId);
-      setPlans((current) => {
-        if (detail.plan.status === 'completed' || detail.plan.status === 'discarded') {
-          return current.filter((plan) => plan.id !== planId);
-        }
-        return [
-          ...current.filter((plan) => plan.workspaceId !== detail.plan.workspaceId),
-          detail.plan,
-        ];
+      const detail = await getAgentPlan(binding.sessionId, planId);
+      withBoundSession(binding.sessionId, () => {
+        setPlans((current) => {
+          if (detail.plan.status === 'completed' || detail.plan.status === 'discarded') {
+            return current.filter((plan) => plan.id !== planId);
+          }
+          return [
+            ...current.filter((plan) => plan.workspaceId !== detail.plan.workspaceId),
+            detail.plan,
+          ];
+        });
       });
       return detail.plan;
     } catch (error) {
@@ -831,38 +1266,45 @@ export function useAgentChat() {
   };
 
   const approve = async (callId: string, decision: ApprovalDecision) => {
+    const binding = boundSessionRef.current;
+    if (!sessionReadyRef.current || !binding) return;
+    const sessionId = binding.sessionId;
     const decidedAt = Date.now();
     // 先落下决定，避免批准返回前工具已经结束，完成事件仍按等待审批处理
-    updateToolPart(callId, (part) => {
-      if (decision === 'allow') {
-        // 工具若已结束，只补上允许，不能把完成状态改回执行中
-        if (part.endedAt != null) return { ...part, approvalStatus: 'allowed' };
+    withBoundSession(sessionId, () => {
+      updateToolPart(callId, (part) => {
+        if (decision === 'allow') {
+          // 工具若已结束，只补上允许，不能把完成状态改回执行中
+          if (part.endedAt != null) return { ...part, approvalStatus: 'allowed' };
+          return {
+            ...part,
+            approvalStatus: 'allowed',
+            toolStatus: 'loading',
+            startedAt: decidedAt,
+            endedAt: null,
+          };
+        }
         return {
           ...part,
-          approvalStatus: 'allowed',
-          toolStatus: 'loading',
-          startedAt: decidedAt,
-          endedAt: null,
+          approvalStatus: 'denied',
+          toolStatus: 'error',
+          endedAt: part.endedAt ?? decidedAt,
         };
-      }
-      return {
-        ...part,
-        approvalStatus: 'denied',
-        toolStatus: 'error',
-        endedAt: part.endedAt ?? decidedAt,
-      };
+      });
     });
     try {
-      await approveAgent(sessionIdRef.current, callId, decision);
+      await approveAgent(sessionId, callId, decision);
     } catch (error) {
-      updateToolPart(callId, (part) => {
-        if (decision === 'allow' && part.approvalStatus === 'allowed' && part.endedAt == null) {
-          return { ...part, approvalStatus: 'pending', toolStatus: 'loading' };
-        }
-        if (decision === 'deny' && part.approvalStatus === 'denied' && part.output == null) {
-          return { ...part, approvalStatus: 'pending', toolStatus: 'loading', endedAt: null };
-        }
-        return part;
+      withBoundSession(sessionId, () => {
+        updateToolPart(callId, (part) => {
+          if (decision === 'allow' && part.approvalStatus === 'allowed' && part.endedAt == null) {
+            return { ...part, approvalStatus: 'pending', toolStatus: 'loading' };
+          }
+          if (decision === 'deny' && part.approvalStatus === 'denied' && part.output == null) {
+            return { ...part, approvalStatus: 'pending', toolStatus: 'loading', endedAt: null };
+          }
+          return part;
+        });
       });
       message.error(toErrorMessage(error));
     }
@@ -878,17 +1320,27 @@ export function useAgentChat() {
 
   /** 提问卡点「继续」：提交全部题目的作答并关闭卡片 */
   const submitQuestionAnswers = async (): Promise<boolean> => {
-    const pending = pendingQuestionRef.current;
+    const binding = boundSessionRef.current;
+    if (!sessionReadyRef.current || !binding) return false;
+    const sessionId = binding.sessionId;
+    let pending: { callId: string; questions: QuestionDto[] } | undefined;
+    let answers: ReturnType<typeof draftToAnswer>[] = [];
+    withBoundSession(sessionId, () => {
+      pending = pendingQuestionRef.current;
+      answers = questionDraftsRef.current.map((draft, index) => draftToAnswer(draft, index));
+    });
     if (!pending) return false;
-    const answers = questionDraftsRef.current.map((draft, index) => draftToAnswer(draft, index));
+    const callId = pending.callId;
     try {
-      await answerAgent(sessionIdRef.current, pending.callId, answers);
-      updateToolPart(pending.callId, (part) => ({
-        ...part,
-        questionAnswers: answers,
-        questionEndedByMessage: false,
-      }));
-      clearQuestion();
+      await answerAgent(sessionId, callId, answers);
+      withBoundSession(sessionId, () => {
+        updateToolPart(callId, (part) => ({
+          ...part,
+          questionAnswers: answers,
+          questionEndedByMessage: false,
+        }));
+        clearQuestion();
+      });
       return true;
     } catch (error) {
       message.error(toErrorMessage(error));
@@ -909,14 +1361,19 @@ export function useAgentChat() {
     if (!path?.length) {
       setSelectedModel(null);
       setSelectedReasoning(undefined);
+      userPrefsDirtyRef.current = true;
       return;
     }
     setSelectedModel(path[0] ?? null);
     setSelectedReasoning(path[1] as ReasoningTier | undefined);
+    userPrefsDirtyRef.current = true;
   }, []);
 
   return {
     messages,
+    usage,
+    hasMoreHistory,
+    loadMoreHistory,
     running,
     runningMode,
     mode,
@@ -929,16 +1386,19 @@ export function useAgentChat() {
     plans: plans.filter((plan) => plan.workspaceId === workspaceId),
     executingPlanId,
     workspaceId,
+    sessionReady,
     selectWorkspace,
+    openWorkspace,
     modelOptions,
     modelValue,
     setSelectedModel: (value: string | null | undefined) => {
       setSelectedModel(value);
       setSelectedReasoning(undefined);
+      userPrefsDirtyRef.current = true;
     },
     reasoningOptions,
     reasoningValue,
-    setSelectedReasoning,
+    setSelectedReasoning: changeSelectedReasoning,
     cascaderOptions,
     cascaderValue,
     setCascaderValue,
@@ -946,6 +1406,7 @@ export function useAgentChat() {
     executePlan,
     loadPlan,
     cancel,
+    reloadFromStore,
   };
 }
 

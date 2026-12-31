@@ -116,8 +116,7 @@ mod tests {
             plans_root,
             path.clone(),
         );
-        record.submitted_body = Some(BODY.as_bytes().to_vec());
-        record.observed_body = record.submitted_body.clone();
+        record.mark_submitted(BODY.as_bytes().to_vec());
         if running {
             plan::begin_execution(&mut record).unwrap();
         }

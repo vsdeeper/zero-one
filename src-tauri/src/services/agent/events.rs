@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::dto::agent::{AgentEventDto, ApprovalDto, PlanDto, QuestionDto, ToolResultMetaDto};
+use crate::dto::agent::{
+    AgentEventDto, AgentUsageDto, ApprovalDto, PlanDto, QuestionDto, ToolResultMetaDto,
+};
 use crate::services::agent::config::MAIN_AGENT_ID;
 
 /// 事件出口：内部始终带 agent_id，主 agent 的 parent 为空。
@@ -74,20 +76,14 @@ impl EventSink {
         });
     }
 
-    pub fn usage(
-        &self,
-        input_tokens: u64,
-        output_tokens: u64,
-        cache_hit_tokens: Option<u64>,
-        cache_miss_tokens: Option<u64>,
-    ) {
+    pub fn usage(&self, usage: AgentUsageDto) {
         tracing::info!(
             session_id = %self.session_id,
             agent_id = %self.agent_id,
-            input_tokens,
-            output_tokens,
-            cache_hit_tokens = ?cache_hit_tokens,
-            cache_miss_tokens = ?cache_miss_tokens,
+            input_tokens = usage.input_tokens,
+            output_tokens = usage.totals.output_tokens,
+            cache_hit_tokens = ?usage.totals.cache_hit_tokens,
+            cache_miss_tokens = ?usage.totals.cache_miss_tokens,
             "模型用量"
         );
         (self.emit)(AgentEventDto::Usage {
@@ -95,10 +91,7 @@ impl EventSink {
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
             turn_id: self.turn_id,
-            input_tokens,
-            output_tokens,
-            cache_hit_tokens,
-            cache_miss_tokens,
+            usage,
         });
     }
 

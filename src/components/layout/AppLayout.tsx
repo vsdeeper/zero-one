@@ -9,7 +9,14 @@ import type { AppLayoutProps } from './types';
 import styles from './AppLayout.module.css';
 
 /** 应用外壳：左侧栏（菜单 / 设置）+ 右侧固定页头与可滚动内容区 */
-export default function AppLayout({ items, activeKey, onSelect, title, children }: AppLayoutProps) {
+export default function AppLayout({
+  items,
+  activeKey,
+  onSelect,
+  title,
+  siderExtra,
+  children,
+}: AppLayoutProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const activeTitle = title ?? items.find((item) => item.key === activeKey)?.label;
 
@@ -17,6 +24,7 @@ export default function AppLayout({ items, activeKey, onSelect, title, children 
     <Layout className={styles.layout}>
       <Layout.Sider width={SIDER_WIDTH} trigger={null} className={styles.sider}>
         <AppMenu items={items} activeKey={activeKey} onSelect={onSelect} />
+        {siderExtra}
         <div className={styles.settings}>
           <SettingsEntry onClick={() => setSettingsOpen(true)} />
         </div>

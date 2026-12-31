@@ -83,7 +83,7 @@ mod tests {
             plans_root,
             path.clone(),
         );
-        record.submitted_body = Some(body.to_vec());
+        record.mark_submitted(body.to_vec());
         record.observed_body = Some(body.to_vec());
         (
             PlanContext {

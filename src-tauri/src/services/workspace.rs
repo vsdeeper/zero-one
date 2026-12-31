@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::db::manager::DbManager;
 use crate::db::paths::ResolvedPaths;
 use crate::db::workspaces::{
-    delete_workspace, get_workspace, insert_workspace, list_workspaces, touch_workspace,
-    update_workspace_name, WorkspaceRow,
+    delete_workspace, delete_workspace_on, get_workspace, insert_workspace, list_workspaces,
+    touch_workspace, update_workspace_name, WorkspaceRow,
 };
 use crate::dto::workspace::{WorkspaceDto, WorkspaceKind};
 use crate::error::{AppError, AppResult};
@@ -24,10 +24,18 @@ const KIND_DEFAULT: &str = "default";
 const KIND_USER: &str = "user";
 
 /// 用户工作区 id 到本机路径的映射，只由本服务写入
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WorkspacePathMap {
     #[serde(default)]
     paths: HashMap<String, String>,
+}
+
+/// 移除工作区前准备好的登记与路径映射，供会话删除与登记删除放进同一事务
+pub(crate) struct WorkspaceRemovePrep {
+    pub row: WorkspaceRow,
+    original: WorkspacePathMap,
+    next: WorkspacePathMap,
+    had_path: bool,
 }
 
 /// 工作区服务：登记写入主库，本机路径写入 workspaces.json，变更串行执行以免并发登记绕过包含关系校验
@@ -240,8 +248,25 @@ impl WorkspaceService {
 
     /// 移除登记，不删除项目文件夹
     pub async fn remove(&self, id: &str) -> AppResult<()> {
+        let (_guard, prep) = self.prepare_remove(id).await?;
+        let pool = self.pool().await?;
+        delete_workspace(&pool, &prep.row.id).await?;
+        if prep.had_path {
+            if let Err(err) = self.save_paths(&prep.next) {
+                let _ = insert_workspace(&pool, &prep.row).await;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// 校验可否移除并准备路径映射，调用方持有返回的锁直到登记删除结束
+    pub(crate) async fn prepare_remove(
+        &self,
+        id: &str,
+    ) -> AppResult<(tokio::sync::MutexGuard<'_, ()>, WorkspaceRemovePrep)> {
         self.reject_if_swapping()?;
-        let _guard = self.guard.lock().await;
+        let guard = self.guard.lock().await;
         self.reject_if_swapping()?;
         let pool = self.pool().await?;
         let row = get_workspace(&pool, id.trim())
@@ -250,14 +275,45 @@ impl WorkspaceService {
         if row.kind == KIND_DEFAULT {
             return Err(AppError::InvalidArgument("默认工作区不可移除".into()));
         }
-        let mut map = self.load_paths()?;
+        let original = self.load_paths()?;
         self.reject_if_swapping()?;
-        delete_workspace(&pool, &row.id).await?;
-        if map.paths.remove(&row.id).is_some() {
-            if let Err(err) = self.save_paths(&map) {
-                let _ = insert_workspace(&pool, &row).await;
-                return Err(err);
-            }
+        let mut next = WorkspacePathMap {
+            paths: original.paths.clone(),
+        };
+        let had_path = next.paths.remove(&row.id).is_some();
+        Ok((
+            guard,
+            WorkspaceRemovePrep {
+                row,
+                original,
+                next,
+                had_path,
+            },
+        ))
+    }
+
+    /// 在事务内删除工作区登记
+    pub(crate) async fn delete_registration_on(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        id: &str,
+    ) -> AppResult<()> {
+        delete_workspace_on(&mut **tx, id).await?;
+        Ok(())
+    }
+
+    /// 写回移除后的路径映射；失败时调用方应回滚数据库事务
+    pub(crate) fn save_remove_paths(&self, prep: &WorkspaceRemovePrep) -> AppResult<()> {
+        if prep.had_path {
+            self.save_paths(&prep.next)?;
+        }
+        Ok(())
+    }
+
+    /// 登记删除未提交时把路径映射恢复成移除前
+    pub(crate) fn restore_remove_paths(&self, prep: &WorkspaceRemovePrep) -> AppResult<()> {
+        if prep.had_path {
+            self.save_paths(&prep.original)?;
         }
         Ok(())
     }
@@ -292,6 +348,30 @@ impl WorkspaceService {
             .await?
             .ok_or_else(|| AppError::InvalidArgument("工作区不存在".into()))?;
         Ok(self.to_dto(&updated, &map))
+    }
+
+    /// 确认工作区已登记；不可用时仍允许打开以查看历史
+    pub async fn require_registered(&self, id: &str) -> AppResult<String> {
+        self.reject_if_swapping()?;
+        let _guard = self.guard.lock().await;
+        self.reject_if_swapping()?;
+        let pool = self.pool().await?;
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(AppError::InvalidArgument("工作区 id 不能为空".into()));
+        }
+        get_workspace(&pool, id)
+            .await?
+            .ok_or_else(|| AppError::InvalidArgument("工作区不存在".into()))?;
+        Ok(id.to_string())
+    }
+
+    /// 记录工作区最近打开时间；查看不可用工作区的历史时也会更新
+    pub async fn mark_opened(&self, id: &str) -> AppResult<()> {
+        self.reject_if_swapping()?;
+        let pool = self.pool().await?;
+        touch_workspace(&pool, id, now_millis()).await?;
+        Ok(())
     }
 
     /// 启动 agent 前确认工作区存在且根目录可用，返回规范化根目录

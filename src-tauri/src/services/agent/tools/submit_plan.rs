@@ -87,8 +87,7 @@ impl Tool for SubmitPlan {
         }
         record.title = title;
         record.summary = summary;
-        record.submitted_body = Some(current.clone());
-        record.observed_body = Some(current);
+        record.mark_submitted(current);
         record.refresh_required = false;
         record.refresh_read_body = None;
         let output = if ctx.mode == RunMode::Execute && record.status == PlanStatus::Pending {
@@ -216,8 +215,7 @@ mod tests {
         record.title = "旧标题".into();
         record.summary = "旧摘要".into();
         record.status = PlanStatus::Running;
-        record.submitted_body = Some(b"old plan\n".to_vec());
-        record.observed_body = record.submitted_body.clone();
+        record.mark_submitted(b"old plan\n".to_vec());
         record.execution_body = Some(body.to_vec());
         record.refresh_required = true;
         record.refresh_read_body = Some(body.to_vec());

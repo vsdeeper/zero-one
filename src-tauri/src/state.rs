@@ -18,7 +18,7 @@ pub struct AppState {
     pub resolved: ResolvedPaths,
     /// 同步闸门：push/pull 会关池与替换库，必须串行执行
     pub sync_guard: SyncGate,
-    /// 内存中的 agent 会话与运行句柄；后台循环持有同一份
+    /// agent 会话与运行句柄；条目与计划记录随主库保存，后台循环持有同一份
     pub agent: Arc<AgentHub>,
     /// 工作区登记，存放在主库；本机路径在 workspaces.json
     pub workspaces: WorkspaceService,
@@ -27,9 +27,13 @@ pub struct AppState {
 impl AppState {
     pub fn new(db: DbManager, http: Client, llm_http: Client, resolved: ResolvedPaths) -> Self {
         let workspaces = WorkspaceService::new(db.clone(), resolved.clone());
-        let agent = Arc::new(AgentHub::new().with_paths(
-            crate::services::agent::paths::AgentPaths::from_resolved(&resolved),
-        ));
+        let agent = Arc::new(
+            AgentHub::new()
+                .with_paths(crate::services::agent::paths::AgentPaths::from_resolved(
+                    &resolved,
+                ))
+                .with_db(db.clone()),
+        );
         Self {
             db,
             http,

@@ -6,6 +6,8 @@ export type AppLayoutProps = {
   onSelect: (key: MenuKey) => void;
   /** 覆盖页头标题；对话页用会话名，不跟菜单文案绑死 */
   title?: string;
+  /** 侧栏菜单与设置之间的插槽，M5 起放工作区列表 */
+  siderExtra?: ReactNode;
   children: ReactNode;
 };
 

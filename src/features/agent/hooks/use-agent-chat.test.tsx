@@ -13,6 +13,10 @@ const {
   getAgentPlan,
   approveAgent,
   answerAgent,
+  openAgentWorkspace,
+  listAgentItems,
+  getAgentUsage,
+  updateAgentSession,
 } = vi.hoisted(() => ({
   startAgent: vi.fn(),
   subscribeAgent: vi.fn(),
@@ -22,6 +26,10 @@ const {
   getAgentPlan: vi.fn(),
   approveAgent: vi.fn(async () => undefined),
   answerAgent: vi.fn(async () => undefined),
+  openAgentWorkspace: vi.fn(),
+  listAgentItems: vi.fn(),
+  getAgentUsage: vi.fn(),
+  updateAgentSession: vi.fn(),
 }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -36,6 +44,10 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getAgentPlan,
     approveAgent,
     answerAgent,
+    openAgentWorkspace,
+    listAgentItems,
+    getAgentUsage,
+    updateAgentSession,
   };
 });
 
@@ -76,14 +88,39 @@ describe('useAgentChat', () => {
     approveAgent.mockResolvedValue(undefined);
     answerAgent.mockResolvedValue(undefined);
     steerAgent.mockResolvedValue({ outcome: 'queued', turnId: 1 });
+    openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
+      id: workspaceId === 'other' ? 's-other' : 's1',
+      workspaceId: workspaceId || 'default',
+      providerId: 'deepseek',
+      model: 'deepseek-flash',
+      mode: 'execute',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: null,
+      lastTurn: 0,
+      pendingApproval: null,
+      pendingQuestion: null,
+    }));
+    listAgentItems.mockResolvedValue({ items: [], hasMore: false });
+    getAgentUsage.mockResolvedValue({
+      inputTokens: null,
+      contextWindow: 128000,
+      occupancy: null,
+      totals: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheHitTokens: null,
+        cacheMissTokens: null,
+      },
+    });
+    updateAgentSession.mockResolvedValue({});
     await setProvidersSettings({ items: [{ id: 'deepseek', models: [flashModel] }] });
   });
 
-  function renderChat() {
+  async function renderChat() {
     const rendered = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
-    act(() => {
-      rendered.result.current.selectWorkspace('default');
-    });
+    await waitFor(() => expect(rendered.result.current.sessionReady).toBe(true));
     return rendered;
   }
 
@@ -116,7 +153,7 @@ describe('useAgentChat', () => {
       return { turnId: 1 };
     });
 
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await act(async () => {
       await result.current.send('问一句');
     });
@@ -167,7 +204,7 @@ describe('useAgentChat', () => {
       return { turnId: 1 };
     });
 
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await act(async () => {
       await result.current.send('问一句');
     });
@@ -188,7 +225,7 @@ describe('useAgentChat', () => {
 
   it('默认推理档位为 high，改选后按所选档位发送', async () => {
     startAgent.mockResolvedValue({ turnId: 1 });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await waitFor(() => {
       expect(result.current.reasoningValue).toBe('high');
     });
@@ -218,7 +255,7 @@ describe('useAgentChat', () => {
   });
 
   it('清空模型后不再回落到默认项', async () => {
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -229,7 +266,7 @@ describe('useAgentChat', () => {
   });
 
   it('已选模型从配置中消失后回落默认项', async () => {
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -253,7 +290,7 @@ describe('useAgentChat', () => {
       finish = () => undefined;
       return Promise.resolve({ turnId: 1 });
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('慢慢答');
     });
@@ -269,7 +306,7 @@ describe('useAgentChat', () => {
 
   it('运行中再次发送作为插话，不重复启动顶层循环', async () => {
     startAgent.mockImplementation(() => Promise.resolve({ turnId: 1 }));
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -301,7 +338,7 @@ describe('useAgentChat', () => {
       });
       throw new Error('模型挂了');
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -319,7 +356,7 @@ describe('useAgentChat', () => {
 
   it('仅命令拒绝时仍提示错误', async () => {
     startAgent.mockRejectedValue(new Error('未配置密钥'));
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -342,7 +379,7 @@ describe('useAgentChat', () => {
           rejectStart = reject;
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -374,7 +411,7 @@ describe('useAgentChat', () => {
           rejectExecute = reject;
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.executePlan('p1');
     });
@@ -411,7 +448,7 @@ describe('useAgentChat', () => {
           rejectSteer = reject;
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -455,8 +492,8 @@ describe('useAgentChat', () => {
     subscribeAgent.mockImplementation(async (_sessionId, onEvent) => {
       emitTest = onEvent;
     });
-    const { result } = renderChat();
-    await waitFor(() => expect(subscribeAgent).toHaveBeenCalledTimes(1));
+    const { result } = await renderChat();
+    await waitFor(() => expect(subscribeAgent).toHaveBeenCalled());
 
     startAgent.mockImplementation(async (request) => {
       emitTest?.({
@@ -497,7 +534,7 @@ describe('useAgentChat', () => {
           rejectStart = reject;
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -545,7 +582,7 @@ describe('useAgentChat', () => {
           rejectStart = reject;
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -601,7 +638,7 @@ describe('useAgentChat', () => {
           rejectStart = reject;
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -661,7 +698,7 @@ describe('useAgentChat', () => {
       sessionId = request.sessionId;
       throw new Error('模型挂了');
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -728,7 +765,7 @@ describe('useAgentChat', () => {
       return { turnId: 2 };
     });
 
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -775,7 +812,7 @@ describe('useAgentChat', () => {
       return Promise.resolve({ turnId: 1 });
     });
     let session = '';
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('查代码');
     });
@@ -834,7 +871,7 @@ describe('useAgentChat', () => {
       session = request.sessionId;
       return Promise.resolve({ turnId: 1 });
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -889,7 +926,7 @@ describe('useAgentChat', () => {
       finish = () => undefined;
       return Promise.resolve({ turnId: 1 });
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -952,7 +989,7 @@ describe('useAgentChat', () => {
       });
       return { outcome: 'started', turnId: 2 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1002,7 +1039,7 @@ describe('useAgentChat', () => {
       });
       return { outcome: 'started', turnId: 2 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1063,7 +1100,7 @@ describe('useAgentChat', () => {
       return { turnId: 2 };
     });
 
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -1150,7 +1187,7 @@ describe('useAgentChat', () => {
       return { turnId: 2 };
     });
 
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await waitFor(() => {
       expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
     });
@@ -1227,7 +1264,7 @@ describe('useAgentChat', () => {
       steerEmit = emitTest;
       return { outcome: 'started', turnId: 2 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1284,7 +1321,7 @@ describe('useAgentChat', () => {
           releaseSteer = () => resolve({ outcome: 'started', turnId: 2 });
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1345,7 +1382,7 @@ describe('useAgentChat', () => {
       }
       return { outcome: 'queued', turnId: 1 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1389,7 +1426,7 @@ describe('useAgentChat', () => {
       }
       return { outcome: 'queued', turnId: 1 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1432,7 +1469,7 @@ describe('useAgentChat', () => {
           rejectSteer = reject;
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1477,7 +1514,7 @@ describe('useAgentChat', () => {
           rejectSteer = reject;
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1523,7 +1560,7 @@ describe('useAgentChat', () => {
           rejectSteer = reject;
         }),
     );
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1570,7 +1607,7 @@ describe('useAgentChat', () => {
       return Promise.resolve({ turnId: 1 });
     });
     steerAgent.mockRejectedValue(new Error('插话失败'));
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1622,7 +1659,7 @@ describe('useAgentChat', () => {
       });
       return { outcome: 'started', turnId: 2 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1653,7 +1690,7 @@ describe('useAgentChat', () => {
       steerEmit = emitTest;
       return { outcome: 'started', turnId: 2 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1716,7 +1753,7 @@ describe('useAgentChat', () => {
       }
       throw new Error('插话失败');
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1781,7 +1818,7 @@ describe('useAgentChat', () => {
       });
       return { outcome: 'started', turnId: 2 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1849,7 +1886,7 @@ describe('useAgentChat', () => {
       });
       return { outcome: 'started', turnId: 2 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -1891,7 +1928,7 @@ describe('useAgentChat', () => {
   });
 
   it.each(['', '   \n'])('空消息和仅含空白的消息不发送：「%s」', async (input) => {
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await act(async () => {
       await result.current.send(input);
     });
@@ -1909,13 +1946,38 @@ describe('useAgentChat', () => {
     expect(result.current.messages.some((item) => item.role === 'system')).toBe(false);
   });
 
-  it('未选择工作区时不发送并提示', async () => {
+  it('打开完成前不发送', async () => {
+    let release: ((value: unknown) => void) | undefined;
+    openAgentWorkspace.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
     const { result } = renderHook(() => useAgentChat(), { wrapper: createWrapper() });
+    await waitFor(() => expect(openAgentWorkspace).toHaveBeenCalled());
     await act(async () => {
-      await result.current.send('问一句');
+      expect(await result.current.send('问一句')).toBe(false);
     });
     expect(startAgent).not.toHaveBeenCalled();
-    expect(await screen.findByText('请先选择工作区')).toBeInTheDocument();
+    expect(result.current.sessionReady).toBe(false);
+    await act(async () => {
+      release?.({
+        id: 's1',
+        workspaceId: 'default',
+        providerId: 'deepseek',
+        model: 'deepseek-flash',
+        mode: 'execute',
+        reasoningEnabled: true,
+        reasoningEffort: 'high',
+        currentPlan: null,
+        activeTurn: null,
+        lastTurn: 0,
+        pendingApproval: null,
+        pendingQuestion: null,
+      });
+    });
+    await waitFor(() => expect(result.current.sessionReady).toBe(true));
   });
 
   it('计划模式发送后保留模式，并用 PlanUpdated 建立计划卡', async () => {
@@ -1942,7 +2004,7 @@ describe('useAgentChat', () => {
       });
       emitTest?.({ ...base, kind: 'turnFinished', cancelled: false });
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       result.current.setMode('plan');
     });
@@ -1962,7 +2024,7 @@ describe('useAgentChat', () => {
       session = request.sessionId;
       return Promise.resolve({ turnId: 1 });
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       result.current.setMode('plan');
     });
@@ -2003,7 +2065,7 @@ describe('useAgentChat', () => {
     steerAgent.mockImplementation(async () => {
       return { outcome: 'started', turnId: 2 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       result.current.setMode('plan');
     });
@@ -2064,7 +2126,7 @@ describe('useAgentChat', () => {
       emitTest?.({ ...base, kind: 'planUpdated', plan: { ...plan, status: 'discarded' } });
       emitTest?.({ ...base, kind: 'turnFinished', cancelled: false });
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       result.current.setMode('plan');
     });
@@ -2085,7 +2147,7 @@ describe('useAgentChat', () => {
         cancelled: false,
       });
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       result.current.setMode('ask');
     });
@@ -2108,29 +2170,39 @@ describe('useAgentChat', () => {
         ...base,
         kind: 'planUpdated',
         plan: {
-          id: 'p-other',
-          workspaceId: 'other',
-          title: '另一工作区',
+          id: 'p-default',
+          workspaceId: 'default',
+          title: '默认工作区计划',
           summary: '摘要',
           status: 'pending',
           bodyAvailable: true,
-          bodyPath: 'C:\\data\\plans\\p-other.md',
+          bodyPath: 'C:\\data\\plans\\p-default.md',
           progress: null,
         },
       });
       emitTest?.({ ...base, kind: 'turnFinished', cancelled: false });
+      return { turnId: 1 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await act(async () => {
       await result.current.send('生成计划');
     });
-    expect(result.current.plans).toEqual([]);
+    expect(result.current.plans).toEqual([
+      expect.objectContaining({ id: 'p-default', workspaceId: 'default' }),
+    ]);
     act(() => {
       result.current.selectWorkspace('other');
     });
-    expect(result.current.plans).toEqual([
-      expect.objectContaining({ id: 'p-other', workspaceId: 'other' }),
-    ]);
+    await waitFor(() => expect(result.current.workspaceId).toBe('other'));
+    expect(result.current.plans).toEqual([]);
+    act(() => {
+      result.current.selectWorkspace('default');
+    });
+    await waitFor(() =>
+      expect(result.current.plans).toEqual([
+        expect.objectContaining({ id: 'p-default', workspaceId: 'default' }),
+      ]),
+    );
   });
 
   it('同一工作区连续收到计划更新时只保留一个当前计划', async () => {
@@ -2159,7 +2231,7 @@ describe('useAgentChat', () => {
       }
       emitTest?.({ ...base, kind: 'turnFinished', cancelled: false });
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await act(async () => {
       await result.current.send('生成计划');
     });
@@ -2203,7 +2275,7 @@ describe('useAgentChat', () => {
       },
       body: null,
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await act(async () => {
       await result.current.send('生成计划');
     });
@@ -2239,7 +2311,7 @@ describe('useAgentChat', () => {
       emitTest?.({ ...base, kind: 'turnFinished', cancelled: false });
       return { turnId: 1 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       result.current.setMode('plan');
     });
@@ -2279,7 +2351,7 @@ describe('useAgentChat', () => {
       }
       return Promise.resolve({ turnId: 1 });
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     await act(async () => {
       await result.current.send('生成计划');
     });
@@ -2361,7 +2433,7 @@ describe('useAgentChat', () => {
       });
       return { turnId: 1 };
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       result.current.setMode('plan');
     });
@@ -2410,7 +2482,7 @@ describe('useAgentChat', () => {
         release = resolve;
       });
     });
-    const { result } = renderChat();
+    const { result } = await renderChat();
     act(() => {
       void result.current.send('问');
     });
@@ -2430,5 +2502,584 @@ describe('useAgentChat', () => {
       expect(assistant.parts.map((part) => part.text)).toEqual(['答']);
       expect(assistant.streaming).toBe(false);
     }
+  });
+
+  it('打开会话时按双冒号恢复模型，且不把当前选择写回', async () => {
+    const { result } = await renderChat();
+    await waitFor(() => {
+      expect(result.current.modelValue).toBe('deepseek::deepseek-flash');
+    });
+    expect(updateAgentSession).not.toHaveBeenCalled();
+  });
+
+  it('切走再切回时仍能收到进行中的输出', async () => {
+    const handlers = new Map<string, (event: AgentEventDto) => void>();
+    subscribeAgent.mockImplementation(async (sessionId, onEvent) => {
+      handlers.set(sessionId, onEvent);
+      emitTest = onEvent;
+    });
+    startAgent.mockImplementation(async () => ({ turnId: 1 }));
+    const { result } = await renderChat();
+    await act(async () => {
+      await result.current.send('后台继续');
+    });
+    act(() => {
+      handlers.get('s1')?.({
+        kind: 'turnStarted',
+        steerId: null,
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+      });
+    });
+    act(() => {
+      result.current.selectWorkspace('other');
+    });
+    await waitFor(() =>
+      expect(subscribeAgent).toHaveBeenCalledWith('s-other', expect.any(Function)),
+    );
+    act(() => {
+      handlers.get('s1')?.({
+        kind: 'textDelta',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+        text: '还在写',
+      });
+    });
+    act(() => {
+      result.current.selectWorkspace('default');
+    });
+    await waitFor(() => expect(result.current.workspaceId).toBe('default'));
+    await waitFor(() => {
+      const assistant = result.current.messages.find((item) => item.role === 'assistant');
+      expect(assistant?.role).toBe('assistant');
+      if (assistant?.role === 'assistant') {
+        expect(assistant.parts.some((part) => part.text === '还在写')).toBe(true);
+      }
+    });
+    expect(result.current.running).toBe(true);
+  });
+
+  it('后台会话的用量事件不改当前用量条', async () => {
+    const handlers = new Map<string, (event: AgentEventDto) => void>();
+    subscribeAgent.mockImplementation(async (sessionId, onEvent) => {
+      handlers.set(sessionId, onEvent);
+      emitTest = onEvent;
+    });
+    getAgentUsage.mockImplementation(async (sessionId: string) => ({
+      inputTokens: sessionId === 's1' ? 12 : 99,
+      contextWindow: 128000,
+      occupancy: null,
+      totals: {
+        inputTokens: sessionId === 's1' ? 12 : 99,
+        outputTokens: 1,
+        cacheHitTokens: null,
+        cacheMissTokens: null,
+      },
+    }));
+    const { result } = await renderChat();
+    await waitFor(() => expect(result.current.usage?.inputTokens).toBe(12));
+    act(() => {
+      result.current.selectWorkspace('other');
+    });
+    await waitFor(() => expect(result.current.usage?.inputTokens).toBe(99));
+    act(() => {
+      handlers.get('s1')?.({
+        kind: 'usage',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+        usage: {
+          inputTokens: 12,
+          contextWindow: null,
+          occupancy: null,
+          totals: {
+            inputTokens: 12,
+            outputTokens: 1,
+            cacheHitTokens: null,
+            cacheMissTokens: null,
+          },
+        },
+      });
+    });
+    expect(result.current.usage?.inputTokens).toBe(99);
+  });
+
+  it('切回已缓存会话后仍能加载更早历史', async () => {
+    listAgentItems.mockImplementation(async (sessionId: string, beforeSeq?: number | null) => {
+      if (sessionId !== 's1') return { items: [], hasMore: false };
+      if (beforeSeq == null) {
+        return {
+          items: [
+            {
+              seq: 3,
+              turnId: 2,
+              kind: 'user',
+              text: '第二轮',
+              callId: null,
+              name: null,
+              arguments: null,
+              output: null,
+              isError: null,
+              hidden: false,
+              endsQuestion: false,
+              waitingApproval: false,
+              steerId: null,
+            },
+          ],
+          hasMore: true,
+        };
+      }
+      return {
+        items: [
+          {
+            seq: 1,
+            turnId: 1,
+            kind: 'user',
+            text: '第一轮',
+            callId: null,
+            name: null,
+            arguments: null,
+            output: null,
+            isError: null,
+            hidden: false,
+            endsQuestion: false,
+            waitingApproval: false,
+            steerId: null,
+          },
+        ],
+        hasMore: false,
+      };
+    });
+    const { result } = await renderChat();
+    await waitFor(() => expect(result.current.hasMoreHistory).toBe(true));
+    act(() => {
+      result.current.selectWorkspace('other');
+    });
+    await waitFor(() => expect(result.current.workspaceId).toBe('other'));
+    act(() => {
+      result.current.selectWorkspace('default');
+    });
+    await waitFor(() => expect(result.current.messages[0]).toMatchObject({ content: '第二轮' }));
+    expect(result.current.hasMoreHistory).toBe(true);
+    await act(async () => {
+      await result.current.loadMoreHistory();
+    });
+    expect(listAgentItems).toHaveBeenCalledWith('s1', 3);
+    expect(result.current.messages[0]).toMatchObject({ content: '第一轮' });
+  });
+
+  it('启动时不传工作区 id，按打开接口恢复会话', async () => {
+    const { result } = await renderChat();
+    expect(openAgentWorkspace).toHaveBeenCalledWith(undefined);
+    expect(result.current.workspaceId).toBe('default');
+    expect(result.current.sessionReady).toBe(true);
+  });
+
+  it('发送后立刻切走，命令仍打到原会话', async () => {
+    let release: ((value: { turnId: number }) => void) | undefined;
+    startAgent.mockImplementation(
+      () =>
+        new Promise<{ turnId: number }>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const { result } = await renderChat();
+    act(() => {
+      void result.current.send('原会话');
+    });
+    await waitFor(() => expect(startAgent).toHaveBeenCalledTimes(1));
+    act(() => {
+      result.current.selectWorkspace('other');
+    });
+    await waitFor(() => expect(result.current.workspaceId).toBe('other'));
+    await act(async () => {
+      release?.({ turnId: 1 });
+    });
+    expect(startAgent).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 's1' }));
+    await waitFor(() => expect(result.current.running).toBe(false));
+  });
+
+  it('加载更早历史时切走不会插到新会话', async () => {
+    let release: ((value: { items: unknown[]; hasMore: boolean }) => void) | undefined;
+    listAgentItems.mockImplementation(async (sessionId: string, beforeSeq?: number) => {
+      if (sessionId === 's1' && beforeSeq == null) {
+        return {
+          items: [
+            {
+              seq: 3,
+              turnId: 2,
+              kind: 'user',
+              text: '第二轮',
+              callId: null,
+              name: null,
+              arguments: null,
+              output: null,
+              isError: null,
+              hidden: false,
+              endsQuestion: false,
+              waitingApproval: false,
+              steerId: null,
+            },
+          ],
+          hasMore: true,
+        };
+      }
+      if (sessionId === 's1' && beforeSeq === 3) {
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      }
+      return { items: [], hasMore: false };
+    });
+    const { result } = await renderChat();
+    await waitFor(() => expect(result.current.hasMoreHistory).toBe(true));
+    act(() => {
+      void result.current.loadMoreHistory();
+    });
+    await waitFor(() => expect(listAgentItems).toHaveBeenCalledWith('s1', 3));
+    act(() => {
+      result.current.selectWorkspace('other');
+    });
+    await waitFor(() => expect(result.current.workspaceId).toBe('other'));
+    await act(async () => {
+      release?.({
+        items: [
+          {
+            seq: 1,
+            turnId: 1,
+            kind: 'user',
+            text: '第一轮',
+            callId: null,
+            name: null,
+            arguments: null,
+            output: null,
+            isError: null,
+            hidden: false,
+            endsQuestion: false,
+            waitingApproval: false,
+            steerId: null,
+          },
+        ],
+        hasMore: false,
+      });
+    });
+    expect(
+      result.current.messages.some((item) => item.role === 'user' && item.content === '第一轮'),
+    ).toBe(false);
+  });
+
+  it('重开仍在运行的会话后能继续收事件', async () => {
+    openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
+      id: workspaceId === 'other' ? 's-other' : 's1',
+      workspaceId: workspaceId || 'default',
+      providerId: 'deepseek',
+      model: 'deepseek-flash',
+      mode: 'execute',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: 1,
+      lastTurn: 1,
+      pendingApproval: null,
+      pendingQuestion: null,
+    }));
+    listAgentItems.mockResolvedValue({
+      items: [
+        {
+          seq: 2,
+          turnId: 1,
+          kind: 'user',
+          text: '继续',
+          callId: null,
+          name: null,
+          arguments: null,
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+        },
+      ],
+      hasMore: false,
+    });
+    const { result } = await renderChat();
+    expect(result.current.running).toBe(true);
+    act(() => {
+      emitTest?.({
+        kind: 'textDelta',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+        text: '还在写',
+      });
+    });
+    await waitFor(() => {
+      const assistant = result.current.messages.find((item) => item.role === 'assistant');
+      expect(assistant?.role).toBe('assistant');
+      if (assistant?.role === 'assistant') {
+        expect(assistant.parts.some((part) => part.text === '还在写')).toBe(true);
+      }
+    });
+  });
+
+  it('用户改模型会写入当前会话', async () => {
+    const { result } = await renderChat();
+    act(() => {
+      result.current.setCascaderValue(['deepseek::deepseek-flash', 'low']);
+    });
+    await waitFor(() =>
+      expect(updateAgentSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: 's1',
+          model: 'deepseek-flash',
+          reasoningEffort: 'low',
+        }),
+      ),
+    );
+  });
+
+  it('空闲会话里没有结果的工具不会显示成功', async () => {
+    listAgentItems.mockResolvedValue({
+      items: [
+        {
+          seq: 1,
+          turnId: 1,
+          kind: 'user',
+          text: '读一下',
+          callId: null,
+          name: null,
+          arguments: null,
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+        },
+        {
+          seq: 2,
+          turnId: 1,
+          kind: 'toolCall',
+          text: null,
+          callId: 'c1',
+          name: 'read_file',
+          arguments: '{}',
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+        },
+      ],
+      hasMore: false,
+    });
+    openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
+      id: 's1',
+      workspaceId: workspaceId || 'default',
+      providerId: 'deepseek',
+      model: 'deepseek-flash',
+      mode: 'execute',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: null,
+      lastTurn: 1,
+      pendingApproval: null,
+      pendingQuestion: null,
+    }));
+    const { result } = await renderChat();
+    const assistant = result.current.messages.find((item) => item.role === 'assistant');
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.parts[0]).toMatchObject({
+        kind: 'tool',
+        toolStatus: 'error',
+        output: '本轮已中断',
+      });
+    }
+  });
+
+  it('重开仍在等待审批的会话会恢复审批卡', async () => {
+    openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
+      id: 's1',
+      workspaceId: workspaceId || 'default',
+      providerId: 'deepseek',
+      model: 'deepseek-flash',
+      mode: 'execute',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: 1,
+      lastTurn: 1,
+      pendingApproval: {
+        callId: 'c1',
+        turnId: 1,
+        approval: {
+          kind: 'shell',
+          command: 'echo hi',
+          timeoutSeconds: 30,
+          scripts: [],
+          risks: [],
+        },
+      },
+      pendingQuestion: null,
+    }));
+    listAgentItems.mockResolvedValue({
+      items: [
+        {
+          seq: 1,
+          turnId: 1,
+          kind: 'user',
+          text: '跑一下',
+          callId: null,
+          name: null,
+          arguments: null,
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+        },
+        {
+          seq: 2,
+          turnId: 1,
+          kind: 'toolCall',
+          text: null,
+          callId: 'c1',
+          name: 'run_shell',
+          arguments: '{}',
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: true,
+          steerId: null,
+        },
+      ],
+      hasMore: false,
+    });
+    const { result } = await renderChat();
+    expect(result.current.running).toBe(true);
+    const assistant = result.current.messages.find((item) => item.role === 'assistant');
+    expect(assistant?.role === 'assistant' && assistant.parts[0]).toMatchObject({
+      callId: 'c1',
+      approvalStatus: 'pending',
+      toolStatus: 'loading',
+      approval: { kind: 'shell', command: 'echo hi' },
+    });
+  });
+
+  it('重开仍在等待提问的会话会恢复提问卡', async () => {
+    openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
+      id: 's1',
+      workspaceId: workspaceId || 'default',
+      providerId: 'deepseek',
+      model: 'deepseek-flash',
+      mode: 'ask',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: 1,
+      lastTurn: 1,
+      pendingApproval: null,
+      pendingQuestion: {
+        callId: 'q1',
+        turnId: 1,
+        questions: [
+          {
+            question: '选哪个',
+            options: [
+              { label: '甲', recommended: true },
+              { label: '乙', recommended: false },
+            ],
+            multiSelect: false,
+          },
+        ],
+      },
+    }));
+    listAgentItems.mockResolvedValue({
+      items: [
+        {
+          seq: 1,
+          turnId: 1,
+          kind: 'user',
+          text: '问问',
+          callId: null,
+          name: null,
+          arguments: null,
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+        },
+        {
+          seq: 2,
+          turnId: 1,
+          kind: 'toolCall',
+          text: null,
+          callId: 'q1',
+          name: 'ask_question',
+          arguments: '{}',
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+        },
+      ],
+      hasMore: false,
+    });
+    const { result } = await renderChat();
+    expect(result.current.pendingQuestion?.callId).toBe('q1');
+    expect(result.current.pendingQuestion?.questions[0]?.question).toBe('选哪个');
+  });
+
+  it('用量事件直接更新用量条，不再立刻回读数据库', async () => {
+    const { result } = await renderChat();
+    const usageCalls = getAgentUsage.mock.calls.length;
+    act(() => {
+      emitTest?.({
+        kind: 'turnStarted',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+        steerId: null,
+      });
+      emitTest?.({
+        kind: 'usage',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+        usage: {
+          inputTokens: 7,
+          contextWindow: null,
+          occupancy: null,
+          totals: {
+            inputTokens: 7,
+            outputTokens: 2,
+            cacheHitTokens: null,
+            cacheMissTokens: null,
+          },
+        },
+      });
+    });
+    expect(result.current.usage?.inputTokens).toBe(7);
+    expect(result.current.usage?.contextWindow).toBe(128000);
+    expect(result.current.usage?.totals.inputTokens).toBe(7);
+    expect(getAgentUsage.mock.calls.length).toBe(usageCalls);
   });
 });

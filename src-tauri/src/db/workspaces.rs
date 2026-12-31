@@ -15,10 +15,10 @@ pub struct WorkspaceRow {
     pub last_opened_at: i64,
 }
 
-/// 列出全部工作区，默认工作区在前，其余按创建时间排序
+/// 列出全部工作区，默认工作区在前，其余按最近打开时间排序
 pub async fn list_workspaces(pool: &DbPool) -> Result<Vec<WorkspaceRow>, sqlx::Error> {
     sqlx::query_as::<_, WorkspaceRow>(
-        "SELECT id, name, kind, settings, created_at, last_opened_at FROM workspaces ORDER BY CASE kind WHEN 'default' THEN 0 ELSE 1 END, created_at, rowid",
+        "SELECT id, name, kind, settings, created_at, last_opened_at FROM workspaces ORDER BY CASE kind WHEN 'default' THEN 0 ELSE 1 END, last_opened_at DESC, rowid",
     )
     .fetch_all(pool)
     .await
@@ -52,9 +52,17 @@ pub async fn insert_workspace(pool: &DbPool, row: &WorkspaceRow) -> Result<(), s
 
 /// 删除登记，返回受影响行数
 pub async fn delete_workspace(pool: &DbPool, id: &str) -> Result<u64, sqlx::Error> {
+    delete_workspace_on(pool, id).await
+}
+
+/// 在给定执行器上删除登记，返回受影响行数
+pub async fn delete_workspace_on<'e, E>(executor: E, id: &str) -> Result<u64, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let result = sqlx::query("DELETE FROM workspaces WHERE id = ? AND kind <> 'default'")
         .bind(id)
-        .execute(pool)
+        .execute(executor)
         .await?;
     Ok(result.rows_affected())
 }
@@ -118,6 +126,34 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(sessions, 0);
+        assert_eq!(sessions, 1);
+        let items: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_items'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(items, 1);
+        let plans: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'plans'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(plans, 1);
+        let usage: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_usage'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(usage, 1);
+        let current: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'current_workspace'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(current, 1);
     }
 }

@@ -39,14 +39,11 @@ describe('AppLayout', () => {
     expect(screen.getByText('设置')).toBeInTheDocument();
   });
 
-  it('点击菜单切换页头标题与主内容区', async () => {
-    const user = userEvent.setup();
+  it('侧栏不再提供对话菜单', () => {
     renderLayout();
     expect(screen.getByRole('banner')).toHaveTextContent('工作台');
     expect(screen.getByText('工作台内容')).toBeInTheDocument();
-    await user.click(screen.getByText('对话'));
-    expect(await screen.findByText('对话内容')).toBeInTheDocument();
-    expect(screen.getByRole('banner')).toHaveTextContent('对话');
+    expect(screen.queryByText('对话')).not.toBeInTheDocument();
   });
 
   it('点击设置入口打开弹窗', async () => {

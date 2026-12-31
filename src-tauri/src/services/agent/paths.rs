@@ -10,6 +10,7 @@ pub struct AgentPaths {
     pub user_data_root: Option<PathBuf>,
     pub default_workspace_root: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
+    pub plans_dir: Option<PathBuf>,
 }
 
 impl AgentPaths {
@@ -19,6 +20,7 @@ impl AgentPaths {
             user_data_root: Some(resolved.user_dir.clone()),
             default_workspace_root: Some(resolved.default_workspace_dir.clone()),
             home_dir: resolved.user_dir.parent().map(|path| path.to_path_buf()),
+            plans_dir: Some(resolved.plans_dir.clone()),
         }
     }
 

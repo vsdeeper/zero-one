@@ -14,6 +14,7 @@ pub enum QuestionOutcome {
 
 struct PendingApproval {
     call_id: String,
+    approval: ApprovalDto,
     sender: oneshot::Sender<ApprovalDecision>,
 }
 
@@ -50,7 +51,7 @@ impl InteractionBroker {
     pub fn begin_approval(
         &self,
         call_id: &str,
-        _approval: &ApprovalDto,
+        approval: &ApprovalDto,
     ) -> Result<oneshot::Receiver<ApprovalDecision>, String> {
         let mut inner = self.inner.lock().expect("交互锁 poisoned");
         if inner.approval.is_some() || inner.question.is_some() {
@@ -59,9 +60,20 @@ impl InteractionBroker {
         let (sender, receiver) = oneshot::channel();
         inner.approval = Some(PendingApproval {
             call_id: call_id.to_string(),
+            approval: approval.clone(),
             sender,
         });
         Ok(receiver)
+    }
+
+    /// 当前挂起的审批，供打开会话时还原界面
+    pub fn pending_approval(&self) -> Option<(String, ApprovalDto)> {
+        self.inner
+            .lock()
+            .expect("交互锁 poisoned")
+            .approval
+            .as_ref()
+            .map(|pending| (pending.call_id.clone(), pending.approval.clone()))
     }
 
     pub fn has_pending_approval(&self) -> bool {
@@ -129,6 +141,16 @@ impl InteractionBroker {
             .expect("交互锁 poisoned")
             .question
             .is_some()
+    }
+
+    /// 当前挂起的提问，供打开会话时还原界面
+    pub fn pending_question(&self) -> Option<(String, Vec<QuestionDto>)> {
+        self.inner
+            .lock()
+            .expect("交互锁 poisoned")
+            .question
+            .as_ref()
+            .map(|pending| (pending.call_id.clone(), pending.questions.clone()))
     }
 
     /// 用户直接发消息时结束提问；消息留在插话队列，稍后按 User 注入。

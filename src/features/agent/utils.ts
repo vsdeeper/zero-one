@@ -1,13 +1,16 @@
-import type { QuestionAnswerDto, QuestionDto } from '@/lib/api';
+import type { AgentItemDto, QuestionAnswerDto, QuestionDto } from '@/lib/api';
 import type { ProviderEntry, ProviderModel, ReasoningTier } from '@/types/provider';
 import { DEFAULT_MODEL_ID, DEFAULT_PROVIDER_ID } from './constants';
 import type {
+  AssistantChatMessage,
   ChatCascaderOption,
+  ChatMessage,
   ChatModelOption,
   ChatPart,
   ChatPartKind,
   ChatReasoningOption,
   QuestionDraft,
+  UserChatMessage,
 } from './types';
 
 /** 把已配置供应商模型摊成下拉选项 */
@@ -187,6 +190,90 @@ export function draftToAnswer(draft: QuestionDraft, questionIndex: number): Ques
 /** 实时输出只保留末尾一段，避免长命令把界面撑满 */
 export function capOutput(text: string, limit = 20000): string {
   return text.length <= limit ? text : text.slice(text.length - limit);
+}
+
+/** 把落库条目还原成消息流；系统说明与隐藏工具结果不展示 */
+export function itemsToMessages(items: AgentItemDto[], activeTurn?: number | null): ChatMessage[] {
+  const messages: ChatMessage[] = [];
+  let assistant: AssistantChatMessage | undefined;
+  const hiddenCalls = new Set(
+    items
+      .filter((item) => item.kind === 'toolResult' && item.hidden && item.callId)
+      .map((item) => item.callId as string),
+  );
+  const closeAssistant = () => {
+    if (!assistant) return;
+    assistant.streaming = false;
+    assistant.endedAt = assistant.endedAt ?? assistant.startedAt;
+    messages.push(assistant);
+    assistant = undefined;
+  };
+  for (const item of items) {
+    if (item.kind === 'system') continue;
+    if (item.kind === 'user') {
+      closeAssistant();
+      const user: UserChatMessage = {
+        id: `item-${item.seq}`,
+        role: 'user',
+        content: item.text ?? '',
+        streaming: false,
+      };
+      messages.push(user);
+      continue;
+    }
+    if (item.kind === 'toolCall' && item.callId && hiddenCalls.has(item.callId)) continue;
+    if (item.kind === 'toolResult' && item.hidden) continue;
+    if (!assistant) {
+      assistant = {
+        id: `turn-${item.turnId}-${item.seq}`,
+        role: 'assistant',
+        parts: [],
+        streaming: false,
+        startedAt: 0,
+        endedAt: 0,
+      };
+    }
+    if (item.kind === 'reasoning' && item.text) {
+      assistant.parts.push({
+        id: `item-${item.seq}`,
+        kind: 'reasoning',
+        text: item.text,
+        startedAt: 0,
+        endedAt: 0,
+      });
+    } else if (item.kind === 'assistantText' && item.text) {
+      assistant.parts.push({
+        id: `item-${item.seq}`,
+        kind: 'text',
+        text: item.text,
+        startedAt: 0,
+        endedAt: 0,
+      });
+    } else if (item.kind === 'toolCall') {
+      assistant.parts.push({
+        id: `item-${item.seq}`,
+        kind: 'tool',
+        text: '',
+        startedAt: 0,
+        endedAt: 0,
+        callId: item.callId ?? undefined,
+        name: item.name ?? undefined,
+        arguments: item.arguments ?? undefined,
+        toolStatus: item.turnId === activeTurn ? 'loading' : 'error',
+        output: item.turnId === activeTurn ? undefined : '本轮已中断',
+      });
+    } else if (item.kind === 'toolResult' && item.callId) {
+      const part = assistant.parts.find(
+        (entry) => entry.kind === 'tool' && entry.callId === item.callId,
+      );
+      if (part) {
+        part.output = item.output ?? undefined;
+        part.toolStatus = item.isError ? 'error' : 'success';
+      }
+    }
+  }
+  closeAssistant();
+  return messages;
 }
 
 /** 本轮结束时给最后一段补上结束时间，便于展示思考用时 */

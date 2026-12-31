@@ -66,12 +66,15 @@ pub async fn pull(
     let _workspace_lock = workspaces.lock_exclusive().await;
     let result = run_pull(manager, paths, agent).await;
     let backup = paths.data_dir.join(DB_BACKUP_FILE_NAME);
+    // 关池后主库可能已被替换，内存会话不能再写回
+    let db_closed = !manager.is_connected().await;
     // 连接池可能已被关闭；换库窗口内只能走专用重连，普通 connect 会被拒绝
-    if !manager.is_connected().await {
+    if db_closed {
         if let Err(err) = manager.connect_during_swap().await {
             if result.is_ok() {
                 // 主库已替换，就绪标记仍为 true 时后续 list 会跳过默认工作区补登记
                 workspaces.invalidate_default_ready().await;
+                agent.reset_after_pull().await;
                 return fail(
                     paths,
                     SyncDirection::Pull,
@@ -80,6 +83,9 @@ pub async fn pull(
             }
             tracing::warn!("同步后数据库重连失败: {err}");
         }
+    }
+    if result.is_ok() || db_closed {
+        agent.reset_after_pull().await;
     }
     match result {
         Ok((snapshot_name, schema_version)) => {

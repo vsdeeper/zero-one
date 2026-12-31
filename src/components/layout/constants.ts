@@ -1,4 +1,4 @@
-import { DashboardOutlined, MessageOutlined } from '@ant-design/icons';
+import { DashboardOutlined } from '@ant-design/icons';
 import type { MenuItemConfig, MenuKey } from './types';
 
 /** 侧边栏宽度 */
@@ -16,5 +16,4 @@ export const DEFAULT_MENU_KEY: MenuKey = 'overview';
 /** 侧边栏菜单；聊天页由 App 保活挂载，不走按菜单卸载的页面映射 */
 export const MENU_ITEMS: MenuItemConfig[] = [
   { key: 'overview', label: '工作台', Icon: DashboardOutlined },
-  { key: 'chat', label: '对话', Icon: MessageOutlined },
 ];

@@ -5,6 +5,7 @@ import {
   appendAssistantPart,
   capOutput,
   closeAssistantParts,
+  itemsToMessages,
   draftToAnswer,
   emptyQuestionDrafts,
   optionLetter,
@@ -153,5 +154,197 @@ describe('agent utils', () => {
     expect(closed[0]?.endedAt).toBe(2400);
     expect(closeAssistantParts(closed, 3000)).toBe(closed);
     expect(closeAssistantParts([], 1)).toEqual([]);
+  });
+
+  it('历史条目还原时跳过系统说明和隐藏工具', () => {
+    const messages = itemsToMessages([
+      {
+        seq: 1,
+        turnId: 0,
+        kind: 'system',
+        text: '规则',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+      },
+      {
+        seq: 2,
+        turnId: 1,
+        kind: 'user',
+        text: '你好',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+      },
+      {
+        seq: 3,
+        turnId: 1,
+        kind: 'assistantText',
+        text: '在',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+      },
+    ]);
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toMatchObject({ role: 'user', content: '你好' });
+    expect(messages[1]?.role).toBe('assistant');
+  });
+
+  it('历史条目还原时不展示隐藏工具', () => {
+    const messages = itemsToMessages([
+      {
+        seq: 1,
+        turnId: 1,
+        kind: 'user',
+        text: '读一下',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+      },
+      {
+        seq: 2,
+        turnId: 1,
+        kind: 'toolCall',
+        text: null,
+        callId: 'c-hidden',
+        name: 'read_file',
+        arguments: '{}',
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+      },
+      {
+        seq: 3,
+        turnId: 1,
+        kind: 'toolResult',
+        text: null,
+        callId: 'c-hidden',
+        name: null,
+        arguments: null,
+        output: '无权限',
+        isError: true,
+        hidden: true,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+      },
+    ]);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ role: 'user', content: '读一下' });
+  });
+
+  it('没有结果的工具在会话空闲时标成中断', () => {
+    const messages = itemsToMessages([
+      {
+        seq: 1,
+        turnId: 1,
+        kind: 'user',
+        text: '读一下',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+      },
+      {
+        seq: 2,
+        turnId: 1,
+        kind: 'toolCall',
+        text: null,
+        callId: 'c1',
+        name: 'read_file',
+        arguments: '{}',
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+      },
+    ]);
+    const assistant = messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.parts[0]).toMatchObject({
+        kind: 'tool',
+        toolStatus: 'error',
+        output: '本轮已中断',
+      });
+    }
+  });
+
+  it('没有结果的工具在对应轮次仍运行时保持执行中', () => {
+    const messages = itemsToMessages(
+      [
+        {
+          seq: 1,
+          turnId: 1,
+          kind: 'user',
+          text: '读一下',
+          callId: null,
+          name: null,
+          arguments: null,
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+        },
+        {
+          seq: 2,
+          turnId: 1,
+          kind: 'toolCall',
+          text: null,
+          callId: 'c1',
+          name: 'read_file',
+          arguments: '{}',
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+        },
+      ],
+      1,
+    );
+    const assistant = messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.parts[0]).toMatchObject({ kind: 'tool', toolStatus: 'loading' });
+    }
   });
 });

@@ -1,5 +1,11 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type { AgentEventDto } from './bindings/AgentEventDto';
+import type { AgentItemDto } from './bindings/AgentItemDto';
+import type { AgentItemPageDto } from './bindings/AgentItemPageDto';
+import type { OccupancyDto } from './bindings/OccupancyDto';
+import type { AgentSessionDto } from './bindings/AgentSessionDto';
+import type { AgentUpdateSessionDto } from './bindings/AgentUpdateSessionDto';
+import type { AgentUsageDto } from './bindings/AgentUsageDto';
 import type { AgentExecutePlanRequestDto } from './bindings/AgentExecutePlanRequestDto';
 import type { AgentModelParamsDto } from './bindings/AgentModelParamsDto';
 import type { AgentStartRequestDto } from './bindings/AgentStartRequestDto';
@@ -19,6 +25,12 @@ import { call, Command, IpcError, toErrorMessage } from './ipc';
 
 export type {
   AgentEventDto,
+  AgentItemDto,
+  AgentItemPageDto,
+  AgentSessionDto,
+  OccupancyDto,
+  AgentUpdateSessionDto,
+  AgentUsageDto,
   AgentExecutePlanRequestDto,
   AgentModelParamsDto,
   AgentStartRequestDto,
@@ -47,15 +59,22 @@ function toIpcError(error: unknown): IpcError {
   return new IpcError(toErrorMessage(error), null);
 }
 
+/** 按会话留住 Channel，切走工作区后后台循环仍能把事件送到前端 */
+const sessionChannels = new Map<string, Channel<AgentEventDto>>();
+
 /** 订阅会话事件流；重复订阅时后端替换旧 Channel */
 export async function subscribeAgent(
   sessionId: string,
   onEvent: (event: AgentEventDto) => void,
 ): Promise<void> {
   const channel = new Channel<AgentEventDto>(onEvent);
+  sessionChannels.set(sessionId, channel);
   try {
     await invoke(Command.AgentSubscribe, { sessionId, channel });
   } catch (error) {
+    if (sessionChannels.get(sessionId) === channel) {
+      sessionChannels.delete(sessionId);
+    }
     throw toIpcError(error);
   }
 }
@@ -115,4 +134,43 @@ export function answerAgent(
 /** 取消指定会话的指定轮次；本轮尚未登记或已经结束时由后端忽略 */
 export function cancelAgent(sessionId: string, turnId: number): Promise<void> {
   return call<void>(Command.AgentCancel, { sessionId, turnId });
+}
+
+/** 打开工作区并取得会话；不传 id 时按库中记录的当前工作区恢复 */
+export function openAgentWorkspace(workspaceId?: string): Promise<AgentSessionDto> {
+  return call<AgentSessionDto>(Command.AgentOpenWorkspace, {
+    workspaceId: workspaceId ?? null,
+  });
+}
+
+/** 按轮分页加载历史；beforeSeq 为空时取最近一页 */
+export function listAgentItems(
+  sessionId: string,
+  beforeSeq?: number | null,
+): Promise<AgentItemPageDto> {
+  return call<AgentItemPageDto>(Command.AgentListItems, {
+    sessionId,
+    beforeSeq: beforeSeq ?? null,
+  });
+}
+
+/** 保存会话的模型、模式与推理 */
+export function updateAgentSession(request: AgentUpdateSessionDto): Promise<AgentSessionDto> {
+  return call<AgentSessionDto>(Command.AgentUpdateSession, { request });
+}
+
+/** 读取内存会话作废世代号；拉取换库并丢掉内存会话后递增 */
+export function getAgentStoreGeneration(): Promise<number> {
+  return call<number>(Command.AgentStoreGeneration);
+}
+
+/** 读取占用与本会话累计用量 */
+export function getAgentUsage(
+  sessionId: string,
+  contextWindow?: number | null,
+): Promise<AgentUsageDto> {
+  return call<AgentUsageDto>(Command.AgentGetUsage, {
+    sessionId,
+    contextWindow: contextWindow ?? null,
+  });
 }

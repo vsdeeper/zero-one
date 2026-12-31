@@ -4,8 +4,9 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::dto::agent::{
-    AgentEventDto, AgentExecutePlanRequestDto, AgentStartRequestDto, AgentSteerRequestDto,
-    AgentSteerResultDto, AgentTurnAcceptedDto, ApprovalDecision, PlanDetailDto, QuestionAnswerDto,
+    AgentEventDto, AgentExecutePlanRequestDto, AgentItemPageDto, AgentSessionDto,
+    AgentStartRequestDto, AgentSteerRequestDto, AgentSteerResultDto, AgentTurnAcceptedDto,
+    AgentUpdateSessionDto, AgentUsageDto, ApprovalDecision, PlanDetailDto, QuestionAnswerDto,
 };
 use crate::error::AppResult;
 use crate::state::AppState;
@@ -89,6 +90,47 @@ pub async fn agent_answer(
     state.agent.answer(&session_id, &call_id, answers).await
 }
 
+/// 打开工作区：写入当前选择并返回该工作区会话。`workspace_id` 为空时按库中记录恢复。
+#[tauri::command]
+pub async fn agent_open_workspace(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+) -> AppResult<AgentSessionDto> {
+    state
+        .agent
+        .open_workspace(&state.workspaces, workspace_id.as_deref())
+        .await
+}
+
+/// 按轮分页加载历史
+#[tauri::command]
+pub async fn agent_list_items(
+    state: State<'_, AppState>,
+    session_id: String,
+    before_seq: Option<i64>,
+) -> AppResult<AgentItemPageDto> {
+    state.agent.list_items(&session_id, before_seq).await
+}
+
+/// 保存会话的模型、模式与推理
+#[tauri::command]
+pub async fn agent_update_session(
+    state: State<'_, AppState>,
+    request: AgentUpdateSessionDto,
+) -> AppResult<AgentSessionDto> {
+    state.agent.update_session(request).await
+}
+
+/// 读取占用与本会话累计用量
+#[tauri::command]
+pub async fn agent_get_usage(
+    state: State<'_, AppState>,
+    session_id: String,
+    context_window: Option<u64>,
+) -> AppResult<AgentUsageDto> {
+    state.agent.get_usage(&session_id, context_window).await
+}
+
 /// 取消指定会话的指定轮次；本轮尚未登记或已经结束时忽略
 #[tauri::command]
 pub async fn agent_cancel(
@@ -97,4 +139,10 @@ pub async fn agent_cancel(
     turn_id: u32,
 ) -> AppResult<()> {
     state.agent.cancel(&session_id, turn_id).await
+}
+
+/// 读取内存会话作废世代号；拉取换库并丢掉内存会话后递增
+#[tauri::command]
+pub fn agent_store_generation(state: State<'_, AppState>) -> u64 {
+    state.agent.store_generation()
 }

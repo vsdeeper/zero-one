@@ -2,17 +2,19 @@ import { act, renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestQueryClient, createWrapper } from '@tests/render';
 
-const { setSyncConfig, pushSync, pullSync } = vi.hoisted(() => ({
+const { setSyncConfig, pushSync, pullSync, getAgentStoreGeneration } = vi.hoisted(() => ({
   setSyncConfig: vi.fn(),
   pushSync: vi.fn(),
   pullSync: vi.fn(),
+  getAgentStoreGeneration: vi.fn(),
 }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
-  return { ...actual, setSyncConfig, pushSync, pullSync };
+  return { ...actual, setSyncConfig, pushSync, pullSync, getAgentStoreGeneration };
 });
 
+import { agentStoreReloadQueryKey } from '@/lib/query/agent-store';
 import { usePullSync, usePushSync, useSaveSyncConfig } from './use-sync-actions';
 import { syncDataQueryKey } from './use-sync-data';
 
@@ -30,6 +32,8 @@ describe('use-sync-actions', () => {
     setSyncConfig.mockReset();
     pushSync.mockReset();
     pullSync.mockReset();
+    getAgentStoreGeneration.mockReset();
+    getAgentStoreGeneration.mockResolvedValue(1);
   });
 
   describe('useSaveSyncConfig', () => {
@@ -85,11 +89,12 @@ describe('use-sync-actions', () => {
       expect(client.getQueryData(syncDataQueryKey)).toEqual(syncData);
       // 不带过滤条件即失效所有查询
       expect(invalidate).toHaveBeenCalledWith();
+      expect(client.getQueryData(agentStoreReloadQueryKey)).toEqual(expect.any(Number));
     });
 
     it('拉取失败时失效全部查询（主库可能已被替换）', async () => {
       pullSync.mockRejectedValue(new Error('pull failed'));
-      const { invalidate, result } = setup(usePullSync);
+      const { client, invalidate, result } = setup(usePullSync);
 
       await act(async () => {
         await expect(result.current.mutateAsync()).rejects.toThrow('pull failed');
@@ -97,6 +102,31 @@ describe('use-sync-actions', () => {
 
       expect(invalidate).toHaveBeenCalledTimes(1);
       expect(invalidate).toHaveBeenCalledWith();
+      expect(client.getQueryData(agentStoreReloadQueryKey)).toBeUndefined();
+    });
+
+    it('忙碌拒绝且内存会话未作废时不重载聊天缓存', async () => {
+      pullSync.mockRejectedValue(new Error('有对话正在运行，请等待结束后再拉取'));
+      const { client, result } = setup(usePullSync);
+
+      await act(async () => {
+        await expect(result.current.mutateAsync()).rejects.toThrow('有对话正在运行');
+      });
+
+      expect(getAgentStoreGeneration).toHaveBeenCalled();
+      expect(client.getQueryData(agentStoreReloadQueryKey)).toBeUndefined();
+    });
+
+    it('拉取失败但内存会话已作废时重载聊天缓存', async () => {
+      pullSync.mockRejectedValue(new Error('pull failed'));
+      getAgentStoreGeneration.mockResolvedValueOnce(1).mockResolvedValueOnce(2);
+      const { client, result } = setup(usePullSync);
+
+      await act(async () => {
+        await expect(result.current.mutateAsync()).rejects.toThrow('pull failed');
+      });
+
+      expect(client.getQueryData(agentStoreReloadQueryKey)).toEqual(expect.any(Number));
     });
   });
 });

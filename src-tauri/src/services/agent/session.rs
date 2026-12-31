@@ -1,11 +1,13 @@
-//! 进程内会话：M5 之前不落库，重启即丢。同一 agent 同时只允许一个顶层循环。
+//! 会话表：运行句柄在进程内，条目与计划记录与主库同步。同一 agent 同时只允许一个顶层循环。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use reqwest::Client;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::config::{AgentConfig, MAIN_AGENT_ID};
@@ -13,13 +15,18 @@ use super::events::EventSink;
 use super::interaction::InteractionBroker;
 use super::outside::OutsideAccess;
 use super::paths::AgentPaths;
+use super::persist::StoredItem;
 use super::plan::{self, PlanRecord, SharedPlan};
 use super::runner::{self, RunContext, SteerEntry, SteerQueue, SteerSource};
+use super::session_db;
 use super::tools::{PlanContext, PlanTurnState, ReadState};
+use crate::db::manager::DbManager;
 use crate::dto::agent::{
-    AgentEventDto, AgentExecutePlanRequestDto, AgentModelParamsDto, AgentStartRequestDto,
-    AgentSteerOutcome, AgentSteerRequestDto, AgentSteerResultDto, AgentTurnAcceptedDto,
-    ApprovalDecision, PlanDetailDto, PlanDto, PlanStatus, QuestionAnswerDto, RunMode,
+    AgentEventDto, AgentExecutePlanRequestDto, AgentItemPageDto, AgentModelParamsDto,
+    AgentSessionDto, AgentStartRequestDto, AgentSteerOutcome, AgentSteerRequestDto,
+    AgentSteerResultDto, AgentTurnAcceptedDto, AgentUpdateSessionDto, AgentUsageDto,
+    ApprovalDecision, PendingApprovalDto, PendingQuestionDto, PlanDetailDto, PlanDto, PlanStatus,
+    QuestionAnswerDto, RunMode,
 };
 use crate::error::{AppError, AppResult};
 use crate::services::llm::{Item, ModelAdapter, OpenAiChatAdapter};
@@ -41,6 +48,10 @@ struct Subscription {
 #[derive(Default)]
 struct AgentSlot {
     items: Vec<Item>,
+    /// 与 items 对齐的落库标记
+    item_flags: Vec<StoredItem>,
+    /// 与 items 对齐的轮次；0 表示系统提示等前缀
+    item_turns: Vec<u32>,
     cancel: Option<CancellationToken>,
     steer: SteerQueue,
     /// 当前正在跑的轮次；空闲为 None
@@ -59,6 +70,8 @@ struct AgentSlot {
     read_states: HashMap<String, Arc<ReadState>>,
     interaction: Arc<InteractionBroker>,
     outside: Option<Arc<OutsideAccess>>,
+    /// 本轮后台循环；移除工作区时等到收尾结束
+    run_join: Option<JoinHandle<()>>,
 }
 
 /// 会话：工作区与当前计划按会话共享，运行状态按 agent 分开登记
@@ -160,7 +173,7 @@ struct FinishTurn<'a> {
     interaction: &'a InteractionBroker,
     outside: &'a OutsideAccess,
     plan_update: Option<PlanDto>,
-    result: Result<runner::RunOutcome, runner::RunFailure>,
+    result: Result<runner::RunOutcome, Box<runner::RunFailure>>,
 }
 
 /// 已登记、即将在后台跑的一轮
@@ -173,17 +186,25 @@ struct RunningTurn {
     adapter: Arc<dyn ModelAdapter>,
     config: AgentConfig,
     history: Vec<Item>,
+    history_flags: Vec<StoredItem>,
+    history_turns: Vec<u32>,
     events: EventSink,
     interaction: Arc<InteractionBroker>,
     outside: Arc<OutsideAccess>,
 }
 
-/// 内存会话表，挂在 AppState 上
+/// 会话表，挂在 AppState 上
 pub struct AgentHub {
     sessions: Mutex<Sessions>,
     plans: Mutex<HashMap<String, SharedPlan>>,
     paths: AgentPaths,
     subscriptions: Mutex<HashMap<String, Subscription>>,
+    persist_lock: Mutex<()>,
+    /// 串行化从库装入会话，避免半成品占位
+    load_lock: Mutex<()>,
+    /// 拉取换库后内存会话作废时递增，供前端判断是否丢掉聊天缓存
+    store_generation: AtomicU64,
+    db: Option<DbManager>,
 }
 
 impl AgentHub {
@@ -193,7 +214,17 @@ impl AgentHub {
             plans: Mutex::new(HashMap::new()),
             paths: AgentPaths::isolated(),
             subscriptions: Mutex::new(HashMap::new()),
+            persist_lock: Mutex::new(()),
+            load_lock: Mutex::new(()),
+            store_generation: AtomicU64::new(0),
+            db: None,
         }
+    }
+
+    /// 接入主库后，会话、条目、计划与用量会落库
+    pub fn with_db(mut self, db: DbManager) -> Self {
+        self.db = Some(db);
+        self
     }
 
     /// 订阅会话事件。重复订阅时替换旧出口，开发环境 StrictMode 会订两次。
@@ -256,6 +287,397 @@ impl AgentHub {
         self
     }
 
+    fn db(&self) -> Option<&DbManager> {
+        self.db.as_ref()
+    }
+
+    /// 内存会话作废世代号；拉取换库并 `reset_after_pull` 后递增
+    pub fn store_generation(&self) -> u64 {
+        self.store_generation.load(Ordering::SeqCst)
+    }
+
+    /// 若已接主库且内存还没有该会话，从库重建条目与计划。全部恢复成功后才视为已加载。
+    async fn ensure_loaded(&self, session_id: &str) -> AppResult<()> {
+        let Some(db) = self.db() else {
+            return Ok(());
+        };
+        let _load = self.load_lock.lock().await;
+        {
+            let sessions = self.sessions.lock().await;
+            if sessions.contains_key(session_id) {
+                return Ok(());
+            }
+        }
+        let Some(row) = session_db::load_session_row(db, session_id).await? else {
+            return Ok(());
+        };
+        let live = session_db::load_live_items(db, session_id).await?;
+        let plan_rows = session_db::load_plan_rows(db, session_id).await?;
+        let mut items = session_db::items_from_live(&live);
+        let mut flags: Vec<_> = live.iter().map(|item| item.stored.clone()).collect();
+        let mut turns: Vec<_> = live.iter().map(|item| item.turn_id).collect();
+        let last_turn = turns.iter().copied().max().unwrap_or(0);
+        let closed = runner::close_unpaired_tool_calls(&mut items, &mut flags, &mut turns);
+        if closed {
+            let _guard = self.persist_lock.lock().await;
+            session_db::sync_items(db, session_id, &items, &flags, &turns).await?;
+        }
+        let mode = match row.mode.as_str() {
+            "ask" => RunMode::Ask,
+            "plan" => RunMode::Plan,
+            _ => RunMode::Execute,
+        };
+        let mut restored_plans = Vec::new();
+        let mut current_plan_ids = HashMap::new();
+        if let Some(plans_dir) = self.paths.plans_dir.clone() {
+            for plan_row in plan_rows {
+                if self.plans.lock().await.contains_key(&plan_row.id) {
+                    if matches!(
+                        session_db::plan_status(&plan_row),
+                        PlanStatus::Pending | PlanStatus::Running
+                    ) {
+                        current_plan_ids.insert(plan_row.workspace_id.clone(), plan_row.id.clone());
+                    }
+                    continue;
+                }
+                let (plans_root, workspace_plans) =
+                    plan::prepare_workspace_plans_dir(&plans_dir, &plan_row.workspace_id)
+                        .map_err(AppError::Config)?;
+                let path = workspace_plans.join(format!("{}.md", plan_row.id));
+                let mut record = PlanRecord::new(
+                    plan_row.id.clone(),
+                    plan_row.session_id.clone(),
+                    plan_row.workspace_id.clone(),
+                    plans_root,
+                    path,
+                );
+                record.title = plan_row.title.clone();
+                record.summary = plan_row.summary.clone();
+                record.status = session_db::plan_status(&plan_row);
+                plan::restore_submitted_state(
+                    &mut record,
+                    plan_row.submitted != 0,
+                    plan_row.submitted_hash.clone(),
+                );
+                if matches!(record.status, PlanStatus::Pending | PlanStatus::Running) {
+                    current_plan_ids.insert(plan_row.workspace_id.clone(), plan_row.id.clone());
+                }
+                restored_plans.push(record);
+            }
+        }
+        {
+            let mut sessions = self.sessions.lock().await;
+            if sessions.contains_key(session_id) {
+                return Ok(());
+            }
+            let session = sessions.entry(session_id.to_string()).or_default();
+            session.workspace_id = Some(row.workspace_id.clone());
+            session.current_plan_ids = current_plan_ids;
+            let agent = session.main_mut();
+            agent.items = items;
+            agent.item_flags = flags;
+            agent.item_turns = turns;
+            agent.last_turn = last_turn;
+            agent.mode = mode;
+        }
+        let mut plans = self.plans.lock().await;
+        for record in restored_plans {
+            plans
+                .entry(record.id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(record)));
+        }
+        Ok(())
+    }
+
+    async fn persist_items(&self, session_id: &str) -> AppResult<()> {
+        let Some(db) = self.db() else {
+            return Ok(());
+        };
+        let _guard = self.persist_lock.lock().await;
+        let (items, flags, turns) = {
+            let sessions = self.sessions.lock().await;
+            let Some(agent) = main_slot(&sessions, session_id) else {
+                return Ok(());
+            };
+            (
+                agent.items.clone(),
+                agent.item_flags.clone(),
+                agent.item_turns.clone(),
+            )
+        };
+        session_db::sync_items(db, session_id, &items, &flags, &turns).await?;
+        Ok(())
+    }
+
+    async fn persist_items_logged(&self, session_id: &str) {
+        if let Err(err) = self.persist_items(session_id).await {
+            tracing::warn!("写入会话条目失败: {err}");
+        }
+    }
+
+    /// 运行中条目变更时同步内存并落库
+    async fn apply_live_history(
+        &self,
+        session_id: &str,
+        items: Vec<Item>,
+        flags: Vec<StoredItem>,
+        turns: Vec<u32>,
+    ) {
+        {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(agent) = main_slot_mut(&mut sessions, session_id) {
+                agent.items = items;
+                agent.item_flags = flags;
+                agent.item_turns = turns;
+            }
+        }
+        self.persist_items_logged(session_id).await;
+    }
+
+    /// 拉取换库后丢掉过期内存会话与计划，下次从新库重建
+    pub async fn reset_after_pull(&self) {
+        self.sessions.lock().await.clear();
+        self.plans.lock().await.clear();
+        self.store_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn persist_current_plan(&self, session_id: &str) -> AppResult<()> {
+        let Some(db) = self.db() else {
+            return Ok(());
+        };
+        let plan_ids: Vec<String> = {
+            let sessions = self.sessions.lock().await;
+            sessions
+                .get(session_id)
+                .map(|session| session.current_plan_ids.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        for id in plan_ids {
+            if let Some(plan) = self.get_plan_record(&id).await {
+                let record = plan.lock().await;
+                session_db::save_plan(db, &record).await?;
+            }
+        }
+        let plans: Vec<SharedPlan> = self.plans.lock().await.values().cloned().collect();
+        for plan in plans {
+            let record = plan.lock().await;
+            if record.session_id == session_id {
+                session_db::save_plan(db, &record).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 取得或创建该工作区的对话
+    pub async fn get_session(&self, workspace_id: &str) -> AppResult<AgentSessionDto> {
+        let workspace_id = workspace_id.trim();
+        if workspace_id.is_empty() {
+            return Err(AppError::InvalidArgument("工作区 id 不能为空".into()));
+        }
+        let Some(db) = self.db() else {
+            return Err(AppError::Config("会话存储未就绪".into()));
+        };
+        let row = session_db::get_or_create_session(db, workspace_id).await?;
+        self.ensure_loaded(&row.id).await?;
+        if !self.session_busy(&row.id).await {
+            session_db::revert_idle_running_plans(db, &row.id).await?;
+        }
+        self.persist_current_plan(&row.id).await.ok();
+        let plan_id = {
+            let sessions = self.sessions.lock().await;
+            sessions
+                .get(&row.id)
+                .and_then(|session| session.current_plan_ids.get(workspace_id).cloned())
+        };
+        let current_plan = if let Some(plan_id) = plan_id {
+            if let Some(plan) = self.get_plan_record(&plan_id).await {
+                Some(plan.lock().await.dto())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let row = session_db::load_session_row(db, &row.id)
+            .await?
+            .unwrap_or(row);
+        let (active_turn, last_turn) = self.runtime_turns(&row.id).await;
+        let (pending_approval, pending_question) = self.pending_interaction(&row.id).await;
+        Ok(session_db::session_dto(
+            &row,
+            current_plan,
+            active_turn,
+            last_turn,
+            pending_approval,
+            pending_question,
+        ))
+    }
+
+    async fn pending_interaction(
+        &self,
+        session_id: &str,
+    ) -> (Option<PendingApprovalDto>, Option<PendingQuestionDto>) {
+        let sessions = self.sessions.lock().await;
+        let Some(agent) = main_slot(&sessions, session_id) else {
+            return (None, None);
+        };
+        let Some(turn_id) = agent.active_turn else {
+            return (None, None);
+        };
+        let pending_approval = agent
+            .interaction
+            .pending_approval()
+            .map(|(call_id, approval)| PendingApprovalDto {
+                call_id,
+                turn_id,
+                approval,
+            });
+        let pending_question = agent
+            .interaction
+            .pending_question()
+            .map(|(call_id, questions)| PendingQuestionDto {
+                call_id,
+                turn_id,
+                questions,
+            });
+        (pending_approval, pending_question)
+    }
+
+    async fn runtime_turns(&self, session_id: &str) -> (Option<u32>, u32) {
+        let sessions = self.sessions.lock().await;
+        match main_slot(&sessions, session_id) {
+            Some(agent) => (agent.active_turn, agent.last_turn),
+            None => (None, 0),
+        }
+    }
+
+    async fn session_busy(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.lock().await;
+        main_slot(&sessions, session_id)
+            .is_some_and(|agent| agent.active_turn.is_some() || agent.starting)
+    }
+
+    /// 打开工作区：写入当前选择并返回该工作区会话。`workspace_id` 为空时按库中记录恢复。
+    pub async fn open_workspace(
+        &self,
+        workspaces: &WorkspaceService,
+        workspace_id: Option<&str>,
+    ) -> AppResult<AgentSessionDto> {
+        let listed = workspaces.list().await?;
+        let requested = workspace_id.map(str::trim).filter(|id| !id.is_empty());
+        let target = if let Some(id) = requested {
+            workspaces.require_registered(id).await?
+        } else {
+            let stored = if let Some(db) = self.db() {
+                let pool = db.get_pool_or_connect().await?;
+                crate::db::current_workspace::get_current_workspace(&pool).await?
+            } else {
+                None
+            };
+            stored
+                .filter(|id| listed.iter().any(|item| item.id == *id))
+                .or_else(|| {
+                    listed
+                        .iter()
+                        .find(|item| item.kind == crate::dto::workspace::WorkspaceKind::Default)
+                        .map(|item| item.id.clone())
+                })
+                .or_else(|| listed.first().map(|item| item.id.clone()))
+                .ok_or_else(|| AppError::InvalidArgument("没有可打开的工作区".into()))?
+        };
+        workspaces.mark_opened(&target).await?;
+        if let Some(db) = self.db() {
+            let pool = db.get_pool_or_connect().await?;
+            crate::db::current_workspace::set_current_workspace(&pool, &target).await?;
+        }
+        self.get_session(&target).await
+    }
+
+    /// 按轮分页加载历史
+    pub async fn list_items(
+        &self,
+        session_id: &str,
+        before_seq: Option<i64>,
+    ) -> AppResult<AgentItemPageDto> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
+        }
+        self.ensure_loaded(session_id).await?;
+        let Some(db) = self.db() else {
+            return Err(AppError::Config("会话存储未就绪".into()));
+        };
+        session_db::list_item_page(db, session_id, before_seq).await
+    }
+
+    /// 保存会话的模型、模式与推理
+    pub async fn update_session(
+        &self,
+        request: AgentUpdateSessionDto,
+    ) -> AppResult<AgentSessionDto> {
+        let session_id = request.session_id.trim();
+        if session_id.is_empty() {
+            return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
+        }
+        self.ensure_loaded(session_id).await?;
+        {
+            let mut sessions = self.sessions.lock().await;
+            let agent = ensure_main_slot(&mut sessions, session_id);
+            agent.mode = request.mode;
+        }
+        let Some(db) = self.db() else {
+            return Err(AppError::Config("会话存储未就绪".into()));
+        };
+        session_db::save_session_prefs(
+            db,
+            session_id,
+            request.provider_id.as_deref(),
+            request.model.as_deref(),
+            request.mode,
+            request.reasoning_enabled,
+            request.reasoning_effort.as_deref(),
+        )
+        .await?;
+        let row = session_db::load_session_row(db, session_id)
+            .await?
+            .ok_or_else(|| AppError::InvalidArgument("会话不存在".into()))?;
+        let (active_turn, last_turn) = self.runtime_turns(session_id).await;
+        let (pending_approval, pending_question) = self.pending_interaction(session_id).await;
+        Ok(session_db::session_dto(
+            &row,
+            None,
+            active_turn,
+            last_turn,
+            pending_approval,
+            pending_question,
+        ))
+    }
+
+    /// 读取占用与本会话累计用量
+    pub async fn get_usage(
+        &self,
+        session_id: &str,
+        context_window: Option<u64>,
+    ) -> AppResult<AgentUsageDto> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
+        }
+        let Some(db) = self.db() else {
+            return Err(AppError::Config("会话存储未就绪".into()));
+        };
+        session_db::usage_dto(db, session_id, context_window).await
+    }
+
+    async fn persist_usage_event(&self, event: session_db::UsageEvent<'_>) {
+        let Some(db) = self.db() else {
+            return;
+        };
+        if let Err(err) = session_db::save_usage(db, event).await {
+            tracing::warn!("写入用量失败: {err}");
+        }
+    }
+
     async fn get_plan_record(&self, plan_id: &str) -> Option<SharedPlan> {
         self.plans.lock().await.get(plan_id).cloned()
     }
@@ -288,6 +710,10 @@ impl AgentHub {
             .insert(workspace_id.to_string(), Arc::new(ReadState::new()));
         let shared = Arc::new(tokio::sync::Mutex::new(record));
         self.plans.lock().await.insert(id.clone(), shared.clone());
+        if let Some(db) = self.db() {
+            let record = shared.lock().await;
+            let _ = session_db::save_plan(db, &record).await;
+        }
         Ok((
             id,
             PlanContext {
@@ -353,7 +779,7 @@ impl AgentHub {
             let record = plan.lock().await;
             (
                 record.workspace_id == workspace_id,
-                record.submitted_body.is_some(),
+                record.submitted,
                 record.status,
             )
         };
@@ -404,7 +830,7 @@ impl AgentHub {
     }
 
     /// 移除工作区登记，并清理该工作区的计划状态与本机计划目录。
-    /// 先校验计划目录再删登记，校验不过时不移除；登记删除后清理失败只记日志，不阻断移除。
+    /// 会话删除、当前工作区重置、登记删除与路径映射写回同一次成败；本机计划目录清理失败只记日志。
     pub async fn remove_workspace(
         &self,
         workspaces: &WorkspaceService,
@@ -412,11 +838,84 @@ impl AgentHub {
         plans_dir: &std::path::Path,
     ) -> AppResult<()> {
         let target = self.workspace_plan_cleanup_target(workspace_id, plans_dir)?;
-        workspaces.remove(workspace_id).await?;
+        self.stop_workspace_session(workspace_id).await;
+        let _persist = self.persist_lock.lock().await;
+        if let Some(db) = self.db() {
+            let (_workspace_guard, prep) = workspaces.prepare_remove(workspace_id).await?;
+            let pool = db.get_pool_or_connect().await?;
+            let mut tx = pool.begin().await?;
+            if let Some(row) =
+                crate::db::sessions::get_session_by_workspace_on(&mut *tx, workspace_id).await?
+            {
+                session_db::delete_session_data_on(&mut tx, &row.id).await?;
+            }
+            let current = crate::db::current_workspace::get_current_workspace_on(&mut *tx).await?;
+            if current.as_deref() == Some(workspace_id) {
+                crate::db::current_workspace::set_current_workspace_on(
+                    &mut *tx,
+                    crate::services::workspace::DEFAULT_WORKSPACE_ID,
+                )
+                .await?;
+            }
+            workspaces
+                .delete_registration_on(&mut tx, workspace_id)
+                .await?;
+            if let Err(err) = workspaces.save_remove_paths(&prep) {
+                drop(tx);
+                return Err(err);
+            }
+            if let Err(err) = tx.commit().await {
+                let _ = workspaces.restore_remove_paths(&prep);
+                return Err(err.into());
+            }
+        } else {
+            workspaces.remove(workspace_id).await?;
+        }
+        drop(_persist);
         if let Err(err) = self.remove_workspace_plans(workspace_id, target).await {
             tracing::warn!("工作区 {workspace_id} 已移除，但清理本机计划目录失败: {err}");
         }
         Ok(())
+    }
+
+    async fn stop_workspace_session(&self, workspace_id: &str) {
+        loop {
+            let mut joins = Vec::new();
+            let mut busy = false;
+            {
+                let mut sessions = self.sessions.lock().await;
+                let ids: Vec<String> = sessions
+                    .iter()
+                    .filter(|(_, session)| session.workspace_id.as_deref() == Some(workspace_id))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in ids {
+                    if let Some(session) = sessions.get_mut(&id) {
+                        for agent in session.agents.values_mut() {
+                            if let Some(cancel) = &agent.cancel {
+                                cancel.cancel();
+                            }
+                            agent.interaction.clear_all();
+                            if let Some(join) = agent.run_join.take() {
+                                joins.push(join);
+                            }
+                            busy |= agent.starting
+                                || agent.active_turn.is_some()
+                                || agent.run_join.is_some();
+                        }
+                    }
+                }
+            }
+            for join in joins {
+                let _ = join.await;
+            }
+            if !busy {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut sessions = self.sessions.lock().await;
+        sessions.retain(|_, session| session.workspace_id.as_deref() != Some(workspace_id));
     }
 
     /// 校验并返回工作区计划目录的待删除目标，不执行删除。
@@ -593,7 +1092,17 @@ impl AgentHub {
         if agent.cancel.is_some() {
             return;
         }
-        agent.items.push(Item::User { text: input });
+        let turn_id = agent.last_turn + 1;
+        agent.last_turn = turn_id;
+        agent.items.push(Item::User {
+            text: input.clone(),
+        });
+        agent
+            .item_flags
+            .push(StoredItem::from_item(Item::User { text: input }));
+        agent.item_turns.push(turn_id);
+        drop(sessions);
+        self.persist_items_logged(session_id).await;
     }
 
     /// 按请求中的运行模式启动一轮对话。`api_key` 仅测试传入；生产路径读凭据库。
@@ -758,6 +1267,11 @@ impl AgentHub {
             if record.status != PlanStatus::Pending {
                 return Err(AppError::InvalidArgument("只有待执行的计划可以执行".into()));
             }
+            if !record.submitted {
+                return Err(AppError::InvalidArgument(
+                    "当前计划尚未提交，不能执行".into(),
+                ));
+            }
             if plan::read_disk_plan_body(&record).is_err() {
                 return Err(AppError::InvalidArgument(
                     "计划正文仅保存在创建它的设备上，无法执行尚未开始的计划".into(),
@@ -802,7 +1316,7 @@ impl AgentHub {
             .await?;
         let running = self.register_turn(prepared).await?;
         let turn_id = running.turn_id;
-        self.spawn_turn(running);
+        self.spawn_turn(running).await;
         Ok(AgentTurnAcceptedDto { turn_id })
     }
 
@@ -828,6 +1342,18 @@ impl AgentHub {
         }
         if model.is_empty() {
             return Err(AppError::InvalidArgument("模型不能为空".into()));
+        }
+        self.ensure_loaded(&session_id).await?;
+        {
+            let sessions = self.sessions.lock().await;
+            if let Some(bound) = sessions
+                .get(&session_id)
+                .and_then(|session| session.workspace_id.as_deref())
+            {
+                if bound != request.workspace_id.trim() {
+                    return Err(AppError::InvalidArgument("工作区与当前会话不匹配".into()));
+                }
+            }
         }
         let emit = self.session_emit(&session_id).await?;
         self.begin_starting(&session_id).await?;
@@ -944,6 +1470,8 @@ impl AgentHub {
         let turn_id;
         let steer;
         let history;
+        let history_flags;
+        let history_turns;
         {
             let mut sessions = self.sessions.lock().await;
             let session = sessions.entry(session_id.clone()).or_default();
@@ -967,12 +1495,36 @@ impl AgentHub {
             agent.items.push(Item::User {
                 text: prepared.input.clone(),
             });
+            agent.item_flags.push(StoredItem::from_item(Item::User {
+                text: prepared.input.clone(),
+            }));
+            agent.item_turns.push(turn_id);
             history = agent.items.clone();
-            session.workspace_id = Some(prepared.params.workspace_id.trim().to_string());
+            history_flags = agent.item_flags.clone();
+            history_turns = agent.item_turns.clone();
+            if session.workspace_id.is_none() {
+                session.workspace_id = Some(prepared.params.workspace_id.trim().to_string());
+            }
         }
         if let Ok(subscription) = self.require_subscription(&session_id).await {
             *subscription.active_cancel.lock().expect("取消锁 poisoned") =
                 Some((turn_id, cancel.clone()));
+        }
+        if let Some(db) = self.db() {
+            let _ = session_db::save_session_prefs(
+                db,
+                &session_id,
+                Some(&prepared.params.model_params.provider_id),
+                Some(&prepared.params.model_params.model),
+                prepared.params.mode,
+                prepared.params.model_params.reasoning_enabled,
+                prepared.params.model_params.reasoning_effort.as_deref(),
+            )
+            .await;
+        }
+        self.persist_items_logged(&session_id).await;
+        if let Err(err) = self.persist_current_plan(&session_id).await {
+            tracing::warn!("写入当前计划失败: {err}");
         }
         let mut config = AgentConfig::main_agent(
             prepared.params.model_params.provider_id.clone(),
@@ -999,26 +1551,83 @@ impl AgentHub {
             adapter: prepared.adapter,
             config,
             history,
+            history_flags,
+            history_turns,
             events,
             interaction,
             outside,
         })
     }
 
-    fn spawn_turn(self: &Arc<Self>, running: RunningTurn) {
+    async fn spawn_turn(self: &Arc<Self>, running: RunningTurn) {
         let hub = Arc::clone(self);
         let session_id = running.session_id.clone();
         let turn_id = running.turn_id;
+        let mut running = running;
+        let usage_hub = Arc::clone(&hub);
+        let usage_session = session_id.clone();
+        running.runtime =
+            running
+                .runtime
+                .with_on_usage(Arc::new(move |input, output, hit, miss, occupancy| {
+                    let hub = Arc::clone(&usage_hub);
+                    let session_id = usage_session.clone();
+                    Box::pin(async move {
+                        hub.persist_usage_event(session_db::UsageEvent {
+                            session_id: &session_id,
+                            turn_id,
+                            input_tokens: input,
+                            output_tokens: output,
+                            cache_hit_tokens: hit,
+                            cache_miss_tokens: miss,
+                            occupancy: &occupancy,
+                        })
+                        .await;
+                        hub.get_usage(&session_id, None)
+                            .await
+                            .unwrap_or(AgentUsageDto {
+                                input_tokens: Some(input),
+                                context_window: None,
+                                occupancy: Some(occupancy),
+                                totals: crate::dto::agent::UsageTotalsDto {
+                                    input_tokens: input,
+                                    output_tokens: output,
+                                    cache_hit_tokens: hit,
+                                    cache_miss_tokens: miss,
+                                },
+                            })
+                    })
+                }));
+        let history_hub = Arc::clone(&hub);
+        let history_session = session_id.clone();
+        running.runtime = running.runtime.with_history_persist(
+            turn_id,
+            running.history_flags.clone(),
+            running.history_turns.clone(),
+            Arc::new(move |items, flags, turns| {
+                let hub = Arc::clone(&history_hub);
+                let session_id = history_session.clone();
+                Box::pin(async move {
+                    hub.apply_live_history(&session_id, items, flags, turns)
+                        .await;
+                })
+            }),
+        );
         let join = tokio::spawn({
             let hub = Arc::clone(&hub);
             async move { hub.execute_turn(running).await }
         });
-        tokio::spawn(async move {
+        let watch_session = session_id.clone();
+        let watcher = tokio::spawn(async move {
             if join.await.is_err() {
-                tracing::error!(session_id = %session_id, turn_id, "对话循环异常结束");
-                hub.finish_crashed(&session_id, turn_id).await;
+                tracing::error!(session_id = %watch_session, turn_id, "对话循环异常结束");
+                hub.finish_crashed(&watch_session, turn_id).await;
             }
         });
+        let mut sessions = self.sessions.lock().await;
+        if let Some(agent) = main_slot_mut(&mut sessions, &session_id) {
+            agent.run_join = Some(watcher);
+        }
     }
 
     async fn execute_turn(&self, running: RunningTurn) {
@@ -1031,6 +1640,8 @@ impl AgentHub {
             adapter,
             config,
             history,
+            history_flags: _,
+            history_turns: _,
             events,
             interaction,
             outside,
@@ -1119,6 +1730,22 @@ impl AgentHub {
                 plan_update = Some(record.dto());
             }
         }
+        let (items, flags, turns) = {
+            let mut sessions = self.sessions.lock().await;
+            let Some(agent) = main_slot_mut(&mut sessions, session_id) else {
+                return;
+            };
+            runner::close_unpaired_tool_calls(
+                &mut agent.items,
+                &mut agent.item_flags,
+                &mut agent.item_turns,
+            );
+            (
+                agent.items.clone(),
+                agent.item_flags.clone(),
+                agent.item_turns.clone(),
+            )
+        };
         let emit = match self.session_emit(session_id).await {
             Ok(emit) => emit,
             Err(_) => Arc::new(|_| true),
@@ -1132,15 +1759,12 @@ impl AgentHub {
             interaction: &interaction,
             outside: &outside,
             plan_update,
-            result: Err(crate::services::agent::runner::RunFailure {
+            result: Err(Box::new(crate::services::agent::runner::RunFailure {
                 error: AppError::InvalidArgument("对话循环异常结束".into()),
-                items: {
-                    let sessions = self.sessions.lock().await;
-                    main_slot(&sessions, session_id)
-                        .map(|agent| agent.items.clone())
-                        .unwrap_or_default()
-                },
-            }),
+                items,
+                flags,
+                turns,
+            })),
         })
         .await;
     }
@@ -1178,12 +1802,18 @@ impl AgentHub {
                     match &result {
                         Ok(outcome) => {
                             agent.items = outcome.items.clone();
+                            agent.item_flags = outcome.flags.clone();
+                            agent.item_turns = outcome.turns.clone();
+                            align_item_meta(agent, turn_id);
                             if outcome.cancelled {
                                 agent.last_cancelled_turn = turn_id;
                             }
                         }
                         Err(failure) => {
                             agent.items = failure.items.clone();
+                            agent.item_flags = failure.flags.clone();
+                            agent.item_turns = failure.turns.clone();
+                            align_item_meta(agent, turn_id);
                             agent.last_failed_turn = turn_id;
                         }
                     }
@@ -1195,6 +1825,10 @@ impl AgentHub {
                 events.turn_finished(cancelled);
             }
         }
+        self.persist_items_logged(session_id).await;
+        if let Err(err) = self.persist_current_plan(session_id).await {
+            tracing::warn!("写入当前计划失败: {err}");
+        }
         if let Ok(subscription) = self.require_subscription(session_id).await {
             let mut slot = subscription.active_cancel.lock().expect("取消锁 poisoned");
             // TurnFinished 发出后下一轮可能已写入新令牌，只能清本轮
@@ -1204,6 +1838,36 @@ impl AgentHub {
             {
                 *slot = None;
             }
+        }
+    }
+}
+
+fn align_item_meta(agent: &mut AgentSlot, turn_id: u32) {
+    if agent.item_flags.len() > agent.items.len() {
+        agent.item_flags.truncate(agent.items.len());
+    }
+    if agent.item_turns.len() > agent.items.len() {
+        agent.item_turns.truncate(agent.items.len());
+    }
+    while agent.item_flags.len() < agent.items.len() {
+        let item = agent.items[agent.item_flags.len()].clone();
+        agent.item_flags.push(StoredItem::from_item(item));
+    }
+    while agent.item_turns.len() < agent.items.len() {
+        agent.item_turns.push(turn_id);
+    }
+    for (index, item) in agent.items.iter().enumerate() {
+        let hidden = agent.item_flags[index].hidden;
+        let ends_question = agent.item_flags[index].ends_question;
+        let waiting_approval = agent.item_flags[index].waiting_approval;
+        let steer_id = agent.item_flags[index].steer_id.clone();
+        agent.item_flags[index].item = item.clone();
+        agent.item_flags[index].hidden = hidden;
+        agent.item_flags[index].ends_question = ends_question;
+        agent.item_flags[index].waiting_approval = waiting_approval;
+        agent.item_flags[index].steer_id = steer_id;
+        if agent.item_turns[index] == 0 && !matches!(item, Item::System { .. }) {
+            agent.item_turns[index] = turn_id;
         }
     }
 }
@@ -1447,7 +2111,7 @@ mod tests {
                 Arc::new(move |event| {
                     collected.lock().unwrap().push(event.clone());
                     emit(event.clone());
-                    previous.as_ref().is_none_or(|prev| prev(event))
+                    previous.as_ref().map(|prev| prev(event)).unwrap_or(true)
                 }),
             )
             .await?;
@@ -1508,9 +2172,7 @@ mod tests {
             let mut record = first.record.lock().await;
             record.title = "原计划".into();
             record.summary = "原摘要".into();
-            record.submitted_body = Some(std::fs::read(&first.path).unwrap());
-            let submitted = record.submitted_body.clone();
-            record.observed_body = submitted;
+            record.mark_submitted(std::fs::read(&first.path).unwrap());
         }
 
         let repeated = hub
@@ -1633,7 +2295,7 @@ mod tests {
         {
             let mut record = first.record.lock().await;
             record.status = PlanStatus::Discarded;
-            record.submitted_body = Some(b"# discarded".to_vec());
+            record.mark_submitted(b"# discarded".to_vec());
         }
 
         let ask = hub
@@ -1679,8 +2341,7 @@ mod tests {
             let mut record = plan.record.lock().await;
             record.title = "原计划".into();
             record.summary = "原摘要".into();
-            record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
         }
         let plan_id = plan.record.lock().await.id.clone();
         let err = hub
@@ -1814,9 +2475,12 @@ mod tests {
         assert!(base.contains("工作区改动按计划任务处理"));
         assert!(base.contains("只有用户明确要求执行当前计划时"));
         assert!(base.contains("不读取或修改文件"));
-        let mode = context_text(messages, "<mode-context>");
-        assert!(mode.contains("submit_plan"));
-        assert!(!mode.contains("当前运行模式"));
+        assert!(messages.iter().all(|message| {
+            message["content"]
+                .as_str()
+                .map(|text| !text.contains("<mode-context>"))
+                .unwrap_or(true)
+        }));
         let current_mode = context_text(messages, "<current-mode>");
         assert!(current_mode.contains("当前运行模式：计划"));
         let plan = context_text(messages, "<plan-context>");
@@ -1937,9 +2601,12 @@ mod tests {
             vec!["read_file", "list_dir", "glob", "grep", "ask_question"]
         );
         let messages = first["messages"].as_array().unwrap();
-        let mode = context_text(messages, "<mode-context>");
-        assert!(!mode.contains("当前运行模式"));
-        assert!(mode.contains("本轮不可用工具：write_file、edit_file、run_shell、submit_plan"));
+        assert!(messages.iter().all(|message| {
+            message["content"]
+                .as_str()
+                .map(|text| !text.contains("<mode-context>"))
+                .unwrap_or(true)
+        }));
         let current_mode = context_text(messages, "<current-mode>");
         assert!(current_mode.contains("当前运行模式：询问"));
 
@@ -1998,8 +2665,7 @@ mod tests {
         std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
-            record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
         }
         std::fs::remove_file(&plan.path).unwrap();
 
@@ -2081,7 +2747,7 @@ mod tests {
         {
             let mut record = plan.record.lock().await;
             record.status = PlanStatus::Running;
-            record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
             record.execution_body = record.submitted_body.clone();
         }
         let plan_id = plan.record.lock().await.id.clone();
@@ -2177,8 +2843,7 @@ mod tests {
         std::fs::write(&plan.path, "## 待办\n- [ ] 修改 note.txt\n").unwrap();
         {
             let mut record = plan.record.lock().await;
-            record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
         }
         let plan_id = plan.record.lock().await.id.clone();
         std::fs::write(workspace_root.join("note.txt"), "new\n").unwrap();
@@ -2264,8 +2929,7 @@ mod tests {
         std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
-            record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
         }
         let plan_id = plan.record.lock().await.id.clone();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2370,8 +3034,7 @@ mod tests {
         std::fs::write(&plan.path, "## 待办\n- [ ] frozen plan\n").unwrap();
         {
             let mut record = plan.record.lock().await;
-            record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
         }
         let plan_id = plan.record.lock().await.id.clone();
 
@@ -2478,12 +3141,8 @@ mod tests {
         };
         assert_eq!(contexts(&second, "<environment-context>").len(), 1);
         assert_eq!(contexts(&second, "<workspace-context>").len(), 1);
-        let modes = contexts(&second, "<mode-context>");
-        assert_eq!(modes.len(), 2);
-        assert!(modes[0].contains("本轮不可用工具：write_file、edit_file、run_shell、submit_plan"));
-        assert!(modes[1].contains("本轮不可用工具：submit_plan"));
-        assert!(modes.iter().all(|mode| !mode.contains("当前运行模式")));
-        assert_eq!(contexts(&third, "<mode-context>").len(), 2);
+        assert_eq!(contexts(&second, "<mode-context>").len(), 0);
+        assert_eq!(contexts(&third, "<mode-context>").len(), 0);
     }
 
     #[tokio::test]
@@ -2606,8 +3265,7 @@ mod tests {
             let mut record = plan_ctx.record.lock().await;
             record.title = "原计划".into();
             record.summary = "原摘要".into();
-            record.submitted_body = Some(std::fs::read(&plan_ctx.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan_ctx.path).unwrap());
         }
         // 模拟用户在执行前从外部编辑器补充一个待办。
         std::fs::write(
@@ -2777,8 +3435,7 @@ mod tests {
             let mut record = plan_ctx.record.lock().await;
             record.title = "原计划".into();
             record.summary = "原摘要".into();
-            record.submitted_body = Some(std::fs::read(&plan_ctx.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan_ctx.path).unwrap());
         }
         let plan_id = plan_ctx.record.lock().await.id.clone();
 
@@ -2891,8 +3548,7 @@ mod tests {
             let mut record = plan_ctx.record.lock().await;
             record.title = "计划".into();
             record.summary = "修改文件".into();
-            record.submitted_body = Some(std::fs::read(&plan_ctx.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan_ctx.path).unwrap());
         }
         let plan_id = plan_ctx.record.lock().await.id.clone();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2994,8 +3650,7 @@ mod tests {
             let mut record = plan_ctx.record.lock().await;
             record.title = "计划".into();
             record.summary = "两步".into();
-            record.submitted_body = Some(std::fs::read(&plan_ctx.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan_ctx.path).unwrap());
         }
         let plan_id = plan_ctx.record.lock().await.id.clone();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3083,8 +3738,7 @@ mod tests {
         std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
-            record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
         }
         let plan_id = plan.record.lock().await.id.clone();
 
@@ -3160,8 +3814,7 @@ mod tests {
         std::fs::write(&plan.path, body).unwrap();
         {
             let mut record = plan.record.lock().await;
-            record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
         }
         let plan_id = plan.record.lock().await.id.clone();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3304,8 +3957,7 @@ mod tests {
         std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
         {
             let mut record = plan.record.lock().await;
-            record.submitted_body = Some(std::fs::read(&plan.path).unwrap());
-            record.observed_body = record.submitted_body.clone();
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
         }
         let plan_id = plan.record.lock().await.id.clone();
 
@@ -4285,7 +4937,7 @@ mod tests {
 
         let hub = Arc::new(AgentHub::new());
         let mut first = start_request("workspace-change", 1, "当前在哪个目录", &server.uri());
-        first.workspace_id = default_id;
+        first.workspace_id = project.id.clone();
         hub.start_and_wait(
             &Client::new(),
             first,
@@ -4296,6 +4948,10 @@ mod tests {
         .await
         .unwrap();
 
+        workspaces
+            .relocate(&project.id, moved_dir.to_str().unwrap())
+            .await
+            .unwrap();
         let mut second = start_request("workspace-change", 2, "当前在哪个目录", &server.uri());
         second.workspace_id = project.id.clone();
         hub.start_and_wait(
@@ -4308,11 +4964,7 @@ mod tests {
         .await
         .unwrap();
 
-        workspaces
-            .relocate(&project.id, moved_dir.to_str().unwrap())
-            .await
-            .unwrap();
-        let mut third = start_request("workspace-change", 3, "当前在哪个目录", &server.uri());
+        let mut third = start_request("workspace-change", 3, "还在哪个目录", &server.uri());
         third.workspace_id = project.id.clone();
         hub.start_and_wait(
             &Client::new(),
@@ -4324,24 +4976,11 @@ mod tests {
         .await
         .unwrap();
 
-        let mut fourth = start_request("workspace-change", 4, "还在哪个目录", &server.uri());
-        fourth.workspace_id = project.id.clone();
-        hub.start_and_wait(
-            &Client::new(),
-            fourth,
-            Some("sk-test"),
-            &workspaces,
-            Arc::new(|_| {}),
-        )
-        .await
-        .unwrap();
-
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 3);
         let first_messages = request_messages(&requests[0]);
         let second_messages = request_messages(&requests[1]);
         let third_messages = request_messages(&requests[2]);
-        let fourth_messages = request_messages(&requests[3]);
         assert_eq!(
             &second_messages[..first_messages.len()],
             first_messages.as_slice()
@@ -4350,12 +4989,8 @@ mod tests {
             &third_messages[..second_messages.len()],
             second_messages.as_slice()
         );
-        assert_eq!(
-            &fourth_messages[..third_messages.len()],
-            third_messages.as_slice()
-        );
 
-        let contexts: Vec<usize> = third_messages
+        let contexts: Vec<usize> = second_messages
             .iter()
             .enumerate()
             .filter(|(_, message)| {
@@ -4365,37 +5000,33 @@ mod tests {
             })
             .map(|(index, _)| index)
             .collect();
-        assert_eq!(contexts.len(), 3);
+        assert_eq!(contexts.len(), 2);
         let context_index = *contexts.last().unwrap();
-        let context = third_messages[context_index]["content"].as_str().unwrap();
+        let context = second_messages[context_index]["content"].as_str().unwrap();
         assert!(context.contains("moved-project"));
-        let user_index = third_messages
+        let user_index = second_messages
             .iter()
             .rposition(|message| message["role"] == "user")
             .unwrap();
         assert!(context_index < user_index);
-        assert_eq!(third_messages[user_index - 1]["role"], "system");
-        assert!(third_messages[user_index - 1]["content"]
+        assert_eq!(second_messages[user_index - 1]["role"], "system");
+        assert!(second_messages[user_index - 1]["content"]
             .as_str()
             .unwrap()
             .starts_with("<current-mode>"));
-        assert_eq!(third_messages[user_index]["role"], "user");
-        assert_eq!(third_messages[user_index]["content"], "当前在哪个目录");
-        assert_eq!(user_index + 1, third_messages.len());
-        assert!(third_messages[contexts[0]]["content"]
-            .as_str()
-            .unwrap()
-            .contains("default"));
-        assert!(third_messages[contexts[1]]["content"]
+        assert_eq!(second_messages[user_index]["role"], "user");
+        assert_eq!(second_messages[user_index]["content"], "当前在哪个目录");
+        assert_eq!(user_index + 1, second_messages.len());
+        assert!(second_messages[contexts[0]]["content"]
             .as_str()
             .unwrap()
             .contains("zero-one"));
 
-        let system = third_messages[0]["content"].as_str().unwrap();
+        let system = second_messages[0]["content"].as_str().unwrap();
         assert!(!system.contains("moved-project"));
         assert!(!system.contains("zero-one"));
 
-        let fourth_contexts = fourth_messages
+        let third_contexts = third_messages
             .iter()
             .filter(|message| {
                 message["content"]
@@ -4403,7 +5034,8 @@ mod tests {
                     .is_some_and(|text| text.starts_with("<workspace-context>"))
             })
             .count();
-        assert_eq!(fourth_contexts, 3);
+        assert_eq!(third_contexts, 2);
+        let _ = default_id;
     }
 
     #[tokio::test]
@@ -5200,7 +5832,7 @@ mod tests {
         assert_eq!(outcome, AgentSteerOutcome::Started);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
         let sessions = hub.sessions.lock().await;
-        assert_eq!(main_slot(&sessions, "fail-after").unwrap().last_turn, 1);
+        assert_eq!(main_slot(&sessions, "fail-after").unwrap().last_turn, 2);
     }
 
     #[tokio::test]
@@ -5332,7 +5964,7 @@ mod tests {
         let agent = main_slot(&sessions, "fail-order").unwrap();
         assert!(agent.cancel.is_none());
         assert!(!agent.starting);
-        assert_eq!(agent.last_turn, 0);
+        assert_eq!(agent.last_turn, 1);
     }
 
     #[tokio::test]
@@ -5747,6 +6379,8 @@ mod tests {
             plan_update: None,
             result: Ok(runner::RunOutcome {
                 items: Vec::new(),
+                flags: Vec::new(),
+                turns: Vec::new(),
                 cancelled: false,
                 hit_max_turns: false,
             }),
@@ -5965,5 +6599,1174 @@ mod tests {
         assert!(error_at < finish_at);
         let sessions = hub.sessions.lock().await;
         assert!(main_slot(&sessions, "crash").is_some_and(|agent| agent.active_turn.is_none()));
+    }
+
+    fn persisted_hub() -> Arc<AgentHub> {
+        Arc::new(
+            AgentHub::new()
+                .with_db(test_workspaces().db().clone())
+                .with_paths(crate::services::agent::paths::AgentPaths {
+                    plans_dir: Some(test_workspaces().plans_dir().to_path_buf()),
+                    ..crate::services::agent::paths::AgentPaths::isolated()
+                }),
+        )
+    }
+
+    async fn isolated_persisted() -> (tempfile::TempDir, WorkspaceService, Arc<AgentHub>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = open_test_workspaces(dir.path());
+        let workspace_id = workspaces.list().await.unwrap()[0].id.clone();
+        let hub = Arc::new(AgentHub::new().with_db(workspaces.db().clone()).with_paths(
+            crate::services::agent::paths::AgentPaths {
+                plans_dir: Some(workspaces.plans_dir().to_path_buf()),
+                ..crate::services::agent::paths::AgentPaths::isolated()
+            },
+        ));
+        (dir, workspaces, hub, workspace_id)
+    }
+
+    #[tokio::test]
+    async fn get_session_reuses_the_same_workspace_conversation() {
+        let hub = persisted_hub();
+        let first = hub.get_session(&test_workspace_id()).await.unwrap();
+        let second = hub.get_session(&test_workspace_id()).await.unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(first.workspace_id, test_workspace_id());
+    }
+
+    #[tokio::test]
+    async fn get_session_returns_running_turn_snapshot() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let http = Client::new();
+        let start = hub.start(
+            &http,
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "在吗".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        );
+        let opened = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            hub.get_session(&workspace_id).await.unwrap()
+        };
+        let (accepted, snapshot) = tokio::join!(start, opened);
+        accepted.unwrap();
+        assert_eq!(snapshot.active_turn, Some(1));
+        assert_eq!(snapshot.last_turn, 1);
+    }
+
+    #[tokio::test]
+    async fn persisted_history_survives_a_new_hub_and_pages_by_turn() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let hub = persisted_hub();
+        let session = hub.get_session(&test_workspace_id()).await.unwrap();
+        hub.start_and_wait(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "在吗".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: test_workspace_id(),
+            },
+            Some("sk-test"),
+            test_workspaces(),
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        let page = hub.list_items(&session.id, None).await.unwrap();
+        assert!(page.items.iter().any(|item| item.kind == "user"));
+        assert!(page
+            .items
+            .iter()
+            .filter(|item| item.turn_id > 0)
+            .all(|item| item.turn_id == 1));
+
+        let restored = persisted_hub();
+        let again = restored.get_session(&test_workspace_id()).await.unwrap();
+        assert_eq!(again.id, session.id);
+        let loaded = restored.list_items(&again.id, None).await.unwrap();
+        assert!(loaded
+            .items
+            .iter()
+            .any(|item| item.kind == "user" && item.text.as_deref() == Some("在吗")));
+        assert_eq!(
+            loaded.items.first().map(|item| item.kind.as_str()),
+            Some("system")
+        );
+        assert_eq!(loaded.items.first().map(|item| item.turn_id), Some(0));
+    }
+
+    #[tokio::test]
+    async fn persisted_items_keep_order_kind_and_turn_across_two_turns() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        for input in ["第一轮", "第二轮"] {
+            hub.start_and_wait(
+                &Client::new(),
+                AgentStartRequestDto {
+                    mode: RunMode::Execute,
+                    session_id: session.id.clone(),
+                    input: input.into(),
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some(server.uri()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
+                    workspace_id: workspace_id.clone(),
+                },
+                Some("sk-test"),
+                &workspaces,
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        }
+
+        let page = hub.list_items(&session.id, None).await.unwrap();
+        assert_eq!(
+            page.items.first().map(|item| item.kind.as_str()),
+            Some("system")
+        );
+        assert_eq!(page.items.first().map(|item| item.turn_id), Some(0));
+        let users: Vec<_> = page
+            .items
+            .iter()
+            .filter(|item| item.kind == "user")
+            .map(|item| (item.turn_id, item.text.clone()))
+            .collect();
+        assert_eq!(
+            users,
+            vec![(1, Some("第一轮".into())), (2, Some("第二轮".into()))]
+        );
+        assert!(page.items.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+    }
+
+    #[tokio::test]
+    async fn hidden_tool_results_are_persisted_with_flag() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                tool_calls_sse(&[("c-unknown", "not_a_real_tool", "{}")]),
+                "text/event-stream",
+            ))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.start_and_wait(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "调用未知工具".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id,
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        let page = hub.list_items(&session.id, None).await.unwrap();
+        assert!(page.items.iter().any(|item| {
+            item.kind == "toolResult" && item.hidden && item.call_id.as_deref() == Some("c-unknown")
+        }));
+    }
+
+    #[tokio::test]
+    async fn reset_after_pull_reloads_session_from_db() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.start_and_wait(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "拉取前".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        hub.reset_after_pull().await;
+        let again = hub.get_session(&workspace_id).await.unwrap();
+        assert_eq!(again.id, session.id);
+        let loaded = hub.list_items(&again.id, None).await.unwrap();
+        assert!(loaded
+            .items
+            .iter()
+            .any(|item| item.kind == "user" && item.text.as_deref() == Some("拉取前")));
+    }
+
+    #[tokio::test]
+    async fn remove_workspace_deletes_session_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = open_test_workspaces(dir.path());
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let added = workspaces.add(&project.to_string_lossy()).await.unwrap();
+        let hub = Arc::new(AgentHub::new().with_db(workspaces.db().clone()).with_paths(
+            crate::services::agent::paths::AgentPaths {
+                plans_dir: Some(dir.path().join("plans")),
+                ..crate::services::agent::paths::AgentPaths::isolated()
+            },
+        ));
+        let session = hub.get_session(&added.id).await.unwrap();
+        hub.remove_workspace(&workspaces, &added.id, &dir.path().join("plans"))
+            .await
+            .unwrap();
+        assert!(
+            super::session_db::load_session_row(workspaces.db(), &session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn open_workspace_remembers_current_and_falls_back_when_missing() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let project = _dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let added = workspaces.add(&project.to_string_lossy()).await.unwrap();
+        let opened = hub
+            .open_workspace(&workspaces, Some(&added.id))
+            .await
+            .unwrap();
+        assert_eq!(opened.workspace_id, added.id);
+        let restored = hub.open_workspace(&workspaces, None).await.unwrap();
+        assert_eq!(restored.workspace_id, added.id);
+        hub.remove_workspace(&workspaces, &added.id, workspaces.plans_dir())
+            .await
+            .unwrap();
+        let fallback = hub.open_workspace(&workspaces, None).await.unwrap();
+        assert_eq!(fallback.workspace_id, workspace_id);
+    }
+
+    #[tokio::test]
+    async fn start_rejects_workspace_that_does_not_match_session() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let err = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    mode: RunMode::Execute,
+                    session_id: session.id,
+                    input: "hi".into(),
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some("http://127.0.0.1:1".into()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
+                    workspace_id: "other".into(),
+                },
+                Some("sk-test"),
+                &workspaces,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("工作区与当前会话不匹配"));
+    }
+
+    #[tokio::test]
+    async fn unstarted_user_message_is_listed_after_reload() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let err = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    mode: RunMode::Execute,
+                    session_id: session.id.clone(),
+                    input: "没发出去".into(),
+                    model_params: AgentModelParamsDto {
+                        provider_id: "unknown".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: None,
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
+                    workspace_id: workspace_id.clone(),
+                },
+                Some("sk-test"),
+                &workspaces,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("暂不支持供应商"));
+        let page = hub.list_items(&session.id, None).await.unwrap();
+        assert!(page
+            .items
+            .iter()
+            .any(|item| item.kind == "user" && item.text.as_deref() == Some("没发出去")));
+        let restored = Arc::new(AgentHub::new().with_db(workspaces.db().clone()).with_paths(
+            crate::services::agent::paths::AgentPaths {
+                plans_dir: Some(workspaces.plans_dir().to_path_buf()),
+                ..crate::services::agent::paths::AgentPaths::isolated()
+            },
+        ));
+        let again = restored.get_session(&workspace_id).await.unwrap();
+        let loaded = restored.list_items(&again.id, None).await.unwrap();
+        assert!(loaded
+            .items
+            .iter()
+            .any(|item| item.kind == "user" && item.text.as_deref() == Some("没发出去")));
+    }
+
+    #[tokio::test]
+    async fn open_running_session_does_not_revert_running_plan() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let pool = workspaces.db().get_pool_or_connect().await.unwrap();
+        crate::db::plans::upsert_plan(
+            &pool,
+            &crate::db::plans::PlanRow {
+                id: "plan-running".into(),
+                session_id: session.id.clone(),
+                agent_id: MAIN_AGENT_ID.into(),
+                workspace_id: workspace_id.clone(),
+                title: "执行中".into(),
+                summary: "摘要".into(),
+                status: "running".into(),
+                submitted: 1,
+                submitted_hash: None,
+                created_at: 1,
+                updated_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let http = Client::new();
+        let start = hub.start(
+            &http,
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "在吗".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        );
+        let opened = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            hub.open_workspace(&workspaces, Some(&workspace_id))
+                .await
+                .unwrap()
+        };
+        let (accepted, snapshot) = tokio::join!(start, opened);
+        accepted.unwrap();
+        assert_eq!(snapshot.active_turn, Some(1));
+        let row = crate::db::plans::get_plan(&pool, "plan-running")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, "running");
+    }
+
+    #[tokio::test]
+    async fn remove_workspace_waits_for_turn_and_does_not_restore_items() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let project = _dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let added = workspaces.add(&project.to_string_lossy()).await.unwrap();
+        let session = hub.get_session(&added.id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let http = Client::new();
+        hub.start(
+            &http,
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "移除前".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: added.id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        hub.remove_workspace(&workspaces, &added.id, workspaces.plans_dir())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            super::session_db::load_session_row(workspaces.db(), &session.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let restored = hub.open_workspace(&workspaces, None).await.unwrap();
+        assert_eq!(restored.workspace_id, workspace_id);
+        let leftover = crate::db::items::list_items(
+            &workspaces.db().get_pool_or_connect().await.unwrap(),
+            &session.id,
+            MAIN_AGENT_ID,
+        )
+        .await
+        .unwrap();
+        assert!(leftover.is_empty());
+    }
+
+    fn restored_hub(workspaces: &WorkspaceService) -> Arc<AgentHub> {
+        Arc::new(AgentHub::new().with_db(workspaces.db().clone()).with_paths(
+            crate::services::agent::paths::AgentPaths {
+                plans_dir: Some(workspaces.plans_dir().to_path_buf()),
+                ..crate::services::agent::paths::AgentPaths::isolated()
+            },
+        ))
+    }
+
+    async fn wait_for_event(
+        events: &Arc<std::sync::Mutex<Vec<AgentEventDto>>>,
+        pred: impl Fn(&AgentEventDto) -> bool,
+        message: &'static str,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if events.lock().unwrap().iter().any(&pred) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(message);
+    }
+
+    #[tokio::test]
+    async fn submitted_plan_survives_reload_and_can_execute() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let submitted = hub
+            .prepare_turn_plan(
+                &session.id,
+                &workspace_id,
+                RunMode::Plan,
+                workspaces.plans_dir(),
+            )
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        std::fs::write(&submitted.path, "## 待办\n- [ ] 步骤\n").unwrap();
+        {
+            let mut record = submitted.record.lock().await;
+            record.title = "已提交计划".into();
+            record.summary = "摘要".into();
+            record.mark_submitted(std::fs::read(&submitted.path).unwrap());
+        }
+        hub.persist_current_plan(&session.id).await.unwrap();
+
+        let restored = restored_hub(&workspaces);
+        let snapshot = restored.get_session(&workspace_id).await.unwrap();
+        assert!(snapshot.current_plan.is_some());
+        let (execute_plan, _) = restored
+            .prepare_turn_plan(
+                &session.id,
+                &workspace_id,
+                RunMode::Execute,
+                workspaces.plans_dir(),
+            )
+            .await
+            .unwrap();
+        let execute_plan = execute_plan.expect("已提交计划应能挂到执行模式");
+        let mut record = execute_plan.record.lock().await;
+        assert!(record.submitted);
+        assert!(record.submitted_body.is_some());
+        plan::begin_execution(&mut record).unwrap();
+        assert!(!record.refresh_required);
+    }
+
+    #[tokio::test]
+    async fn unsubmitted_draft_cannot_execute_after_reload() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let draft = hub
+            .prepare_turn_plan(
+                &session.id,
+                &workspace_id,
+                RunMode::Plan,
+                workspaces.plans_dir(),
+            )
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        std::fs::write(&draft.path, "## 待办\n- [ ] 草稿\n").unwrap();
+        hub.persist_current_plan(&session.id).await.unwrap();
+        let plan_id = draft.record.lock().await.id.clone();
+
+        let restored = restored_hub(&workspaces);
+        restored.get_session(&workspace_id).await.unwrap();
+        let (unsubmitted, _) = restored
+            .prepare_turn_plan(
+                &session.id,
+                &workspace_id,
+                RunMode::Execute,
+                workspaces.plans_dir(),
+            )
+            .await
+            .unwrap();
+        assert!(unsubmitted.is_none());
+        restored
+            .subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let err = restored
+            .execute_plan(
+                &Client::new(),
+                AgentExecutePlanRequestDto {
+                    session_id: session.id.clone(),
+                    plan_id,
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some("http://127.0.0.1:1".into()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
+                },
+                Some("sk-test"),
+                &workspaces,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("尚未提交"));
+    }
+
+    #[tokio::test]
+    async fn reloaded_plan_requires_refresh_when_body_hash_changed() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let plan = hub
+            .prepare_turn_plan(
+                &session.id,
+                &workspace_id,
+                RunMode::Plan,
+                workspaces.plans_dir(),
+            )
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
+        {
+            let mut record = plan.record.lock().await;
+            record.title = "计划".into();
+            record.summary = "摘要".into();
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
+        }
+        hub.persist_current_plan(&session.id).await.unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [ ] 外部改过\n").unwrap();
+
+        let restored = restored_hub(&workspaces);
+        restored.get_session(&workspace_id).await.unwrap();
+        let (execute_plan, _) = restored
+            .prepare_turn_plan(
+                &session.id,
+                &workspace_id,
+                RunMode::Execute,
+                workspaces.plans_dir(),
+            )
+            .await
+            .unwrap();
+        let execute_plan = execute_plan.expect("哈希变化后仍应挂上已提交计划");
+        let mut record = execute_plan.record.lock().await;
+        assert!(record.submitted);
+        assert!(record.submitted_body.is_none());
+        plan::begin_execution(&mut record).unwrap();
+        assert!(record.refresh_required);
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_open_reuses_the_same_session() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let other = restored_hub(&workspaces);
+        let first = hub.get_session(&workspace_id);
+        let second = other.get_session(&workspace_id);
+        let (left, right) = tokio::join!(first, second);
+        assert_eq!(left.unwrap().id, right.unwrap().id);
+    }
+
+    #[tokio::test]
+    async fn open_session_snapshot_includes_pending_approval() {
+        let server = MockServer::start().await;
+        let command = if cfg!(windows) {
+            "Write-Output approved"
+        } else {
+            "printf approved"
+        };
+        let args = serde_json::json!({ "command": command, "timeout_seconds": 30 }).to_string();
+        mount_once(&server, tool_calls_sse(&[("c1", "run_shell", &args)]), 0).await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = events.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                collected.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "跑一下".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        wait_for_event(
+            &events,
+            |event| matches!(event, AgentEventDto::ApprovalRequired { .. }),
+            "应进入审批等待",
+        )
+        .await;
+        let snapshot = hub.get_session(&workspace_id).await.unwrap();
+        let pending = snapshot.pending_approval.expect("打开快照应带回挂起审批");
+        assert_eq!(pending.call_id, "c1");
+        assert_eq!(pending.turn_id, 1);
+        hub.cancel(&session.id, 1).await.ok();
+    }
+
+    #[tokio::test]
+    async fn open_session_snapshot_includes_pending_question() {
+        let server = MockServer::start().await;
+        let args = serde_json::json!({
+            "questions": [{
+                "question": "选哪个",
+                "options": [
+                    { "label": "甲", "recommended": true },
+                    { "label": "乙", "recommended": false }
+                ],
+                "multi_select": false
+            }]
+        })
+        .to_string();
+        mount_once(&server, tool_calls_sse(&[("q1", "ask_question", &args)]), 0).await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = events.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                collected.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Ask,
+                session_id: session.id.clone(),
+                input: "问问".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        wait_for_event(
+            &events,
+            |event| matches!(event, AgentEventDto::QuestionRequired { .. }),
+            "应进入提问等待",
+        )
+        .await;
+        let snapshot = hub.get_session(&workspace_id).await.unwrap();
+        let pending = snapshot.pending_question.expect("打开快照应带回挂起提问");
+        assert_eq!(pending.call_id, "q1");
+        assert_eq!(pending.turn_id, 1);
+        assert_eq!(pending.questions[0].question, "选哪个");
+        hub.cancel(&session.id, 1).await.ok();
+    }
+
+    #[tokio::test]
+    async fn usage_event_is_emitted_after_the_row_is_persisted() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = events.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                collected.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "你好".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        wait_for_event(
+            &events,
+            |event| matches!(event, AgentEventDto::Usage { .. }),
+            "应收到用量事件",
+        )
+        .await;
+        let usage = hub.get_usage(&session.id, None).await.unwrap();
+        assert_eq!(usage.input_tokens, Some(3));
+        assert_eq!(usage.totals.input_tokens, 3);
+        let event_usage = events.lock().unwrap().iter().find_map(|event| match event {
+            AgentEventDto::Usage { usage, .. } => Some(usage.clone()),
+            _ => None,
+        });
+        let event_usage = event_usage.expect("用量事件应携带快照");
+        assert_eq!(event_usage.input_tokens, Some(3));
+        assert_eq!(event_usage.totals.input_tokens, 3);
+        wait_turn_finished(&events, 1).await;
+    }
+
+    #[tokio::test]
+    async fn remove_workspace_keeps_session_when_paths_cannot_be_saved() {
+        let (_dir, workspaces, hub, _) = isolated_persisted().await;
+        let project = _dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let added = workspaces.add(&project.to_string_lossy()).await.unwrap();
+        let session = hub.get_session(&added.id).await.unwrap();
+        let tmp = _dir.path().join("app").join("workspaces.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let err = hub
+            .remove_workspace(&workspaces, &added.id, workspaces.plans_dir())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("workspaces.json") || err.to_string().contains("写入"));
+        assert!(session_db::load_session_row(workspaces.db(), &session.id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(workspaces
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| item.id == added.id));
+        std::fs::remove_dir(&tmp).unwrap();
+    }
+
+    fn unpaired_history() -> (Vec<Item>, Vec<StoredItem>, Vec<u32>) {
+        let items = vec![
+            Item::User {
+                text: "读文件".into(),
+            },
+            Item::ToolCall {
+                id: "c-crash".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.rs"}"#.into(),
+            },
+        ];
+        let flags = items.iter().cloned().map(StoredItem::from_item).collect();
+        (items, flags, vec![1, 1])
+    }
+
+    fn assert_history_pairs_tool(items: &[crate::dto::agent::AgentItemDto], call_id: &str) {
+        assert!(items.iter().any(|item| {
+            item.kind == "toolResult"
+                && item.call_id.as_deref() == Some(call_id)
+                && item.is_error == Some(true)
+                && item.output.as_deref() == Some("本轮已中断，未执行该工具")
+        }));
+    }
+
+    #[tokio::test]
+    async fn reload_closes_unpaired_tool_calls_and_next_request_stays_paired() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let (items, flags, turns) = unpaired_history();
+        session_db::sync_items(workspaces.db(), &session.id, &items, &flags, &turns)
+            .await
+            .unwrap();
+
+        let restored = restored_hub(&workspaces);
+        restored.get_session(&workspace_id).await.unwrap();
+        let page = restored.list_items(&session.id, None).await.unwrap();
+        assert_history_pairs_tool(&page.items, "c-crash");
+
+        restored
+            .subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        restored
+            .start_and_wait(
+                &Client::new(),
+                AgentStartRequestDto {
+                    mode: RunMode::Execute,
+                    session_id: session.id.clone(),
+                    input: "继续".into(),
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some(server.uri()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
+                    workspace_id: workspace_id.clone(),
+                },
+                Some("sk-test"),
+                &workspaces,
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let assistant = messages
+            .iter()
+            .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+            .unwrap();
+        assert_eq!(assistant["tool_calls"][0]["id"], "c-crash");
+        let tool = messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        assert_eq!(tool["tool_call_id"], "c-crash");
+    }
+
+    #[tokio::test]
+    async fn finish_crashed_closes_unpaired_tool_calls() {
+        let (_dir, _workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let (items, flags, turns) = unpaired_history();
+        {
+            let mut sessions = hub.sessions.lock().await;
+            let agent = main_slot_mut(&mut sessions, &session.id).unwrap();
+            agent.items = items;
+            agent.item_flags = flags;
+            agent.item_turns = turns;
+            agent.last_turn = 1;
+            agent.active_turn = Some(1);
+        }
+        hub.finish_crashed(&session.id, 1).await;
+        let page = hub.list_items(&session.id, None).await.unwrap();
+        assert_history_pairs_tool(&page.items, "c-crash");
+        let sessions = hub.sessions.lock().await;
+        let agent = main_slot(&sessions, &session.id).unwrap();
+        assert!(agent.items.iter().any(|item| matches!(
+            item,
+            Item::ToolResult { call_id, output, is_error: true }
+                if call_id == "c-crash" && output == "本轮已中断，未执行该工具"
+        )));
+    }
+
+    #[tokio::test]
+    async fn reset_after_pull_bumps_store_generation() {
+        let hub = AgentHub::new();
+        assert_eq!(hub.store_generation(), 0);
+        hub.reset_after_pull().await;
+        assert_eq!(hub.store_generation(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_plan_restore_does_not_stick_incomplete_session() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let submitted = hub
+            .prepare_turn_plan(
+                &session.id,
+                &workspace_id,
+                RunMode::Plan,
+                workspaces.plans_dir(),
+            )
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        std::fs::write(&submitted.path, "## 待办\n- [ ] 步骤\n").unwrap();
+        {
+            let mut record = submitted.record.lock().await;
+            record.title = "已提交计划".into();
+            record.summary = "摘要".into();
+            record.mark_submitted(std::fs::read(&submitted.path).unwrap());
+        }
+        hub.persist_current_plan(&session.id).await.unwrap();
+
+        let blocked = _dir.path().join("blocked-plans");
+        std::fs::write(&blocked, "not-a-dir").unwrap();
+        let broken = Arc::new(AgentHub::new().with_db(workspaces.db().clone()).with_paths(
+            crate::services::agent::paths::AgentPaths {
+                plans_dir: Some(blocked),
+                ..crate::services::agent::paths::AgentPaths::isolated()
+            },
+        ));
+        assert!(broken.get_session(&workspace_id).await.is_err());
+        assert!(!broken.sessions.lock().await.contains_key(&session.id));
+
+        let restored = restored_hub(&workspaces);
+        let snapshot = restored.get_session(&workspace_id).await.unwrap();
+        assert!(snapshot.current_plan.is_some());
+        restored
+            .get_plan(&session.id, &submitted.record.lock().await.id)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_open_on_same_hub_loads_complete_session() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let submitted = hub
+            .prepare_turn_plan(
+                &session.id,
+                &workspace_id,
+                RunMode::Plan,
+                workspaces.plans_dir(),
+            )
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        std::fs::write(&submitted.path, "## 待办\n- [ ] 步骤\n").unwrap();
+        {
+            let mut record = submitted.record.lock().await;
+            record.title = "已提交计划".into();
+            record.summary = "摘要".into();
+            record.mark_submitted(std::fs::read(&submitted.path).unwrap());
+        }
+        hub.persist_current_plan(&session.id).await.unwrap();
+
+        let restored = restored_hub(&workspaces);
+        let first = restored.get_session(&workspace_id);
+        let second = restored.get_session(&workspace_id);
+        let (left, right) = tokio::join!(first, second);
+        let left = left.unwrap();
+        let right = right.unwrap();
+        assert_eq!(left.id, right.id);
+        assert!(left.current_plan.is_some());
+        assert!(right.current_plan.is_some());
     }
 }

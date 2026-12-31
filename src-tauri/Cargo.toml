@@ -42,6 +42,8 @@ sqlx = { version = "0.9", default-features = false, features = [
   "macros",
 ] }
 uuid = { version = "1", features = ["v4", "serde"] }
+# 计划提交正文只存稳定哈希，正文本身留在本机文件
+sha2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 tracing = "0.1"

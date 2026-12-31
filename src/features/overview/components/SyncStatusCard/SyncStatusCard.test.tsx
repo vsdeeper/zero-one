@@ -4,22 +4,37 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { formatDateTime } from '@/utils/datetime';
 import { renderWithProviders } from '@tests/render';
 
-const { getSyncData, getSyncPreview, setSyncConfig, pushSync, pullSync, openMock } = vi.hoisted(
-  () => ({
-    getSyncData: vi.fn(),
-    getSyncPreview: vi.fn(),
-    setSyncConfig: vi.fn(),
-    pushSync: vi.fn(),
-    pullSync: vi.fn(),
-    openMock: vi.fn(),
-  }),
-);
+const {
+  getSyncData,
+  getSyncPreview,
+  setSyncConfig,
+  pushSync,
+  pullSync,
+  getAgentStoreGeneration,
+  openMock,
+} = vi.hoisted(() => ({
+  getSyncData: vi.fn(),
+  getSyncPreview: vi.fn(),
+  setSyncConfig: vi.fn(),
+  pushSync: vi.fn(),
+  pullSync: vi.fn(),
+  getAgentStoreGeneration: vi.fn(),
+  openMock: vi.fn(),
+}));
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: openMock }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
-  return { ...actual, getSyncData, getSyncPreview, setSyncConfig, pushSync, pullSync };
+  return {
+    ...actual,
+    getSyncData,
+    getSyncPreview,
+    setSyncConfig,
+    pushSync,
+    pullSync,
+    getAgentStoreGeneration,
+  };
 });
 
 import SyncStatusCard from './SyncStatusCard';
@@ -47,6 +62,8 @@ describe('SyncStatusCard', () => {
     setSyncConfig.mockReset();
     pushSync.mockReset();
     pullSync.mockReset();
+    getAgentStoreGeneration.mockReset();
+    getAgentStoreGeneration.mockResolvedValue(0);
     openMock.mockReset();
   });
 

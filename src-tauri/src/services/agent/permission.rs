@@ -492,11 +492,11 @@ mod tests {
             );
             if state.refresh_required {
                 record.status = PlanStatus::Running;
-                record.submitted_body = Some(b"old\n".to_vec());
+                record.mark_submitted(b"old\n".to_vec());
                 record.execution_body = Some(body.clone());
                 record.refresh_required = true;
             } else {
-                record.submitted_body = Some(body.clone());
+                record.mark_submitted(body.clone());
             }
             record.observed_body = record.submitted_body.clone();
             PlanContext {

@@ -1,9 +1,12 @@
 import type { ApprovalDto, QuestionAnswerDto, QuestionDto, ToolResultMetaDto } from '@/lib/api';
 import type { ReasoningTier } from '@/types/provider';
+import type { WorkspaceDto } from '@/lib/api';
 import type { AgentChatController } from './hooks/use-agent-chat';
 
 export type AgentPageProps = {
   chat: AgentChatController;
+  workspace?: WorkspaceDto;
+  unavailable: boolean;
 };
 
 /** 聊天页一条气泡：用户、助手或插话系统提示 */

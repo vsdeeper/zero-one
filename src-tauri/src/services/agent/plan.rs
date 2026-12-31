@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use super::plan_steps::{self, StepStatus};
@@ -24,6 +25,8 @@ pub struct PlanRecord {
     pub status: PlanStatus,
     pub plans_root: PathBuf,
     pub body_path: PathBuf,
+    pub submitted: bool,
+    pub submitted_hash: Option<String>,
     pub submitted_body: Option<Vec<u8>>,
     pub execution_body: Option<Vec<u8>>,
     pub observed_body: Option<Vec<u8>>,
@@ -48,12 +51,22 @@ impl PlanRecord {
             status: PlanStatus::Pending,
             plans_root,
             body_path,
+            submitted: false,
+            submitted_hash: None,
             submitted_body: None,
             execution_body: None,
             observed_body: None,
             refresh_required: false,
             refresh_read_body: None,
         }
+    }
+
+    /// 记下这次提交的正文、哈希与观测值，供执行闸门和重启后恢复使用。
+    pub fn mark_submitted(&mut self, body: Vec<u8>) {
+        self.submitted = true;
+        self.submitted_hash = Some(hash_plan_body(&body));
+        self.submitted_body = Some(body.clone());
+        self.observed_body = Some(body);
     }
 
     pub fn dto(&self) -> PlanDto {
@@ -104,7 +117,7 @@ pub fn begin_execution(record: &mut PlanRecord) -> Result<(), String> {
     if record.status == PlanStatus::Discarded {
         return Err("当前计划已撤销，不能执行".into());
     }
-    if record.submitted_body.is_none() {
+    if !record.submitted {
         return Err("当前计划尚未提交，不能执行".into());
     }
     let current = match read_disk_plan_body(record) {
@@ -171,8 +184,7 @@ pub fn update_step(
             match written {
                 Ok(()) => {
                     // 写回后的正文就是最新提交版本，退回待执行时不应触发刷新或外部更新提示
-                    record.submitted_body = Some(bytes.clone());
-                    record.observed_body = Some(bytes.clone());
+                    record.mark_submitted(bytes.clone());
                     None
                 }
                 Err(message) => Some(format!("{message}；进度只记录在本次执行中")),
@@ -418,6 +430,36 @@ pub fn read_plan_text(record: &PlanRecord) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "计划正文不是 UTF-8 文件，无法在应用内读取".to_string())
 }
 
+/// 计划正文的稳定哈希，只用于判断磁盘是否仍是上次提交的内容。
+pub fn hash_plan_body(body: &[u8]) -> String {
+    Sha256::digest(body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 按库中的提交标记恢复本机正文快照。哈希不一致时保留已提交，但不把当前磁盘当成上次提交。
+pub fn restore_submitted_state(
+    record: &mut PlanRecord,
+    submitted: bool,
+    submitted_hash: Option<String>,
+) {
+    record.submitted = submitted;
+    record.submitted_hash = submitted_hash;
+    record.submitted_body = None;
+    record.observed_body = None;
+    if !submitted {
+        return;
+    }
+    let Ok(body) = read_disk_plan_body(record) else {
+        return;
+    };
+    record.observed_body = Some(body.clone());
+    if record.submitted_hash.as_deref() == Some(hash_plan_body(&body).as_str()) {
+        record.submitted_body = Some(body);
+    }
+}
+
 /// 每次模型请求前比较待执行计划正文与上次观测值；执行快照不参与外部更新检测。
 pub async fn take_external_update(plan: &SharedPlan) -> bool {
     let mut record = plan.lock().await;
@@ -549,10 +591,36 @@ mod tests {
         let path = root.join("plan.md");
         fs::write(&path, body).unwrap();
         let mut record = PlanRecord::new("p1".into(), "s1".into(), "w1".into(), root, path);
-        record.submitted_body = Some(body.as_bytes().to_vec());
-        record.observed_body = record.submitted_body.clone();
+        record.mark_submitted(body.as_bytes().to_vec());
         begin_execution(&mut record).unwrap();
         record
+    }
+
+    #[test]
+    fn restore_submitted_state_rebuilds_or_marks_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("plan.md");
+        fs::write(&path, STEPS_BODY).unwrap();
+        let mut record = PlanRecord::new("p1".into(), "s1".into(), "w1".into(), root, path.clone());
+        let hash = hash_plan_body(STEPS_BODY.as_bytes());
+        restore_submitted_state(&mut record, true, Some(hash));
+        assert!(record.submitted);
+        assert_eq!(
+            record.submitted_body.as_deref(),
+            Some(STEPS_BODY.as_bytes())
+        );
+
+        fs::write(&path, "# 目标\n\n## 待办\n\n- [ ] 改过的步骤\n").unwrap();
+        restore_submitted_state(
+            &mut record,
+            true,
+            Some(hash_plan_body(STEPS_BODY.as_bytes())),
+        );
+        assert!(record.submitted);
+        assert!(record.submitted_body.is_none());
+        begin_execution(&mut record).unwrap();
+        assert!(record.refresh_required);
     }
 
     #[test]
@@ -562,7 +630,7 @@ mod tests {
         let path = root.join("plan.md");
         fs::write(&path, "1. 没有待办小节\n").unwrap();
         let mut record = PlanRecord::new("p1".into(), "s1".into(), "w1".into(), root, path);
-        record.submitted_body = Some("1. 没有待办小节\n".as_bytes().to_vec());
+        record.mark_submitted("1. 没有待办小节\n".as_bytes().to_vec());
 
         let error = begin_execution(&mut record).unwrap_err();
         assert!(error.contains("缺少「待办」"), "{error}");

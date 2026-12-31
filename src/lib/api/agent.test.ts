@@ -19,6 +19,7 @@ import {
   cancelAgent,
   executeAgentPlan,
   getAgentPlan,
+  getAgentStoreGeneration,
   startAgent,
   steerAgent,
   subscribeAgent,
@@ -103,6 +104,12 @@ describe('agent api', () => {
     invokeMock.mockResolvedValue(undefined);
     await cancelAgent('s1', 1);
     expect(invokeMock).toHaveBeenCalledWith('agent_cancel', { sessionId: 's1', turnId: 1 });
+  });
+
+  it('读取内存会话世代号', async () => {
+    invokeMock.mockResolvedValue(3);
+    await expect(getAgentStoreGeneration()).resolves.toBe(3);
+    expect(invokeMock).toHaveBeenCalledWith('agent_store_generation', undefined);
   });
 
   it('运行模式随 request 一起传给后端', async () => {

@@ -1,12 +1,10 @@
 import type { WorkspaceDto } from '@/lib/api';
 
-export type WorkspaceBarProps = {
+export type WorkspaceListProps = {
   workspaces: WorkspaceDto[];
-  selectedId: string | undefined;
-  disabled: boolean;
-  onSelect: (id: string | undefined) => void;
+  selectedId?: string;
+  onSelect: (id: string) => void;
   onAdd: () => void;
   onRelocate: (id: string) => void;
   onRemove: (id: string) => void;
-  onRefresh: () => void;
 };

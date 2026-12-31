@@ -12,25 +12,46 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::AgentConfig;
 use super::context::{
-    build_current_mode, build_environment_context, build_mode_context, build_plan_context,
-    build_plan_update_notice, build_workspace_context, ENVIRONMENT_CONTEXT_PREFIX,
-    MODE_CONTEXT_PREFIX, PLAN_CONTEXT_PREFIX, WORKSPACE_CONTEXT_PREFIX,
+    build_current_mode, build_environment_context, build_plan_context, build_plan_update_notice,
+    build_workspace_context, ENVIRONMENT_CONTEXT_PREFIX, PLAN_CONTEXT_PREFIX,
+    WORKSPACE_CONTEXT_PREFIX,
 };
 use super::events::EventSink;
 use super::interaction::InteractionBroker;
 use super::outside::OutsideAccess;
 use super::paths::AgentPaths;
 use super::permission::{self, Decision, RunState};
+use super::persist::{self, StoredItem};
 use super::plan;
 use super::request_log::ModelRequestLog;
 pub use super::steer::{SteerEntry, SteerQueue, SteerSource};
 use super::tools::{PlanContext, PlanTurnState, ReadState, ToolContext, ToolOutput, ToolSet};
-use crate::dto::agent::{PlanStatus, RunMode, ToolResultMetaDto};
+use crate::dto::agent::{AgentUsageDto, OccupancyDto, PlanStatus, RunMode, ToolResultMetaDto};
 use crate::error::AppError;
 use crate::services::llm::{Item, ModelAdapter, ModelRequest, StopReason, StreamEvent};
 
+/// 运行中条目变更后回调，供会话把当前历史落库
+pub type HistorySink = Arc<
+    dyn Fn(Vec<Item>, Vec<StoredItem>, Vec<u32>) -> futures_util::future::BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
+
+/// 模型请求带回用量后的回调；落库后返回与查询接口相同的快照
+pub type UsageSink = Arc<
+    dyn Fn(
+            u64,
+            u64,
+            Option<u64>,
+            Option<u64>,
+            OccupancyDto,
+        ) -> futures_util::future::BoxFuture<'static, AgentUsageDto>
+        + Send
+        + Sync,
+>;
+
 /// 循环运行时需要的共享资源：工作区根目录、生成阶段标记与生成中断通知
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RunContext {
     pub workspace_root: PathBuf,
     pub workspace_id: String,
@@ -45,6 +66,16 @@ pub struct RunContext {
     generating: Arc<AtomicBool>,
     /// 当前生成结束后还能再发起模型请求时，插话才允许打断本轮生成
     steer_interruptible: Arc<AtomicBool>,
+    /// 每次模型请求带回用量后回调，供会话落库
+    pub on_usage: Option<UsageSink>,
+    /// 本轮轮次，写入新增条目
+    pub persist_turn: u32,
+    /// 进入循环前与 items 对齐的落库标记
+    pub initial_flags: Option<Vec<StoredItem>>,
+    /// 进入循环前与 items 对齐的轮次
+    pub initial_turns: Option<Vec<u32>>,
+    /// 条目增删后通知会话落库
+    pub on_items: Option<HistorySink>,
 }
 
 impl RunContext {
@@ -65,7 +96,31 @@ impl RunContext {
             generation_interrupt: Arc::new(tokio::sync::Notify::new()),
             generating: Arc::new(AtomicBool::new(false)),
             steer_interruptible: Arc::new(AtomicBool::new(false)),
+            on_usage: None,
+            persist_turn: 1,
+            initial_flags: None,
+            initial_turns: None,
+            on_items: None,
         }
+    }
+
+    pub fn with_on_usage(mut self, on_usage: UsageSink) -> Self {
+        self.on_usage = Some(on_usage);
+        self
+    }
+
+    pub fn with_history_persist(
+        mut self,
+        persist_turn: u32,
+        flags: Vec<StoredItem>,
+        turns: Vec<u32>,
+        on_items: HistorySink,
+    ) -> Self {
+        self.persist_turn = persist_turn;
+        self.initial_flags = Some(flags);
+        self.initial_turns = Some(turns);
+        self.on_items = Some(on_items);
+        self
     }
 
     pub fn with_workspace(mut self, id: String) -> Self {
@@ -131,6 +186,8 @@ async fn pending_steer_interrupt(steer: &SteerQueue, cancel: &CancellationToken)
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
     pub items: Vec<Item>,
+    pub flags: Vec<StoredItem>,
+    pub turns: Vec<u32>,
     pub cancelled: bool,
     pub hit_max_turns: bool,
 }
@@ -140,6 +197,8 @@ pub struct RunOutcome {
 pub struct RunFailure {
     pub error: AppError,
     pub items: Vec<Item>,
+    pub flags: Vec<StoredItem>,
+    pub turns: Vec<u32>,
 }
 
 /// 可重入循环。调用方负责把用户输入追加为 User 条目。
@@ -151,9 +210,15 @@ pub async fn run(
     events: EventSink,
     steer: SteerQueue,
     runtime: RunContext,
-) -> Result<RunOutcome, RunFailure> {
+) -> Result<RunOutcome, Box<RunFailure>> {
     steer.lock().await.open();
-    ensure_base_system_prompt(&mut items, &config.system_prompt);
+    let mut flags = aligned_flags(&items, runtime.initial_flags.clone());
+    let mut turns = aligned_turns(&items, runtime.initial_turns.clone());
+    let agents_md = persist::load_agents_md(&runtime.workspace_root, &runtime.paths);
+    let system_prompt =
+        persist::system_prompt_with_agents(&config.system_prompt, agents_md.as_deref());
+    ensure_base_system_prompt(&mut items, &mut flags, &mut turns, &system_prompt);
+    publish_history(&runtime, &items, &flags, &turns).await;
 
     let tool_context = ToolContext {
         workspace_root: runtime.workspace_root.clone(),
@@ -207,10 +272,26 @@ pub async fn run(
             break;
         }
         if !pending.is_empty() {
-            push_steer(&mut items, pending, &events);
+            push_steer(
+                &mut items,
+                &mut flags,
+                &mut turns,
+                runtime.persist_turn,
+                pending,
+                &events,
+            );
         }
-        let turn_state =
-            prepare_turn_context(&mut items, &config, &tool_context, first_model_request).await;
+        let turn_state = prepare_turn_context(
+            &mut items,
+            &mut flags,
+            &mut turns,
+            runtime.persist_turn,
+            &config,
+            &tool_context,
+            first_model_request,
+        )
+        .await;
+        publish_history(&runtime, &items, &flags, &turns).await;
         first_model_request = false;
         let tool_set = turn_tool_set(&config, turn_state);
         let definitions = tool_set.definitions();
@@ -263,7 +344,12 @@ pub async fn run(
                     runtime.set_generating(false);
                     runtime.set_steer_interruptible(false);
                     discard_steer(&steer, &events).await;
-                    return Err(RunFailure { error, items });
+                    return Err(Box::new(RunFailure {
+                        error,
+                        items,
+                        flags,
+                        turns,
+                    }));
                 }
             };
 
@@ -344,12 +430,37 @@ pub async fn run(
                         output_tokens,
                         cache_hit_tokens,
                         cache_miss_tokens,
-                    }) => events.usage(
-                        input_tokens,
-                        output_tokens,
-                        cache_hit_tokens,
-                        cache_miss_tokens,
-                    ),
+                    }) => {
+                        let occupancy = crate::services::agent::persist::estimate_occupancy(
+                            &system_prompt,
+                            &config.tool_definitions(),
+                            &items,
+                            input_tokens,
+                        );
+                        let usage = if let Some(on_usage) = &runtime.on_usage {
+                            on_usage(
+                                input_tokens,
+                                output_tokens,
+                                cache_hit_tokens,
+                                cache_miss_tokens,
+                                occupancy,
+                            )
+                            .await
+                        } else {
+                            AgentUsageDto {
+                                input_tokens: Some(input_tokens),
+                                context_window: None,
+                                occupancy: Some(occupancy),
+                                totals: crate::dto::agent::UsageTotalsDto {
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_hit_tokens,
+                                    cache_miss_tokens,
+                                },
+                            }
+                        };
+                        events.usage(usage);
+                    }
                     Ok(StreamEvent::Done {
                         stop_reason: reason,
                     }) => {
@@ -362,13 +473,30 @@ pub async fn run(
                         runtime.set_steer_interruptible(false);
                         append_assistant_turn(
                             &mut items,
+                            &mut flags,
+                            &mut turns,
+                            runtime.persist_turn,
                             reasoning_text,
                             assistant_text,
                             tool_calls.clone(),
                         );
-                        pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
+                        pair_tool_results(
+                            &mut items,
+                            &mut flags,
+                            &mut turns,
+                            runtime.persist_turn,
+                            &tool_calls,
+                            "本轮已中断，未执行该工具",
+                            false,
+                        );
+                        publish_history(&runtime, &items, &flags, &turns).await;
                         discard_steer(&steer, &events).await;
-                        return Err(RunFailure { error, items });
+                        return Err(Box::new(RunFailure {
+                            error,
+                            items,
+                            flags,
+                            turns,
+                        }));
                     }
                 }
             }
@@ -381,10 +509,14 @@ pub async fn run(
 
         append_assistant_turn(
             &mut items,
+            &mut flags,
+            &mut turns,
+            runtime.persist_turn,
             reasoning_text,
             assistant_text,
             tool_calls.clone(),
         );
+        publish_history(&runtime, &items, &flags, &turns).await;
 
         if cancel.is_cancelled() || (stop_reason == StopReason::Cancelled && !interrupted) {
             request_log.stopped(if cancel.is_cancelled() {
@@ -394,7 +526,16 @@ pub async fn run(
             });
             runtime.set_generating(false);
             runtime.set_steer_interruptible(false);
-            pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
+            pair_tool_results(
+                &mut items,
+                &mut flags,
+                &mut turns,
+                runtime.persist_turn,
+                &tool_calls,
+                "本轮已中断，未执行该工具",
+                false,
+            );
+            publish_history(&runtime, &items, &flags, &turns).await;
             cancelled = true;
             break;
         }
@@ -405,7 +546,12 @@ pub async fn run(
             runtime.set_steer_interruptible(false);
             // 中断前的思考与正文保留；尚未执行的工具调用补齐结果，再注入插话发起新请求
             if inject_steer_after_interrupt(
-                &mut items,
+                HistoryMut {
+                    items: &mut items,
+                    flags: &mut flags,
+                    turns: &mut turns,
+                    persist_turn: runtime.persist_turn,
+                },
                 &tool_calls,
                 &steer,
                 &events,
@@ -415,8 +561,10 @@ pub async fn run(
             )
             .await
             {
+                publish_history(&runtime, &items, &flags, &turns).await;
                 continue;
             }
+            publish_history(&runtime, &items, &flags, &turns).await;
             if cancel.is_cancelled() {
                 cancelled = true;
                 break;
@@ -429,9 +577,23 @@ pub async fn run(
             request_log.failed(&error);
             runtime.set_generating(false);
             runtime.set_steer_interruptible(false);
-            pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
+            pair_tool_results(
+                &mut items,
+                &mut flags,
+                &mut turns,
+                runtime.persist_turn,
+                &tool_calls,
+                "本轮已中断，未执行该工具",
+                false,
+            );
+            publish_history(&runtime, &items, &flags, &turns).await;
             discard_steer(&steer, &events).await;
-            return Err(RunFailure { error, items });
+            return Err(Box::new(RunFailure {
+                error,
+                items,
+                flags,
+                turns,
+            }));
         }
 
         if tool_calls.is_empty() {
@@ -460,22 +622,43 @@ pub async fn run(
                 }
                 return Ok(RunOutcome {
                     items,
+                    flags,
+                    turns,
                     cancelled: false,
                     hit_max_turns: false,
                 });
             }
-            push_steer(&mut items, pending, &events);
+            push_steer(
+                &mut items,
+                &mut flags,
+                &mut turns,
+                runtime.persist_turn,
+                pending,
+                &events,
+            );
+            publish_history(&runtime, &items, &flags, &turns).await;
             continue;
         }
 
         if tool_set.is_empty() {
             runtime.set_generating(false);
             runtime.set_steer_interruptible(false);
-            pair_tool_results(&mut items, &tool_calls, "当前没有可用工具");
+            pair_tool_results(
+                &mut items,
+                &mut flags,
+                &mut turns,
+                runtime.persist_turn,
+                &tool_calls,
+                "当前没有可用工具",
+                false,
+            );
+            publish_history(&runtime, &items, &flags, &turns).await;
             let pending = steer.lock().await.close_and_discard();
             events.steer_discarded(pending.iter().map(|entry| entry.id.clone()).collect());
             return Ok(RunOutcome {
                 items,
+                flags,
+                turns,
                 cancelled: false,
                 hit_max_turns: false,
             });
@@ -485,12 +668,18 @@ pub async fn run(
             runtime.set_generating(false);
             runtime.set_steer_interruptible(false);
             pair_and_report(
-                &mut items,
+                HistoryMut {
+                    items: &mut items,
+                    flags: &mut flags,
+                    turns: &mut turns,
+                    persist_turn: runtime.persist_turn,
+                },
                 &tool_calls,
                 "已达轮数上限，未执行该工具",
                 &events,
                 &runtime.workspace_root,
             );
+            publish_history(&runtime, &items, &flags, &turns).await;
             hit_max_turns = true;
             break;
         }
@@ -500,12 +689,25 @@ pub async fn run(
             runtime.set_generating(false);
             runtime.set_steer_interruptible(false);
             if cancel.is_cancelled() {
-                pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
+                pair_tool_results(
+                    &mut items,
+                    &mut flags,
+                    &mut turns,
+                    runtime.persist_turn,
+                    &tool_calls,
+                    "本轮已中断，未执行该工具",
+                    false,
+                );
                 cancelled = true;
                 break;
             }
             if inject_steer_after_interrupt(
-                &mut items,
+                HistoryMut {
+                    items: &mut items,
+                    flags: &mut flags,
+                    turns: &mut turns,
+                    persist_turn: runtime.persist_turn,
+                },
                 &tool_calls,
                 &steer,
                 &events,
@@ -515,8 +717,10 @@ pub async fn run(
             )
             .await
             {
+                publish_history(&runtime, &items, &flags, &turns).await;
                 continue;
             }
+            publish_history(&runtime, &items, &flags, &turns).await;
             if cancel.is_cancelled() {
                 cancelled = true;
                 break;
@@ -530,12 +734,25 @@ pub async fn run(
         runtime.set_steer_interruptible(false);
         if skip_tools_for_steer(&steer).await {
             if cancel.is_cancelled() {
-                pair_tool_results(&mut items, &tool_calls, "本轮已中断，未执行该工具");
+                pair_tool_results(
+                    &mut items,
+                    &mut flags,
+                    &mut turns,
+                    runtime.persist_turn,
+                    &tool_calls,
+                    "本轮已中断，未执行该工具",
+                    false,
+                );
                 cancelled = true;
                 break;
             }
             if inject_steer_after_interrupt(
-                &mut items,
+                HistoryMut {
+                    items: &mut items,
+                    flags: &mut flags,
+                    turns: &mut turns,
+                    persist_turn: runtime.persist_turn,
+                },
                 &tool_calls,
                 &steer,
                 &events,
@@ -545,8 +762,10 @@ pub async fn run(
             )
             .await
             {
+                publish_history(&runtime, &items, &flags, &turns).await;
                 continue;
             }
+            publish_history(&runtime, &items, &flags, &turns).await;
             if cancel.is_cancelled() {
                 cancelled = true;
                 break;
@@ -558,13 +777,22 @@ pub async fn run(
         let outputs = execute_batch(&tool_context, &tool_set, &tool_calls, &events).await;
         for (call, output) in tool_calls.iter().zip(outputs) {
             if let Item::ToolCall { id, .. } = call {
-                items.push(Item::ToolResult {
-                    call_id: id.clone(),
-                    output: output.output,
-                    is_error: output.is_error,
-                });
+                push_item(
+                    &mut items,
+                    &mut flags,
+                    &mut turns,
+                    Item::ToolResult {
+                        call_id: id.clone(),
+                        output: output.output,
+                        is_error: output.is_error,
+                    },
+                    runtime.persist_turn,
+                    output.hidden,
+                    None,
+                );
             }
         }
+        publish_history(&runtime, &items, &flags, &turns).await;
         if cancel.is_cancelled() {
             cancelled = true;
             break;
@@ -579,7 +807,15 @@ pub async fn run(
             cancelled = true;
             break;
         }
-        push_steer(&mut items, pending, &events);
+        push_steer(
+            &mut items,
+            &mut flags,
+            &mut turns,
+            runtime.persist_turn,
+            pending,
+            &events,
+        );
+        publish_history(&runtime, &items, &flags, &turns).await;
     }
 
     runtime.set_generating(false);
@@ -590,6 +826,8 @@ pub async fn run(
     discard_steer(&steer, &events).await;
     Ok(RunOutcome {
         items,
+        flags,
+        turns,
         cancelled,
         hit_max_turns,
     })
@@ -615,6 +853,9 @@ async fn run_state(mode: RunMode, ctx: &ToolContext) -> RunState {
 /// 按变化频率补齐当前运行上下文，并返回本轮放行状态。
 async fn prepare_turn_context(
     items: &mut Vec<Item>,
+    flags: &mut Vec<StoredItem>,
+    turns: &mut Vec<u32>,
+    persist_turn: u32,
     config: &AgentConfig,
     ctx: &ToolContext,
     before_latest_user: bool,
@@ -635,33 +876,55 @@ async fn prepare_turn_context(
 
     ensure_context_block(
         items,
+        flags,
+        turns,
+        persist_turn,
         &build_environment_context(),
         ENVIRONMENT_CONTEXT_PREFIX,
         before_latest_user,
     );
     ensure_context_block(
         items,
+        flags,
+        turns,
+        persist_turn,
         &build_workspace_context(&ctx.workspace_root),
         WORKSPACE_CONTEXT_PREFIX,
-        before_latest_user,
-    );
-    ensure_context_block(
-        items,
-        &build_mode_context(config.mode, plan_active, refresh_required),
-        MODE_CONTEXT_PREFIX,
         before_latest_user,
     );
     if let Some(plan) = &ctx.current_plan {
         let record = plan.record.lock().await;
         let plan_text = build_plan_context(&record);
         drop(record);
-        ensure_context_block(items, &plan_text, PLAN_CONTEXT_PREFIX, before_latest_user);
+        ensure_context_block(
+            items,
+            flags,
+            turns,
+            persist_turn,
+            &plan_text,
+            PLAN_CONTEXT_PREFIX,
+            before_latest_user,
+        );
     }
     if external_plan_updated {
-        insert_context_block(items, &build_plan_update_notice(), before_latest_user);
+        insert_context_block(
+            items,
+            flags,
+            turns,
+            persist_turn,
+            &build_plan_update_notice(),
+            before_latest_user,
+        );
     }
     if before_latest_user {
-        insert_context_block(items, &build_current_mode(config.mode), true);
+        insert_context_block(
+            items,
+            flags,
+            turns,
+            persist_turn,
+            &build_current_mode(config.mode),
+            true,
+        );
     }
     state
 }
@@ -849,16 +1112,86 @@ async fn execute_batch(
         .collect()
 }
 
-/// 基础提示固定放在首位，后续运行上下文只追加，保证历史前缀可复用。
-fn ensure_base_system_prompt(items: &mut Vec<Item>, prompt: &str) {
-    if matches!(items.first(), Some(Item::System { .. })) {
-        return;
+fn aligned_flags(items: &[Item], flags: Option<Vec<StoredItem>>) -> Vec<StoredItem> {
+    match flags {
+        Some(flags) if flags.len() == items.len() => flags,
+        _ => items.iter().cloned().map(StoredItem::from_item).collect(),
     }
-    items.insert(
+}
+
+fn aligned_turns(items: &[Item], turns: Option<Vec<u32>>) -> Vec<u32> {
+    match turns {
+        Some(turns) if turns.len() == items.len() => turns,
+        _ => vec![0; items.len()],
+    }
+}
+
+async fn publish_history(
+    runtime: &RunContext,
+    items: &[Item],
+    flags: &[StoredItem],
+    turns: &[u32],
+) {
+    if let Some(on_items) = &runtime.on_items {
+        on_items(items.to_vec(), flags.to_vec(), turns.to_vec()).await;
+    }
+}
+
+fn push_item(
+    items: &mut Vec<Item>,
+    flags: &mut Vec<StoredItem>,
+    turns: &mut Vec<u32>,
+    item: Item,
+    turn_id: u32,
+    hidden: bool,
+    steer_id: Option<String>,
+) {
+    let mut stored = StoredItem::from_item(item.clone());
+    stored.hidden = hidden;
+    stored.steer_id = steer_id;
+    items.push(item);
+    flags.push(stored);
+    turns.push(turn_id);
+}
+
+fn insert_item(
+    items: &mut Vec<Item>,
+    flags: &mut Vec<StoredItem>,
+    turns: &mut Vec<u32>,
+    index: usize,
+    item: Item,
+    turn_id: u32,
+) {
+    flags.insert(index, StoredItem::from_item(item.clone()));
+    turns.insert(index, turn_id);
+    items.insert(index, item);
+}
+
+/// 基础提示固定放在首位，后续运行上下文只追加，保证历史前缀可复用。
+fn ensure_base_system_prompt(
+    items: &mut Vec<Item>,
+    flags: &mut Vec<StoredItem>,
+    turns: &mut Vec<u32>,
+    prompt: &str,
+) {
+    if let Some(Item::System { text }) = items.first_mut() {
+        if !text.starts_with('<') {
+            *text = prompt.to_string();
+            if let Some(stored) = flags.first_mut() {
+                stored.item = items[0].clone();
+            }
+            return;
+        }
+    }
+    insert_item(
+        items,
+        flags,
+        turns,
         0,
         Item::System {
             text: prompt.to_string(),
         },
+        0,
     );
 }
 
@@ -870,14 +1203,29 @@ fn latest_context_text<'a>(items: &'a [Item], prefix: &str) -> Option<&'a str> {
 }
 
 /// 同类上下文只在内容变化时追加；旧块保留，由新块声明覆盖。
-fn ensure_context_block(items: &mut Vec<Item>, text: &str, prefix: &str, before_latest_user: bool) {
+fn ensure_context_block(
+    items: &mut Vec<Item>,
+    flags: &mut Vec<StoredItem>,
+    turns: &mut Vec<u32>,
+    persist_turn: u32,
+    text: &str,
+    prefix: &str,
+    before_latest_user: bool,
+) {
     if latest_context_text(items, prefix) == Some(text) {
         return;
     }
-    insert_context_block(items, text, before_latest_user);
+    insert_context_block(items, flags, turns, persist_turn, text, before_latest_user);
 }
 
-fn insert_context_block(items: &mut Vec<Item>, text: &str, before_latest_user: bool) {
+fn insert_context_block(
+    items: &mut Vec<Item>,
+    flags: &mut Vec<StoredItem>,
+    turns: &mut Vec<u32>,
+    persist_turn: u32,
+    text: &str,
+    before_latest_user: bool,
+) {
     let index = if before_latest_user {
         items
             .iter()
@@ -886,49 +1234,144 @@ fn insert_context_block(items: &mut Vec<Item>, text: &str, before_latest_user: b
     } else {
         items.len()
     };
-    items.insert(
+    insert_item(
+        items,
+        flags,
+        turns,
         index,
         Item::System {
             text: text.to_string(),
         },
+        persist_turn,
     );
 }
 
 fn append_assistant_turn(
     items: &mut Vec<Item>,
+    flags: &mut Vec<StoredItem>,
+    turns: &mut Vec<u32>,
+    persist_turn: u32,
     reasoning_text: String,
     assistant_text: String,
     tool_calls: Vec<Item>,
 ) {
     if !reasoning_text.is_empty() {
-        items.push(Item::Reasoning {
-            text: Some(reasoning_text),
-            opaque: None,
-        });
+        push_item(
+            items,
+            flags,
+            turns,
+            Item::Reasoning {
+                text: Some(reasoning_text),
+                opaque: None,
+            },
+            persist_turn,
+            false,
+            None,
+        );
     }
     if !assistant_text.is_empty() {
-        items.push(Item::AssistantText {
-            text: assistant_text,
-        });
+        push_item(
+            items,
+            flags,
+            turns,
+            Item::AssistantText {
+                text: assistant_text,
+            },
+            persist_turn,
+            false,
+            None,
+        );
     }
-    items.extend(tool_calls);
+    for call in tool_calls {
+        push_item(items, flags, turns, call, persist_turn, false, None);
+    }
+}
+
+/// 扫描整段历史，给没有结果的 tool_call 补错误结果，使落库历史可回放
+pub(crate) fn close_unpaired_tool_calls(
+    items: &mut Vec<Item>,
+    flags: &mut Vec<StoredItem>,
+    turns: &mut Vec<u32>,
+) -> bool {
+    if flags.len() > items.len() {
+        flags.truncate(items.len());
+    }
+    if turns.len() > items.len() {
+        turns.truncate(items.len());
+    }
+    while flags.len() < items.len() {
+        flags.push(StoredItem::from_item(items[flags.len()].clone()));
+    }
+    while turns.len() < items.len() {
+        turns.push(0);
+    }
+    let mut pending: Vec<(String, u32)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            Item::ToolCall { id, .. } => pending.push((id.clone(), turns[index])),
+            Item::ToolResult { call_id, .. } => pending.retain(|(id, _)| id != call_id),
+            _ => {}
+        }
+    }
+    if pending.is_empty() {
+        return false;
+    }
+    for (id, turn) in pending {
+        push_item(
+            items,
+            flags,
+            turns,
+            Item::ToolResult {
+                call_id: id,
+                output: "本轮已中断，未执行该工具".into(),
+                is_error: true,
+            },
+            turn,
+            false,
+            None,
+        );
+    }
+    true
 }
 
 /// 为本轮每个 tool_call 补一条错误结果，避免下一轮请求因缺少 tool 消息被上游拒绝
-fn pair_tool_results(items: &mut Vec<Item>, tool_calls: &[Item], output: &str) {
+fn pair_tool_results(
+    items: &mut Vec<Item>,
+    flags: &mut Vec<StoredItem>,
+    turns: &mut Vec<u32>,
+    persist_turn: u32,
+    tool_calls: &[Item],
+    output: &str,
+    hidden: bool,
+) {
     for call in tool_calls {
         if let Item::ToolCall { id, .. } = call {
-            items.push(Item::ToolResult {
-                call_id: id.clone(),
-                output: output.into(),
-                is_error: true,
-            });
+            push_item(
+                items,
+                flags,
+                turns,
+                Item::ToolResult {
+                    call_id: id.clone(),
+                    output: output.into(),
+                    is_error: true,
+                },
+                persist_turn,
+                hidden,
+                None,
+            );
         }
     }
 }
 
+struct HistoryMut<'a> {
+    items: &'a mut Vec<Item>,
+    flags: &'a mut Vec<StoredItem>,
+    turns: &'a mut Vec<u32>,
+    persist_turn: u32,
+}
+
 fn pair_and_report(
-    items: &mut Vec<Item>,
+    history: HistoryMut<'_>,
     tool_calls: &[Item],
     output: &str,
     events: &EventSink,
@@ -950,7 +1393,15 @@ fn pair_and_report(
             events.tool_finished(id.clone(), output.to_string(), true, None);
         }
     }
-    pair_tool_results(items, tool_calls, output);
+    pair_tool_results(
+        history.items,
+        history.flags,
+        history.turns,
+        history.persist_turn,
+        tool_calls,
+        output,
+        false,
+    );
 }
 
 fn incomplete_stop_error(stop_reason: StopReason) -> Option<AppError> {
@@ -963,7 +1414,7 @@ fn incomplete_stop_error(stop_reason: StopReason) -> Option<AppError> {
 
 /// 工具尚未执行时注入插话；若已到轮数上限且无法继续则返回 false
 async fn inject_steer_after_interrupt(
-    items: &mut Vec<Item>,
+    history: HistoryMut<'_>,
     tool_calls: &[Item],
     steer: &SteerQueue,
     events: &EventSink,
@@ -972,7 +1423,12 @@ async fn inject_steer_after_interrupt(
     cancel: &CancellationToken,
 ) -> bool {
     pair_and_report(
-        items,
+        HistoryMut {
+            items: history.items,
+            flags: history.flags,
+            turns: history.turns,
+            persist_turn: history.persist_turn,
+        },
         tool_calls,
         "因插话中断，未执行该工具",
         events,
@@ -996,17 +1452,39 @@ async fn inject_steer_after_interrupt(
     if pending.is_empty() && !can_continue {
         return false;
     }
-    push_steer(items, pending, events);
+    push_steer(
+        history.items,
+        history.flags,
+        history.turns,
+        history.persist_turn,
+        pending,
+        events,
+    );
     true
 }
 
-fn push_steer(items: &mut Vec<Item>, pending: Vec<SteerEntry>, events: &EventSink) {
+fn push_steer(
+    items: &mut Vec<Item>,
+    flags: &mut Vec<StoredItem>,
+    turns: &mut Vec<u32>,
+    persist_turn: u32,
+    pending: Vec<SteerEntry>,
+    events: &EventSink,
+) {
     if pending.is_empty() {
         return;
     }
     let ids = pending.iter().map(|entry| entry.id.clone()).collect();
     for entry in pending {
-        items.push(Item::User { text: entry.text });
+        push_item(
+            items,
+            flags,
+            turns,
+            Item::User { text: entry.text },
+            persist_turn,
+            false,
+            Some(entry.id),
+        );
     }
     events.steer_injected(ids);
 }
@@ -1496,6 +1974,51 @@ mod tests {
         assert!(outcome.cancelled);
         assert_eq!(interrupted_result_ids(&outcome.items), vec!["c1"]);
         assert_messages_pair_tool_call(&outcome.items);
+    }
+
+    #[test]
+    fn close_unpaired_tool_calls_fills_missing_results() {
+        let mut items = vec![
+            Item::User { text: "问".into() },
+            Item::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            Item::ToolCall {
+                id: "c2".into(),
+                name: "list_dir".into(),
+                arguments: "{}".into(),
+            },
+            Item::ToolResult {
+                call_id: "c1".into(),
+                output: "ok".into(),
+                is_error: false,
+            },
+        ];
+        let mut flags: Vec<_> = items.iter().cloned().map(StoredItem::from_item).collect();
+        let mut turns = vec![1, 1, 1, 1];
+        assert!(close_unpaired_tool_calls(
+            &mut items, &mut flags, &mut turns
+        ));
+        assert!(matches!(
+            items.last(),
+            Some(Item::ToolResult {
+                call_id,
+                output,
+                is_error: true,
+            }) if call_id == "c2" && output == "本轮已中断，未执行该工具"
+        ));
+        assert!(!close_unpaired_tool_calls(
+            &mut items, &mut flags, &mut turns
+        ));
+        let messages = crate::services::llm::openai_chat::items_to_messages(&items);
+        let tool_ids: Vec<_> = messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .filter_map(|message| message["tool_call_id"].as_str())
+            .collect();
+        assert_eq!(tool_ids, vec!["c1", "c2"]);
     }
 
     struct ToolThenFailAdapter;

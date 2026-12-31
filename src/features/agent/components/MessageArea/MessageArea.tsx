@@ -1,17 +1,34 @@
 import { Bubble, Prompts, Welcome, type BubbleListProps } from '@ant-design/x';
 import { Flex } from 'antd';
-import { memo } from 'react';
+import { memo, useRef } from 'react';
 import { BUBBLE_ROLES, CHAT_PROMPTS, STEER_LABEL } from '../../constants';
 import AssistantContent from './components/AssistantContent';
 import type { MessageAreaProps } from './types';
 import styles from './MessageArea.module.css';
 
 /** 消息区：空会话的欢迎与快捷提示，以及用户消息、助手消息和插话 */
-function MessageArea({ messages, onSend, onApprove }: MessageAreaProps) {
+function MessageArea({ messages, onSend, onApprove, hasMore, onLoadMore }: MessageAreaProps) {
   const empty = messages.length === 0;
+  const loadingMore = useRef(false);
 
   return (
-    <div className={styles.messageArea}>
+    <div
+      className={styles.messageArea}
+      onScroll={(event) => {
+        if (!hasMore || !onLoadMore || loadingMore.current) return;
+        if (event.currentTarget.scrollTop > 48) return;
+        loadingMore.current = true;
+        const box = event.currentTarget;
+        const previous = box.scrollHeight;
+        void onLoadMore()
+          .then(() => {
+            box.scrollTop = box.scrollHeight - previous;
+          })
+          .finally(() => {
+            loadingMore.current = false;
+          });
+      }}
+    >
       {empty ? (
         <Flex vertical gap="var(--app-margin)" className={styles.empty}>
           <Welcome

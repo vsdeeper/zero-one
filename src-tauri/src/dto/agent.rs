@@ -255,6 +255,144 @@ pub struct AgentExecutePlanRequestDto {
     pub model_params: AgentModelParamsDto,
 }
 
+/// 打开会话时仍在等待的审批
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/PendingApprovalDto.ts")]
+pub struct PendingApprovalDto {
+    pub call_id: String,
+    pub turn_id: u32,
+    pub approval: ApprovalDto,
+}
+
+/// 打开会话时仍在等待的提问
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/PendingQuestionDto.ts")]
+pub struct PendingQuestionDto {
+    pub call_id: String,
+    pub turn_id: u32,
+    pub questions: Vec<QuestionDto>,
+}
+
+/// 会话偏好与当前计划，供打开工作区时恢复界面
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/AgentSessionDto.ts")]
+pub struct AgentSessionDto {
+    pub id: String,
+    pub workspace_id: String,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub mode: RunMode,
+    pub reasoning_enabled: bool,
+    pub reasoning_effort: Option<String>,
+    pub current_plan: Option<PlanDto>,
+    /// 当前正在跑的轮次；空闲为 null
+    pub active_turn: Option<u32>,
+    /// 已登记过的最大轮次
+    pub last_turn: u32,
+    /// 本轮仍在等待的审批；空闲或重启后为空
+    pub pending_approval: Option<PendingApprovalDto>,
+    /// 本轮仍在等待的提问；空闲或重启后为空
+    pub pending_question: Option<PendingQuestionDto>,
+}
+
+/// 历史分页中的一条可见或隐藏条目
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/AgentItemDto.ts")]
+pub struct AgentItemDto {
+    #[ts(type = "number")]
+    pub seq: i64,
+    pub turn_id: u32,
+    pub kind: String,
+    pub text: Option<String>,
+    pub call_id: Option<String>,
+    pub name: Option<String>,
+    pub arguments: Option<String>,
+    pub output: Option<String>,
+    pub is_error: Option<bool>,
+    pub hidden: bool,
+    pub ends_question: bool,
+    pub waiting_approval: bool,
+    pub steer_id: Option<String>,
+}
+
+/// 一页历史；没有更早内容时 has_more 为 false
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/AgentItemPageDto.ts")]
+pub struct AgentItemPageDto {
+    pub items: Vec<AgentItemDto>,
+    pub has_more: bool,
+}
+
+/// 更新会话的模型、模式与推理
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(
+    export,
+    export_to = "../../src/lib/api/bindings/AgentUpdateSessionDto.ts"
+)]
+pub struct AgentUpdateSessionDto {
+    pub session_id: String,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub mode: RunMode,
+    pub reasoning_enabled: bool,
+    pub reasoning_effort: Option<String>,
+}
+
+/// 最近一次请求的占用分类，各类之和等于该次 input_tokens
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/OccupancyDto.ts")]
+pub struct OccupancyDto {
+    #[ts(type = "number")]
+    pub system: u64,
+    #[ts(type = "number")]
+    pub runtime: u64,
+    #[ts(type = "number")]
+    pub conversation: u64,
+    #[ts(type = "number")]
+    pub reasoning: u64,
+    #[ts(type = "number")]
+    pub tool: u64,
+    #[ts(type = "number")]
+    pub summary: u64,
+    #[ts(type = "number")]
+    pub task_list: u64,
+}
+
+/// 累计用量；缓存字段一次都没有时为空
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/UsageTotalsDto.ts")]
+pub struct UsageTotalsDto {
+    #[ts(type = "number")]
+    pub input_tokens: u64,
+    #[ts(type = "number")]
+    pub output_tokens: u64,
+    #[ts(type = "number | null")]
+    pub cache_hit_tokens: Option<u64>,
+    #[ts(type = "number | null")]
+    pub cache_miss_tokens: Option<u64>,
+}
+
+/// 当前占用与本会话累计
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/AgentUsageDto.ts")]
+pub struct AgentUsageDto {
+    #[ts(type = "number | null")]
+    pub input_tokens: Option<u64>,
+    #[ts(type = "number | null")]
+    pub context_window: Option<u64>,
+    pub occupancy: Option<OccupancyDto>,
+    pub totals: UsageTotalsDto,
+}
+
 /// 开始一轮后的受理结果；轮次由后端分配
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -376,14 +514,8 @@ pub enum AgentEventDto {
         agent_id: String,
         parent_agent_id: Option<String>,
         turn_id: u32,
-        #[ts(type = "number")]
-        input_tokens: u64,
-        #[ts(type = "number")]
-        output_tokens: u64,
-        #[ts(type = "number | null")]
-        cache_hit_tokens: Option<u64>,
-        #[ts(type = "number | null")]
-        cache_miss_tokens: Option<u64>,
+        /// 落库后的占用与累计；contextWindow 由前端按该会话模型补上
+        usage: AgentUsageDto,
     },
     #[serde(rename_all = "camelCase")]
     TurnFinished {

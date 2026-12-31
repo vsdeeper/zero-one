@@ -578,8 +578,7 @@ mod tests {
         record.summary = "原摘要".to_string();
         record.status = PlanStatus::Running;
         record.execution_body = Some(body.to_vec());
-        record.submitted_body = Some(b"old".to_vec());
-        record.observed_body = Some(b"old".to_vec());
+        record.mark_submitted(b"old".to_vec());
         record.refresh_required = refresh_required;
         PlanContext {
             path,
@@ -967,8 +966,7 @@ mod tests {
         );
         record.title = "计划".into();
         record.summary = "摘要".into();
-        record.submitted_body = Some(body.to_vec());
-        record.observed_body = Some(body.to_vec());
+        record.mark_submitted(body.to_vec());
         let plan = PlanContext {
             path,
             record: Arc::new(Mutex::new(record)),
@@ -1060,8 +1058,7 @@ mod tests {
             plans,
             path,
         );
-        record.submitted_body = Some(body.to_vec());
-        record.observed_body = Some(body.to_vec());
+        record.mark_submitted(body.to_vec());
         let plan = PlanContext {
             path: record.body_path.clone(),
             record: Arc::new(Mutex::new(record)),
@@ -1125,7 +1122,7 @@ mod tests {
             plans,
             path.clone(),
         );
-        record.submitted_body = Some(b"old".to_vec());
+        record.mark_submitted(b"old".to_vec());
         let turn_state = Arc::new(crate::services::agent::tools::PlanTurnState::default());
         let ctx = ToolContext {
             call_id: String::new(),
@@ -1190,7 +1187,7 @@ mod tests {
             path.clone(),
         );
         record.status = PlanStatus::Running;
-        record.submitted_body = Some(b"frozen".to_vec());
+        record.mark_submitted(b"frozen".to_vec());
         record.execution_body = Some(b"frozen".to_vec());
         let plan = PlanContext {
             path: path.clone(),
@@ -1304,8 +1301,7 @@ mod tests {
             plans,
             path,
         );
-        record.submitted_body = Some(body.to_vec());
-        record.observed_body = Some(body.to_vec());
+        record.mark_submitted(body.to_vec());
         let plan = PlanContext {
             path: record.body_path.clone(),
             record: Arc::new(Mutex::new(record)),
