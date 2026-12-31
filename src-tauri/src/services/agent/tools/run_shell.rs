@@ -613,6 +613,38 @@ mod tests {
     }
 
     #[test]
+    fn attaches_workspace_script() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("scripts")).unwrap();
+        std::fs::write(
+            dir.path().join("m4-hello.ps1"),
+            "Write-Output from-script\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("scripts").join("m4-hello.ps1"),
+            "Write-Output nested\n",
+        )
+        .unwrap();
+        let broker = Arc::new(InteractionBroker::new());
+        let emit = Arc::new(|_: AgentEventDto| {});
+        let ctx = context(dir.path(), broker, emit);
+
+        let scripts = extract_scripts(&ctx, "powershell -NoProfile -File ./m4-hello.ps1");
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].full_text.contains("from-script"));
+
+        let scripts = extract_scripts(&ctx, "./m4-hello.ps1");
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].full_text.contains("from-script"));
+
+        let scripts = extract_scripts(&ctx, "powershell -File scripts/m4-hello.ps1");
+        assert_eq!(scripts.len(), 1);
+        assert!(scripts[0].full_text.contains("nested"));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn attaches_workspace_script_written_with_backslash_path() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("scripts")).unwrap();
@@ -652,7 +684,7 @@ mod tests {
         let emit = Arc::new(|_: AgentEventDto| {});
         let ctx = context(dir.path(), broker, emit);
 
-        let scripts = extract_scripts(&ctx, r".\long.ps1");
+        let scripts = extract_scripts(&ctx, "./long.ps1");
         assert_eq!(scripts.len(), 1);
         assert!(scripts[0].truncated);
         assert_eq!(
