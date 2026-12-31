@@ -1,12 +1,9 @@
-/* 外层铺侧栏底色，右侧面板的圆角才能透出来 */
 .layout {
   height: 100%;
-  background: var(--app-color-bg-layout);
 }
 
 .sider {
   overflow: hidden;
-  background: var(--app-color-bg-layout);
 }
 
 /* Sider 把内容包在 children 容器里，flex 落在这里才能让菜单区撑开、设置钉底 */
@@ -20,15 +17,16 @@
   padding: var(--app-padding-sm);
 }
 
+/* 内层 Layout 与外壳共用 bodyBg，内容区要单独铺基础色，圆角才能切出侧栏底 */
 .main {
   min-width: 0;
   overflow: hidden;
   border-start-start-radius: var(--app-border-radius-lg);
+  background: var(--app-color-bg-base);
 }
 
 .content {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  background: var(--app-color-bg-base);
 }

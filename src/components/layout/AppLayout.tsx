@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Layout } from 'antd';
+import { Divider, Layout } from 'antd';
 import AppHeader from './components/AppHeader';
 import AppMenu from './components/AppMenu';
 import SettingsModal from './components/SettingsModal';
@@ -24,6 +24,8 @@ export default function AppLayout({ items, activeKey, onSelect, title, children 
       </Layout.Sider>
       <Layout className={styles.main}>
         <AppHeader title={activeTitle} />
+        {/* 默认 Divider 带上下边距，页头分割线需要贴齐 */}
+        <Divider style={{ margin: 0 }} />
         <Layout.Content className={styles.content}>{children}</Layout.Content>
       </Layout>
     </Layout>

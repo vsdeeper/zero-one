@@ -6,8 +6,8 @@ import type { ThemeConfig } from 'antd';
  */
 export const componentTokens: ThemeConfig['components'] = {
   Layout: {
-    // 主内容区背景显式设回基础色，避免被 colorBgLayout 染灰
-    bodyBg: 'var(--app-color-bg-base)',
+    // 外壳与侧栏同色，内容区另铺基础色，圆角才能透出侧栏底
+    bodyBg: 'var(--app-color-bg-layout)',
     headerBg: 'transparent',
     siderBg: 'var(--app-color-bg-layout)',
     headerHeight: 40,
