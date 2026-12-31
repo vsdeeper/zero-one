@@ -821,7 +821,7 @@ export function formatShellDescription(part: ChatPart): ToolTextSegment[] {
     {
       text:
         approval?.kind === 'shell'
-          ? `${SHELL_PERMISSION_NOTICE} · ${approval.timeoutSeconds} 秒后超时终止`
+          ? `${SHELL_PERMISSION_NOTICE} · ${approval.timeoutSeconds} 秒超时终止`
           : SHELL_PERMISSION_NOTICE,
     },
   ];

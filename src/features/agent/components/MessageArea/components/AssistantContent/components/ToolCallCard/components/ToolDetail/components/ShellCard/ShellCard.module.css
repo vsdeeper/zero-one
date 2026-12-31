@@ -14,7 +14,6 @@
   overflow: auto;
   padding: var(--app-padding-xxs);
   border-radius: var(--app-border-radius-sm);
-  background: var(--app-color-fill-quaternary);
   user-select: text;
 }
 

@@ -38,7 +38,13 @@ export default function ApprovalCard({ part, onApprove, result }: ApprovalCardPr
           {approval.validity ? <span className={styles.validity}>{approval.validity}</span> : null}
         </Flex>
       }
-      styles={{ title: { fontWeight: 'normal', color: 'var(--app-color-text-tertiary)' } }}
+      styles={{
+        title: {
+          fontWeight: 'normal',
+          fontSize: 'var(--app-font-size-sm)',
+          color: 'var(--app-color-text-tertiary)',
+        },
+      }}
       extra={<ApprovalActions part={part} onApprove={onApprove} />}
     >
       <Flex vertical gap="var(--app-margin-xs)">

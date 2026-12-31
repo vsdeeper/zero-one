@@ -77,7 +77,7 @@ describe('ToolCallCard', () => {
     };
     const onApprove = vi.fn(async () => undefined);
     const { rerender } = renderWithProviders(<ToolCallCard part={pending} onApprove={onApprove} />);
-    const description = screen.getByText('以当前账号权限运行命令 · 120 秒后超时终止');
+    const description = screen.getByText('以当前账号权限运行命令 · 120 秒超时终止');
     expect(description.closest('.ant-thought-chain-node-description')).not.toBeNull();
     if (pending.approval?.kind !== 'shell') throw new Error('审批类型错误');
     expect(
@@ -85,7 +85,7 @@ describe('ToolCallCard', () => {
         ...pending,
         approval: { ...pending.approval, timeoutSeconds: 3 },
       }),
-    ).toEqual([{ text: '以当前账号权限运行命令 · 3 秒后超时终止' }]);
+    ).toEqual([{ text: '以当前账号权限运行命令 · 3 秒超时终止' }]);
 
     rerender(
       <ToolCallCard
@@ -93,7 +93,7 @@ describe('ToolCallCard', () => {
         onApprove={onApprove}
       />,
     );
-    expect(screen.getByText('以当前账号权限运行命令 · 120 秒后超时终止')).toBeInTheDocument();
+    expect(screen.getByText('以当前账号权限运行命令 · 120 秒超时终止')).toBeInTheDocument();
   });
 
   it('提问默认展开，作答后先保持展开再自动收起', async () => {

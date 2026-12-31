@@ -17,6 +17,8 @@ export default function ThemedConfigProvider({ children }: ThemedConfigProviderP
       locale={{ ...zhCNX, ...zhCN }}
       theme={mode === 'dark' ? darkTheme : appTheme}
       modal={{ centered: true }}
+      // 按钮默认继承 App 行高，小号 12px 字的行盒会偏高
+      button={{ styles: { root: { lineHeight: 1 } } }}
     >
       <App style={{ height: '100%' }}>{children}</App>
     </XProvider>

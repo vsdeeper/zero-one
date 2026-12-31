@@ -25,7 +25,9 @@ export default function ApprovalActions({ part, onApprove }: ApprovalActionsProp
       <Flex align="center" gap="var(--app-margin-xs)">
         <Button
           aria-label="拒绝"
+          variant="text"
           size="small"
+          shape="round"
           disabled={submitting}
           onClick={() => {
             void decide('deny');
@@ -36,6 +38,7 @@ export default function ApprovalActions({ part, onApprove }: ApprovalActionsProp
         <Button
           aria-label="允许"
           size="small"
+          shape="round"
           type="primary"
           loading={submitting}
           onClick={() => {
