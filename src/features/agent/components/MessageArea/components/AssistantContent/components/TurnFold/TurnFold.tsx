@@ -1,8 +1,8 @@
 import { DownOutlined } from '@ant-design/icons';
 import { Flex } from 'antd';
-import { useState } from 'react';
 import { useNow } from '../../hooks/use-now';
 import DurationText from '../DurationText';
+import { useTurnFoldExpanded } from './hooks/use-turn-fold-expanded';
 import type { TurnFoldProps } from './types';
 import { formatTurnStatus, formatTurnTitle, getTurnDuration } from './utils';
 import styles from './TurnFold.module.css';
@@ -13,10 +13,11 @@ export default function TurnFold({
   endedAt,
   streaming,
   collapsible,
+  answerStarted = false,
   forceExpanded = false,
   children,
 }: TurnFoldProps) {
-  const [expanded, setExpanded] = useState(true);
+  const { expanded, toggle, markManualExpand } = useTurnFoldExpanded(answerStarted, forceExpanded);
   const now = useNow(streaming);
   const title = formatTurnTitle(startedAt, endedAt, now);
   const label = (
@@ -32,16 +33,13 @@ export default function TurnFold({
         <button
           type="button"
           className={styles.header}
-          aria-expanded={forceExpanded || expanded}
+          aria-expanded={expanded}
           aria-label={title}
-          onClick={() => {
-            if (forceExpanded) return;
-            setExpanded((current) => !current);
-          }}
+          onClick={toggle}
         >
           <Flex component="span" align="center" gap="var(--app-margin-xxs)">
             {label}
-            <DownOutlined aria-hidden rotate={forceExpanded || expanded ? 0 : -90} />
+            <DownOutlined aria-hidden rotate={expanded ? 0 : -90} />
           </Flex>
         </button>
       ) : (
@@ -49,7 +47,7 @@ export default function TurnFold({
           {label}
         </Flex>
       )}
-      {children(collapsible ? forceExpanded || expanded : true)}
+      {children(collapsible ? expanded : true, markManualExpand)}
     </Flex>
   );
 }

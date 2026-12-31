@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { AUTO_COLLAPSE_DELAY_MS } from '../../../constants';
+import { AUTO_COLLAPSE_DELAY_MS } from '../constants';
 
-/** 本轮里刚结束且应自动收起的卡片先保持展开，历史卡片直接收起 */
+/** 本轮里刚进入应收起状态时先保持展开，历史记录直接收起 */
 export function useAutoCollapseHold(ready: boolean): boolean {
   const [trackedReady, setTrackedReady] = useState(ready);
   const [sawLive, setSawLive] = useState(!ready);

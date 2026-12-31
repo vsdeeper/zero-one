@@ -4,7 +4,7 @@ import { memo, useState } from 'react';
 import ToolDetail from './components/ToolDetail';
 import ToolDuration from './components/ToolDuration';
 import ToolText from './components/ToolText';
-import { useAutoCollapseHold } from './hooks/use-auto-collapse-hold';
+import { useAutoCollapseHold } from '../../hooks/use-auto-collapse-hold';
 import styles from './ToolCallCard.module.css';
 import type { ToolCallCardProps } from './types';
 import {
@@ -16,7 +16,7 @@ import {
 } from './utils';
 
 /** 工具调用卡片：耗时跟在工具名后弱化显示，审批与结果放在展开内容里；等待审批或提问时保持展开 */
-function ToolCallCard({ part, onApprove }: ToolCallCardProps) {
+function ToolCallCard({ part, onApprove, onManualExpand }: ToolCallCardProps) {
   const status = part.toolStatus ?? 'loading';
   const running = status === 'loading';
   const failed = status === 'error';
@@ -69,6 +69,7 @@ function ToolCallCard({ part, onApprove }: ToolCallCardProps) {
         const open = keys.includes(key);
         if (part.approval || isQuestion) setCollapsedAfterDecision(!open);
         setUserExpanded(open);
+        if (open) onManualExpand?.();
       }}
       styles={{
         item: { width: '100%' },

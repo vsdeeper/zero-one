@@ -39,6 +39,14 @@ export function isProcessPart(parts: ChatPart[], index: number): boolean {
   return parts.slice(index + 1).some((item) => item.kind === 'tool');
 }
 
+/** 答复正文是否已经开始输出：最后一段过程之后出现非空正文 */
+export function hasAnswerBody(parts: ChatPart[]): boolean {
+  return parts.some(
+    (part, index) =>
+      part.kind === 'text' && part.text.trim() !== '' && !isProcessPart(parts, index),
+  );
+}
+
 function findCssVariable(rules: CSSRuleList, suffix: string): string | undefined {
   for (const rule of Array.from(rules)) {
     if (rule instanceof CSSStyleRule) {

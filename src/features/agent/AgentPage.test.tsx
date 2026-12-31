@@ -1,4 +1,4 @@
-import { act, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderWithProviders } from '@tests/render';
@@ -7,6 +7,7 @@ import type { AgentEventDto } from '@/lib/api';
 import AgentPage from './AgentPage';
 import { useAgentChat } from './hooks/use-agent-chat';
 import type { ChatPart } from './types';
+import { AUTO_COLLAPSE_DELAY_MS } from './components/MessageArea/components/AssistantContent/constants';
 import assistantContentStyles from './components/MessageArea/components/AssistantContent/AssistantContent.module.css';
 import durationTextStyles from './components/MessageArea/components/AssistantContent/components/DurationText/DurationText.module.css';
 import pathResultStyles from './components/MessageArea/components/AssistantContent/components/ToolCallCard/components/ToolDetail/components/PathResult/PathResult.module.css';
@@ -270,7 +271,7 @@ describe('AgentPage', () => {
     expect(chat.send).toHaveBeenCalledWith('解释这段代码');
   });
 
-  it('有消息时渲染用户与助手内容', () => {
+  it('有消息时渲染用户与助手内容', async () => {
     const chat = createChat({
       messages: [
         { id: '1', role: 'user', content: '你好', streaming: false },
@@ -293,9 +294,11 @@ describe('AgentPage', () => {
         },
       ],
     });
+    const user = userEvent.setup();
     renderWithProviders(<AgentPage chat={chat} />);
     expect(screen.getByText('你好')).toBeInTheDocument();
     expect(findTurnTitle('已完成 用时 2秒')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '已完成 用时 2秒' }));
     const thinkTitle = document.querySelector('.ant-think-status-text');
     expect(thinkTitle).toHaveTextContent('思考了 1秒');
     expect(thinkTitle?.closest('.ant-think')).toHaveClass(assistantContentStyles.think);
@@ -388,7 +391,8 @@ describe('AgentPage', () => {
     expect(await screen.findByText('推理等级')).toBeInTheDocument();
   });
 
-  it('多段思考按流式顺序穿插在正文之间', () => {
+  it('多段思考按流式顺序穿插在正文之间', async () => {
+    const user = userEvent.setup();
     const chat = createChat({
       messages: [
         { id: '1', role: 'user', content: '继续', streaming: false },
@@ -420,6 +424,7 @@ describe('AgentPage', () => {
       ],
     });
     renderWithProviders(<AgentPage chat={chat} />);
+    await user.click(screen.getByRole('button', { name: '已完成 用时 4秒' }));
 
     const titles = Array.from(document.querySelectorAll('.ant-think-status-text'));
     expect(titles).toHaveLength(2);
@@ -459,11 +464,143 @@ describe('AgentPage', () => {
     });
     renderWithProviders(<AgentPage chat={chat} />);
 
+    expect(document.querySelector('.ant-think-status-text')).toBeNull();
+    expect(screen.getByText('答复正文')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '已完成 用时 8秒' }));
     expect(document.querySelector('.ant-think-status-text')).toHaveTextContent('思考了 1秒');
     expect(screen.getByText('答复正文')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '已完成 用时 8秒' }));
     expect(document.querySelector('.ant-think-status-text')).toBeNull();
     expect(screen.getByText('答复正文')).toBeInTheDocument();
+  });
+
+  it('展开思考后开始输出答复，外层过程不再自动收起', async () => {
+    const user = userEvent.setup();
+    const reasoning = {
+      id: 'r1',
+      kind: 'reasoning' as const,
+      text: '先核对目录',
+      startedAt: 0,
+      endedAt: 1000,
+    };
+    const { rerender } = renderWithProviders(
+      <AgentPage
+        chat={createChat({
+          running: true,
+          messages: [
+            { id: '1', role: 'user', content: '看看项目', streaming: false },
+            {
+              id: '2',
+              role: 'assistant',
+              parts: [reasoning],
+              streaming: true,
+              startedAt: 0,
+              endedAt: null,
+            },
+          ],
+        })}
+      />,
+    );
+
+    await user.click(screen.getByText(/思考了/));
+    expect(screen.getByText('先核对目录')).toBeInTheDocument();
+
+    rerender(
+      <AgentPage
+        chat={createChat({
+          running: true,
+          messages: [
+            { id: '1', role: 'user', content: '看看项目', streaming: false },
+            {
+              id: '2',
+              role: 'assistant',
+              parts: [
+                reasoning,
+                { id: 't1', kind: 'text', text: '项目结论', startedAt: 1000, endedAt: null },
+              ],
+              streaming: true,
+              startedAt: 0,
+              endedAt: null,
+            },
+          ],
+        })}
+      />,
+    );
+    await act(async () => {
+      await new Promise((resolve) => {
+        window.setTimeout(resolve, AUTO_COLLAPSE_DELAY_MS);
+      });
+    });
+    expect(screen.getByText(/思考了/)).toBeInTheDocument();
+    expect(screen.getByText('先核对目录')).toBeInTheDocument();
+    expect(screen.getByText('项目结论')).toBeInTheDocument();
+  });
+
+  it('展开工具调用后开始输出答复，外层过程不再自动收起', async () => {
+    const user = userEvent.setup();
+    const tool = {
+      id: 'tool1',
+      kind: 'tool' as const,
+      text: '',
+      startedAt: 0,
+      endedAt: 20,
+      callId: 'c1',
+      name: 'list_dir',
+      arguments: '{}',
+      output: 'README.md',
+      toolStatus: 'success' as const,
+    };
+    const { rerender } = renderWithProviders(
+      <AgentPage
+        chat={createChat({
+          running: true,
+          messages: [
+            { id: '1', role: 'user', content: '读一下说明', streaming: false },
+            {
+              id: '2',
+              role: 'assistant',
+              parts: [tool],
+              streaming: true,
+              startedAt: 0,
+              endedAt: null,
+            },
+          ],
+        })}
+      />,
+    );
+
+    await user.click(screen.getByText('读取目录'));
+    expect(await screen.findByText('README.md')).toBeInTheDocument();
+
+    rerender(
+      <AgentPage
+        chat={createChat({
+          running: true,
+          messages: [
+            { id: '1', role: 'user', content: '读一下说明', streaming: false },
+            {
+              id: '2',
+              role: 'assistant',
+              parts: [
+                tool,
+                { id: 't1', kind: 'text', text: '说明结论', startedAt: 20, endedAt: null },
+              ],
+              streaming: true,
+              startedAt: 0,
+              endedAt: null,
+            },
+          ],
+        })}
+      />,
+    );
+    await act(async () => {
+      await new Promise((resolve) => {
+        window.setTimeout(resolve, AUTO_COLLAPSE_DELAY_MS);
+      });
+    });
+    expect(screen.getByText('读取目录')).toBeInTheDocument();
+    expect(screen.getByText('README.md')).toBeInTheDocument();
+    expect(screen.getByText('说明结论')).toBeInTheDocument();
   });
 
   it('没有思考内容和工具调用时，用时标题不提供折叠按钮', () => {
@@ -882,10 +1019,14 @@ describe('AgentPage', () => {
     });
     renderWithProviders(<AgentPage chat={chat} />);
 
+    expect(screen.queryByText('我会先读取工作区的目录结构和关键文件。')).not.toBeInTheDocument();
+    expect(screen.queryByText('读取目录')).not.toBeInTheDocument();
+    expect(screen.getByText('项目概览：ai-profile')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '已完成 用时 4秒' }));
     expect(screen.getByText('我会先读取工作区的目录结构和关键文件。')).toBeInTheDocument();
     expect(screen.getByText('读取目录')).toBeInTheDocument();
     expect(screen.getByText('项目概览：ai-profile')).toBeInTheDocument();
-
     await user.click(screen.getByRole('button', { name: '已完成 用时 4秒' }));
     expect(screen.queryByText('我会先读取工作区的目录结构和关键文件。')).not.toBeInTheDocument();
     expect(screen.queryByText('读取目录')).not.toBeInTheDocument();
@@ -935,6 +1076,8 @@ describe('AgentPage', () => {
       ],
     });
     renderWithProviders(<AgentPage chat={chat} />);
+    // jsdom 里指针坐标会落到工作区选择上，这里只切换折叠，避免带出选择框清除按钮
+    fireEvent.click(screen.getByRole('button', { name: '已完成 用时 2秒' }));
 
     expect(screen.getByText('读取文件')).toBeInTheDocument();
     expect(screen.getByText('搜索内容')).not.toHaveClass('ant-typography-danger');

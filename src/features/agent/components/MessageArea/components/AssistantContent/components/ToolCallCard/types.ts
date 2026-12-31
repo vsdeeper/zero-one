@@ -7,6 +7,8 @@ export type ApproveHandler = (callId: string, decision: ApprovalDecision) => Pro
 export type ToolCallCardProps = {
   part: ChatPart;
   onApprove: ApproveHandler;
+  /** 用户展开这张卡片时通知外层过程，避免随后被自动收起 */
+  onManualExpand?: () => void;
 };
 
 /** 工具卡片中的一段文字；正则表达式、文件名模式用代码样式与普通文字区分 */

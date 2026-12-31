@@ -189,6 +189,12 @@ describe('ToolCallCard', () => {
     await waitFor(() => expect(container.querySelector('.ant-card')).toBeNull());
     await user.click(screen.getByText('执行命令'));
     expect(container.querySelector('.ant-card')).not.toBeNull();
+    await act(async () => {
+      await new Promise((resolve) => {
+        window.setTimeout(resolve, AUTO_COLLAPSE_DELAY_MS);
+      });
+    });
+    expect(container.querySelector('.ant-card')).not.toBeNull();
 
     const failedView = renderWithProviders(
       <ToolCallCard

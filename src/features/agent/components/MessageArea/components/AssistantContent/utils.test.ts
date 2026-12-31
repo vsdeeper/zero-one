@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatPart } from '../../../../types';
-import { formatElapsed, formatThinkTitle, isProcessPart } from './utils';
+import { formatElapsed, formatThinkTitle, hasAnswerBody, isProcessPart } from './utils';
 
 describe('AssistantContent utils', () => {
   it('耗时按毫秒、秒、分钟、小时逐级进位', () => {
@@ -87,5 +87,36 @@ describe('AssistantContent utils', () => {
       true,
       false,
     ]);
+  });
+
+  it('最后过程段之后出现非空正文才算答复开始', () => {
+    const thinking: ChatPart[] = [
+      { id: 'r1', kind: 'reasoning', text: '先想一下', startedAt: 0, endedAt: 1 },
+    ];
+    const emptyAnswer: ChatPart[] = [
+      ...thinking,
+      { id: 't1', kind: 'text', text: '   ', startedAt: 1, endedAt: null },
+    ];
+    const answer: ChatPart[] = [
+      ...thinking,
+      { id: 't1', kind: 'text', text: '答复正文', startedAt: 1, endedAt: 2 },
+    ];
+    const processText: ChatPart[] = [
+      { id: 't0', kind: 'text', text: '我会先读取目录。', startedAt: 0, endedAt: 1 },
+      {
+        id: 'tool1',
+        kind: 'tool',
+        text: '',
+        startedAt: 1,
+        endedAt: 2,
+        callId: 'c1',
+        name: 'list_dir',
+      },
+    ];
+
+    expect(hasAnswerBody(thinking)).toBe(false);
+    expect(hasAnswerBody(emptyAnswer)).toBe(false);
+    expect(hasAnswerBody(answer)).toBe(true);
+    expect(hasAnswerBody(processText)).toBe(false);
   });
 });

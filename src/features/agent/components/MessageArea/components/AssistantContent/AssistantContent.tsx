@@ -2,7 +2,7 @@ import { Think } from '@ant-design/x';
 import { XMarkdown } from '@ant-design/x-markdown';
 import { Flex, Typography } from 'antd';
 import { memo } from 'react';
-import { formatThinkDuration, isProcessPart } from './utils';
+import { formatThinkDuration, hasAnswerBody, isProcessPart } from './utils';
 import { useNow } from './hooks/use-now';
 import DurationText from './components/DurationText';
 import FileRender from './components/FileRender';
@@ -24,6 +24,7 @@ function AssistantContent({
 }: AssistantContentProps) {
   // 有可收起的过程内容时，外层标题才提供折叠
   const collapsible = parts.some((_, index) => isProcessPart(parts, index));
+  const answerStarted = hasAnswerBody(parts);
   const forceExpanded = parts.some(
     (part) => part.kind === 'tool' && part.approvalStatus === 'pending',
   );
@@ -37,9 +38,10 @@ function AssistantContent({
       endedAt={endedAt}
       streaming={streaming}
       collapsible={collapsible}
+      answerStarted={answerStarted}
       forceExpanded={forceExpanded}
     >
-      {(expanded) => (
+      {(expanded, markManualExpand) => (
         <Flex vertical gap="var(--app-margin-sm)" style={{ width: '100%' }}>
           {streaming && parts.length === 0 && (
             <div>
@@ -55,7 +57,14 @@ function AssistantContent({
             const process = isProcessPart(parts, index);
             if (!expanded && process) return null;
             if (part.kind === 'tool') {
-              return <ToolCallCard key={part.id} part={part} onApprove={onApprove} />;
+              return (
+                <ToolCallCard
+                  key={part.id}
+                  part={part}
+                  onApprove={onApprove}
+                  onManualExpand={markManualExpand}
+                />
+              );
             }
             if (part.kind === 'reasoning') {
               const loading = streaming && last;
@@ -74,6 +83,9 @@ function AssistantContent({
                   loading={loading}
                   blink={loading}
                   defaultExpanded={false}
+                  onExpand={(open) => {
+                    if (open) markManualExpand();
+                  }}
                 >
                   {part.text}
                 </Think>
