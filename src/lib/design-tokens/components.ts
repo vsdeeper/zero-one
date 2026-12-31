@@ -50,4 +50,10 @@ export const componentTokens: ThemeConfig['components'] = {
     textFontSizeSM: 12,
     iconFontSizeSM: 12,
   },
+  Menu: {
+    // 选中、按下都跟悬停同一档，避免导航再闪主色浅底
+    itemSelectedBg: 'var(--app-color-bg-text-hover)',
+    itemSelectedColor: 'var(--app-color-text)',
+    itemActiveBg: 'var(--app-color-bg-text-hover)',
+  },
 };

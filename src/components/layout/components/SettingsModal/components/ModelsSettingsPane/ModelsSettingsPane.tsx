@@ -1,5 +1,5 @@
 import { PlusOutlined } from '@ant-design/icons';
-import { App, Button, Card, Flex, Popconfirm, Typography, theme } from 'antd';
+import { App, Button, Card, Flex, Popconfirm, Typography } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getProvidersSettings, useProvidersSettings } from '@/components/model-providers';
 import { getProviderCatalogItem, PROVIDER_CATALOG } from '@/constants/provider-catalog';
@@ -10,7 +10,6 @@ import styles from './ModelsSettingsPane.module.css';
 /** 模型供应商：上方说明固定，中间在查看列表与添加/编辑间切换 */
 export default function ModelsSettingsPane() {
   const { message } = App.useApp();
-  const { token } = theme.useToken();
   const { settings, removeEntry } = useProvidersSettings();
   const [secretMap, setSecretMap] = useState<Record<string, boolean>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -108,11 +107,11 @@ export default function ModelsSettingsPane() {
                       okButtonProps={{ danger: true }}
                       onConfirm={() => void handleDelete(item.id)}
                     >
-                      <Button danger type="link" size="small" loading={deletingId === item.id}>
+                      <Button danger type="link"  loading={deletingId === item.id}>
                         删除
                       </Button>
                     </Popconfirm>
-                    <Button type="link" size="small" onClick={() => setEditingId(item.id)}>
+                    <Button type="link"  onClick={() => setEditingId(item.id)}>
                       编辑
                     </Button>
                   </Flex>
@@ -126,7 +125,7 @@ export default function ModelsSettingsPane() {
             block
             icon={<PlusOutlined />}
             onClick={openAdd}
-            styles={{ root: { height: token.controlHeightLG } }}
+            styles={{ root: { height: 50 } }}
           >
             添加模型供应商
           </Button>
