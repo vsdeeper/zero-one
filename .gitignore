@@ -42,3 +42,7 @@ Thumbs.db
 
 # 本地数据目录（若 dataDir 指向项目内，库与配置不进版本库）
 /data/
+
+# 文件名含 .private 的本地文档
+*.private
+*.private.md
