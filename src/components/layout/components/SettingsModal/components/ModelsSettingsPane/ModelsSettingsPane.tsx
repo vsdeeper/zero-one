@@ -107,11 +107,11 @@ export default function ModelsSettingsPane() {
                       okButtonProps={{ danger: true }}
                       onConfirm={() => void handleDelete(item.id)}
                     >
-                      <Button danger type="link"  loading={deletingId === item.id}>
+                      <Button danger type="link" size="small" loading={deletingId === item.id}>
                         删除
                       </Button>
                     </Popconfirm>
-                    <Button type="link"  onClick={() => setEditingId(item.id)}>
+                    <Button type="link" size="small" onClick={() => setEditingId(item.id)}>
                       编辑
                     </Button>
                   </Flex>
