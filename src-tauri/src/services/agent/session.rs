@@ -1532,7 +1532,6 @@ impl AgentHub {
             prepared.params.model_params.reasoning_enabled,
             prepared.params.model_params.reasoning_effort.clone(),
             prepared.params.mode,
-            runtime.current_plan.is_some(),
         );
         config.max_output_tokens = prepared
             .params

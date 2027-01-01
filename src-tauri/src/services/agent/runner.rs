@@ -298,7 +298,7 @@ pub async fn run(
 
         let request = ModelRequest {
             items: items.clone(),
-            tools: definitions,
+            tools: definitions.clone(),
             model: config.model.clone(),
             reasoning_enabled: config.reasoning_enabled,
             reasoning_effort: config.reasoning_effort.clone(),
@@ -433,7 +433,7 @@ pub async fn run(
                     }) => {
                         let occupancy = crate::services::agent::persist::estimate_occupancy(
                             &system_prompt,
-                            &config.tool_definitions(),
+                            &definitions,
                             &items,
                             input_tokens,
                         );
@@ -1587,14 +1587,8 @@ mod tests {
             plan_turn: Arc::new(PlanTurnState::default()),
             events: None,
         };
-        let config = AgentConfig::main_agent(
-            "deepseek",
-            "deepseek-flash",
-            false,
-            None,
-            RunMode::Plan,
-            true,
-        );
+        let config =
+            AgentConfig::main_agent("deepseek", "deepseek-flash", false, None, RunMode::Plan);
 
         let names: Vec<_> = turn_tool_set(&config, run_state(config.mode, &ctx).await)
             .definitions()
@@ -3147,14 +3141,8 @@ mod tests {
                 _ => {}
             }),
         );
-        let mut config = AgentConfig::main_agent(
-            "deepseek",
-            "deepseek-flash",
-            false,
-            None,
-            RunMode::Execute,
-            false,
-        );
+        let mut config =
+            AgentConfig::main_agent("deepseek", "deepseek-flash", false, None, RunMode::Execute);
         config.max_turns = 4;
         let runtime = RunContext::new(workspace.path().to_path_buf())
             .with_workspace("w".into())
@@ -3246,14 +3234,8 @@ mod tests {
                 }
             }),
         );
-        let mut config = AgentConfig::main_agent(
-            "deepseek",
-            "deepseek-flash",
-            false,
-            None,
-            RunMode::Execute,
-            false,
-        );
+        let mut config =
+            AgentConfig::main_agent("deepseek", "deepseek-flash", false, None, RunMode::Execute);
         config.max_turns = 4;
         let runtime = RunContext::new(workspace.path().to_path_buf())
             .with_workspace("w".into())

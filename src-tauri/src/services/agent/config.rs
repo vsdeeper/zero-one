@@ -1,7 +1,6 @@
 //! 主 agent 与后续子 agent 共用的运行配置。
 
 use super::context::build_system_prompt;
-use super::permission::{tool_names, RunState};
 use super::tools::{ToolRegistry, ToolSet};
 use crate::dto::agent::RunMode;
 use crate::services::llm::ToolDefinition;
@@ -60,7 +59,7 @@ impl AgentConfig {
         }
     }
 
-    /// 主 agent：按运行模式与计划状态取工具，执行普通任务时不暴露计划工具。
+    /// 主 agent：带完整注册表，模式与计划筛选留给 runner 在每次调用模型前处理。
     /// 工作区路径由运行时说明注入，不写进 system prompt
     pub fn main_agent(
         provider_id: impl Into<String>,
@@ -68,18 +67,11 @@ impl AgentConfig {
         reasoning_enabled: bool,
         reasoning_effort: Option<String>,
         mode: RunMode,
-        has_plan: bool,
     ) -> Self {
-        let registry = ToolRegistry::agent();
-        let names = tool_names(RunState {
-            mode,
-            plan_active: has_plan,
-            refresh_required: false,
-        });
         Self {
             kind: AgentKind::Main,
             system_prompt: build_system_prompt(),
-            tool_set: registry.subset_by_names(&names),
+            tool_set: ToolRegistry::agent().all(),
             provider_id: provider_id.into(),
             model: model.into(),
             max_turns: MAIN_MAX_TURNS,
@@ -118,29 +110,29 @@ mod tests {
     }
 
     #[test]
-    fn m3_mode_tool_sets_are_minimal() {
-        let names = |mode, has_plan| {
-            AgentConfig::main_agent("deepseek", DEFAULT_MODEL, false, None, mode, has_plan)
+    fn main_agent_keeps_the_full_registry_as_the_run_ceiling() {
+        let names: Vec<_> =
+            AgentConfig::main_agent("deepseek", DEFAULT_MODEL, false, None, RunMode::Ask)
                 .tool_definitions()
                 .into_iter()
                 .map(|tool| tool.name)
-                .collect::<Vec<_>>()
-        };
+                .collect();
         assert_eq!(
-            names(RunMode::Ask, true),
-            vec!["read_file", "list_dir", "glob", "grep", "ask_question"]
+            names,
+            vec![
+                "read_file",
+                "list_dir",
+                "glob",
+                "grep",
+                "edit_file",
+                "write_file",
+                "run_shell",
+                "ask_question",
+                "submit_plan",
+                "discard_plan",
+                "start_plan",
+                "update_plan_step",
+            ]
         );
-        assert!(names(RunMode::Plan, true).contains(&"ask_question".to_string()));
-        assert!(!names(RunMode::Ask, true).contains(&"run_shell".to_string()));
-        assert!(names(RunMode::Plan, true).contains(&"submit_plan".to_string()));
-        assert!(names(RunMode::Plan, true).contains(&"discard_plan".to_string()));
-        assert!(!names(RunMode::Plan, true).contains(&"run_shell".to_string()));
-        assert!(!names(RunMode::Execute, false).contains(&"submit_plan".to_string()));
-        assert!(!names(RunMode::Execute, false).contains(&"discard_plan".to_string()));
-        assert!(!names(RunMode::Execute, false).contains(&"start_plan".to_string()));
-        assert!(!names(RunMode::Plan, true).contains(&"start_plan".to_string()));
-        assert!(names(RunMode::Execute, true).contains(&"submit_plan".to_string()));
-        assert!(names(RunMode::Execute, true).contains(&"discard_plan".to_string()));
-        assert!(names(RunMode::Execute, true).contains(&"start_plan".to_string()));
     }
 }
