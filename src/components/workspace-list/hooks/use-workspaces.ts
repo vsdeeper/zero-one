@@ -4,6 +4,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { useQuery } from '@tanstack/react-query';
 import {
   addWorkspace,
+  archiveWorkspace,
   listWorkspaces,
   relocateWorkspace,
   removeWorkspace,
@@ -15,7 +16,7 @@ export const workspacesQueryKey = ['workspaces'] as const;
 
 /** 外壳上的工作区列表与选择；启动选中由打开接口恢复，点选立刻高亮 */
 export function useWorkspaces(onSelect: (id: string | undefined) => void) {
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const [selectedId, setSelectedId] = useState<string>();
   const query = useQuery({
     queryKey: workspacesQueryKey,
@@ -86,9 +87,9 @@ export function useWorkspaces(onSelect: (id: string | undefined) => void) {
     }
   };
 
-  const remove = async (id: string) => {
+  const leaveWorkspace = async (id: string, action: (id: string) => Promise<void>) => {
     try {
-      await removeWorkspace(id);
+      await action(id);
       const list = await reload();
       if (!list) return;
       if (currentId === id) {
@@ -98,6 +99,23 @@ export function useWorkspaces(onSelect: (id: string | undefined) => void) {
     } catch (error) {
       message.error(toErrorMessage(error));
     }
+  };
+
+  const archive = async (id: string) => {
+    await leaveWorkspace(id, archiveWorkspace);
+  };
+
+  const remove = (id: string) => {
+    const workspace = workspaces.find((item) => item.id === id);
+    modal.confirm({
+      title: '删除工作区',
+      content: `删除后会删除工作区登记、对话与本机计划文件，不会删除项目文件夹。确定删除${workspace ? ` ${workspace.name}` : ''}？`,
+      okText: '删除',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      mask: { closable: false },
+      onOk: () => leaveWorkspace(id, removeWorkspace),
+    });
   };
 
   const selected = workspaces.find((item) => item.id === currentId);
@@ -110,6 +128,7 @@ export function useWorkspaces(onSelect: (id: string | undefined) => void) {
     restore,
     add,
     relocate,
+    archive,
     remove,
     reload,
   };

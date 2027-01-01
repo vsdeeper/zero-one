@@ -25,7 +25,9 @@ use commands::providers::{
 use commands::startup::apply_startup_prefs;
 use commands::sync::{get_sync_data, set_sync_config, sync_preview, sync_pull, sync_push};
 use commands::window::set_title_bar_color;
-use commands::workspace::{workspace_add, workspace_list, workspace_relocate, workspace_remove};
+use commands::workspace::{
+    workspace_add, workspace_archive, workspace_list, workspace_relocate, workspace_remove,
+};
 use db::manager::DbManager;
 use db::paths::{resolve_paths, USER_DATA_DIR_NAME};
 use reqwest::Client;
@@ -169,6 +171,7 @@ pub fn run() {
             agent_store_generation,
             workspace_list,
             workspace_add,
+            workspace_archive,
             workspace_remove,
             workspace_relocate,
             open_path

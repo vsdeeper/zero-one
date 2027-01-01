@@ -51,6 +51,17 @@ impl AppError {
             AppError::Secret(_) => ErrorCode::Secret,
         }
     }
+
+    /// 给界面看的说明。分类前缀只留给日志，避免 toast 里出现「无效参数」这类词。
+    pub fn user_message(&self) -> String {
+        match self {
+            AppError::InvalidArgument(message)
+            | AppError::Config(message)
+            | AppError::Sync(message)
+            | AppError::Secret(message) => message.clone(),
+            other => other.to_string(),
+        }
+    }
 }
 
 /// 命令返回类型别名
@@ -70,7 +81,7 @@ impl Serialize for AppError {
         }
         Payload {
             code: self.code(),
-            message: self.to_string(),
+            message: self.user_message(),
         }
         .serialize(serializer)
     }
@@ -85,7 +96,7 @@ mod tests {
         let value =
             serde_json::to_value(AppError::InvalidArgument("名称不能为空".to_string())).unwrap();
         assert_eq!(value["code"], "invalid_argument");
-        assert_eq!(value["message"], "无效参数: 名称不能为空");
+        assert_eq!(value["message"], "名称不能为空");
     }
 
     /// 每个变体都有稳定错误码，前端据此分支；新增变体漏映射会在编译期报错，这里锁住码值
@@ -118,5 +129,29 @@ mod tests {
     fn serializes_multi_word_code_in_snake_case() {
         let value = serde_json::to_value(AppError::DbUnavailable).unwrap();
         assert_eq!(value["code"], "db_unavailable");
+    }
+
+    #[test]
+    fn user_message_omits_kind_prefix() {
+        assert_eq!(
+            AppError::InvalidArgument("该目录已登记".into()).user_message(),
+            "该目录已登记"
+        );
+        assert_eq!(
+            AppError::Config("workspaces.json 解析失败".into()).user_message(),
+            "workspaces.json 解析失败"
+        );
+        assert_eq!(
+            AppError::Sync("云盘目录不存在".into()).user_message(),
+            "云盘目录不存在"
+        );
+        assert_eq!(
+            AppError::Secret("未配置 API 密钥".into()).user_message(),
+            "未配置 API 密钥"
+        );
+        assert_eq!(
+            AppError::DbUnavailable.user_message(),
+            "数据库当前不可用，请稍后重试"
+        );
     }
 }

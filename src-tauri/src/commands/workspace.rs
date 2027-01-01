@@ -19,7 +19,13 @@ pub async fn workspace_add(
     state.workspaces.add(&root_path).await
 }
 
-/// 移除工作区登记，不删除项目文件夹
+/// 归档工作区：从列表隐藏，保留登记、对话与计划
+#[tauri::command]
+pub async fn workspace_archive(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.agent.archive_workspace(&state.workspaces, &id).await
+}
+
+/// 删除工作区登记、对话与本机计划，不删除项目文件夹
 #[tauri::command]
 pub async fn workspace_remove(state: State<'_, AppState>, id: String) -> AppResult<()> {
     state

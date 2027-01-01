@@ -3,10 +3,9 @@ import type { ComponentType, ReactNode } from 'react';
 export type AppLayoutProps = {
   items: MenuItemConfig[];
   activeKey: MenuKey;
-  onSelect: (key: MenuKey) => void;
   /** 覆盖页头标题；对话页用会话名，不跟菜单文案绑死 */
   title?: string;
-  /** 侧栏菜单与设置之间的插槽，M5 起放工作区列表 */
+  /** 侧栏设置上方的导航，工作台与工作区共用一套 Conversations */
   siderExtra?: ReactNode;
   children: ReactNode;
 };

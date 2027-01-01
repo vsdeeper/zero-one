@@ -5,7 +5,3 @@
   margin: 0 calc(-1 * var(--app-padding-lg));
   padding: 0 calc(var(--app-padding-lg) - var(--scrollbar-size)) 0 var(--app-padding-lg);
 }
-
-.empty {
-  max-width: var(--content-max-width);
-}

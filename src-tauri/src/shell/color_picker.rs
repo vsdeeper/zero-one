@@ -73,10 +73,7 @@ pub fn start_pick(app: &AppHandle) -> AppResult<()> {
             Ok(Some(hex)) => hex,
             Ok(None) => return Ok(()),
             Err(err) => {
-                let tip = match &err {
-                    AppError::InvalidArgument(msg) | AppError::Config(msg) => msg.clone(),
-                    other => other.to_string(),
-                };
+                let tip = err.user_message();
                 emit_error(app, &tip);
                 return Err(err);
             }

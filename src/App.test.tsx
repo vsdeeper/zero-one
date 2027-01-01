@@ -25,7 +25,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     listWorkspaces: vi.fn(async () => [
       {
         id: 'default',
-        name: '默认工作区',
+        name: '聊天',
         rootPath: 'C:\\app\\workspaces\\default',
         kind: 'default',
         available: true,
@@ -73,16 +73,25 @@ describe('App', () => {
     const header = within(await screen.findByRole('banner'));
     expect(await header.findByText('工作台')).toBeInTheDocument();
 
-    await user.click(await screen.findByText('默认工作区'));
-    expect(await header.findByText('默认工作区')).toBeInTheDocument();
-    expect(screen.getByText('开始一段对话')).toBeInTheDocument();
+    const sider = within(screen.getByRole('complementary'));
+    const workbenchItem = sider.getByText('工作台').closest('li');
+    expect(workbenchItem).toHaveClass('ant-conversations-item-active');
 
-    await user.click(screen.getByText('工作台'));
+    await user.click(await screen.findByText('聊天'));
+    expect(await header.findByText('聊天')).toBeInTheDocument();
+    expect(workbenchItem).not.toHaveClass('ant-conversations-item-active');
+    expect(sider.getByText('聊天').closest('li')).toHaveClass('ant-conversations-item-active');
+    expect(screen.queryByText('开始一段对话')).not.toBeInTheDocument();
+    expect(screen.queryByText('你可以这样问')).not.toBeInTheDocument();
+
+    await user.click(sider.getByText('工作台'));
     expect(await header.findByText('工作台')).toBeInTheDocument();
+    expect(workbenchItem).toHaveClass('ant-conversations-item-active');
     expect(cancelAgent).not.toHaveBeenCalled();
 
-    await user.click(screen.getByText('默认工作区'));
-    expect(await screen.findByText('开始一段对话')).toBeInTheDocument();
+    await user.click(sider.getByText('聊天'));
+    expect(await header.findByText('聊天')).toBeInTheDocument();
+    expect(workbenchItem).not.toHaveClass('ant-conversations-item-active');
   });
 
   it('启动时按打开接口恢复上次工作区', async () => {

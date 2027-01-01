@@ -39,7 +39,7 @@ describe('ipc', () => {
   it('把后端的 { code, message } 归一为可读错误', async () => {
     invokeMock.mockRejectedValueOnce({
       code: 'sync',
-      message: '同步错误: 云盘目录不存在',
+      message: '云盘目录不存在',
     });
     await expect(call(Command.SyncPush)).rejects.toThrow('云盘目录不存在');
   });

@@ -24,7 +24,13 @@ import {
   steerAgent,
   subscribeAgent,
 } from './agent';
-import { addWorkspace, listWorkspaces, relocateWorkspace, removeWorkspace } from './workspace';
+import {
+  addWorkspace,
+  archiveWorkspace,
+  listWorkspaces,
+  relocateWorkspace,
+  removeWorkspace,
+} from './workspace';
 import { IpcError } from './ipc';
 
 const startRequest = {
@@ -206,12 +212,15 @@ describe('workspace api', () => {
     invokeMock.mockResolvedValue(undefined);
   });
 
-  it('调用工作区的列出、添加、移除和重新指定路径命令', async () => {
+  it('调用工作区的列出、添加、归档、删除和重新指定路径命令', async () => {
     await listWorkspaces();
     expect(invokeMock).toHaveBeenCalledWith('workspace_list', undefined);
 
     await addWorkspace('D:\\work\\project');
     expect(invokeMock).toHaveBeenCalledWith('workspace_add', { rootPath: 'D:\\work\\project' });
+
+    await archiveWorkspace('w1');
+    expect(invokeMock).toHaveBeenCalledWith('workspace_archive', { id: 'w1' });
 
     await removeWorkspace('w1');
     expect(invokeMock).toHaveBeenCalledWith('workspace_remove', { id: 'w1' });

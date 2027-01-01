@@ -24,14 +24,3 @@ export const BUBBLE_ROLES: BubbleListProps['role'] = {
     },
   },
 };
-
-/** 空会话快捷提示 */
-export const CHAT_PROMPTS = [
-  {
-    key: 'structure',
-    label: '这个项目的目录结构是怎样的',
-    description: '查看当前工作区的目录和主要文件',
-  },
-  { key: 'explain', label: '解释这段代码', description: '贴一段代码，说明它在做什么' },
-  { key: 'find', label: '找出某个函数在哪里定义', description: '在当前工作区中搜索并说明实现' },
-] as const;

@@ -11,6 +11,7 @@ pub struct WorkspaceRow {
     pub name: String,
     pub kind: String,
     pub settings: String,
+    pub archived: i64,
     pub created_at: i64,
     pub last_opened_at: i64,
 }
@@ -18,7 +19,7 @@ pub struct WorkspaceRow {
 /// 列出全部工作区，默认工作区在前，其余按最近打开时间排序
 pub async fn list_workspaces(pool: &DbPool) -> Result<Vec<WorkspaceRow>, sqlx::Error> {
     sqlx::query_as::<_, WorkspaceRow>(
-        "SELECT id, name, kind, settings, created_at, last_opened_at FROM workspaces ORDER BY CASE kind WHEN 'default' THEN 0 ELSE 1 END, last_opened_at DESC, rowid",
+        "SELECT id, name, kind, settings, archived, created_at, last_opened_at FROM workspaces ORDER BY CASE kind WHEN 'default' THEN 0 ELSE 1 END, last_opened_at DESC, rowid",
     )
     .fetch_all(pool)
     .await
@@ -27,7 +28,7 @@ pub async fn list_workspaces(pool: &DbPool) -> Result<Vec<WorkspaceRow>, sqlx::E
 /// 按 id 读取工作区
 pub async fn get_workspace(pool: &DbPool, id: &str) -> Result<Option<WorkspaceRow>, sqlx::Error> {
     sqlx::query_as::<_, WorkspaceRow>(
-        "SELECT id, name, kind, settings, created_at, last_opened_at FROM workspaces WHERE id = ?",
+        "SELECT id, name, kind, settings, archived, created_at, last_opened_at FROM workspaces WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -37,12 +38,13 @@ pub async fn get_workspace(pool: &DbPool, id: &str) -> Result<Option<WorkspaceRo
 /// 插入工作区登记
 pub async fn insert_workspace(pool: &DbPool, row: &WorkspaceRow) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO workspaces (id, name, kind, settings, created_at, last_opened_at) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO workspaces (id, name, kind, settings, archived, created_at, last_opened_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&row.id)
     .bind(&row.name)
     .bind(&row.kind)
     .bind(&row.settings)
+    .bind(row.archived)
     .bind(row.created_at)
     .bind(row.last_opened_at)
     .execute(pool)
@@ -87,6 +89,21 @@ pub async fn touch_workspace(pool: &DbPool, id: &str, opened_at: i64) -> Result<
     Ok(())
 }
 
+/// 设置归档标记；默认工作区不可归档
+pub async fn set_workspace_archived(
+    pool: &DbPool,
+    id: &str,
+    archived: bool,
+) -> Result<u64, sqlx::Error> {
+    let result =
+        sqlx::query("UPDATE workspaces SET archived = ? WHERE id = ? AND kind <> 'default'")
+            .bind(if archived { 1 } else { 0 })
+            .bind(id)
+            .execute(pool)
+            .await?;
+    Ok(result.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::db::manager::DbManager;
@@ -120,6 +137,9 @@ mod tests {
         assert!(types
             .iter()
             .any(|(name, ty)| name == "last_opened_at" && ty == "INTEGER"));
+        assert!(types
+            .iter()
+            .any(|(name, ty)| name == "archived" && ty == "INTEGER"));
         let sessions: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_sessions'",
         )

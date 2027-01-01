@@ -1,7 +1,0 @@
-.menu {
-  flex: none;
-  padding: var(--app-padding-xs);
-  overflow-y: auto;
-  background: transparent;
-  border-inline-end: none !important;
-}

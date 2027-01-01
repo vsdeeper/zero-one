@@ -34,6 +34,7 @@ export const Command = {
   AgentStoreGeneration: 'agent_store_generation',
   WorkspaceList: 'workspace_list',
   WorkspaceAdd: 'workspace_add',
+  WorkspaceArchive: 'workspace_archive',
   WorkspaceRemove: 'workspace_remove',
   WorkspaceRelocate: 'workspace_relocate',
   OpenPath: 'open_path',

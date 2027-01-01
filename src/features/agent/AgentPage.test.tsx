@@ -177,7 +177,7 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 
 const defaultWorkspace: WorkspaceDto = {
   id: 'default',
-  name: '默认工作区',
+  name: '聊天',
   rootPath: 'C:\\app\\workspaces\\default',
   kind: 'default',
   available: true,
@@ -302,14 +302,13 @@ describe('AgentPage', () => {
     globalThis.ResizeObserver = OriginalResizeObserver;
   });
 
-  it('空会话展示欢迎与快捷提示，点击提示会发送', async () => {
-    const user = userEvent.setup();
+  it('空会话不展示欢迎与快捷提示', () => {
     const chat = createChat();
     renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
 
-    expect(screen.getByText('开始一段对话')).toBeInTheDocument();
-    await user.click(screen.getByText('解释这段代码'));
-    expect(chat.send).toHaveBeenCalledWith('解释这段代码');
+    expect(screen.queryByText('开始一段对话')).not.toBeInTheDocument();
+    expect(screen.queryByText('你可以这样问')).not.toBeInTheDocument();
+    expect(screen.queryByText('解释这段代码')).not.toBeInTheDocument();
   });
 
   it('有消息时渲染用户与助手内容', async () => {
@@ -843,11 +842,11 @@ describe('AgentPage', () => {
     expect(screen.queryByText('请选择')).not.toBeInTheDocument();
   });
 
-  it('空会话说明可以询问代码库相关问题', () => {
+  it('空会话不展示代码库询问说明', () => {
     renderWithProviders(
       <AgentPage chat={createChat()} workspace={defaultWorkspace} unavailable={false} />,
     );
-    expect(screen.getByText(/可以询问当前工作区代码库的相关问题/)).toBeInTheDocument();
+    expect(screen.queryByText(/可以询问当前工作区代码库的相关问题/)).not.toBeInTheDocument();
   });
 
   it('聊天页不再展示工作区栏', () => {

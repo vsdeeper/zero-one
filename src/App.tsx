@@ -45,13 +45,14 @@ function AppShell() {
   return (
     <AppLayout
       items={MENU_ITEMS}
-      activeKey={activeKey === 'chat' ? 'overview' : activeKey}
-      onSelect={setActiveKey}
+      activeKey={activeKey}
       title={activeKey === 'chat' ? (workspaces.selected?.name ?? '工作区') : undefined}
       siderExtra={
         <WorkspaceList
           workspaces={workspaces.workspaces}
           selectedId={activeKey === 'chat' ? workspaces.selectedId : undefined}
+          overviewActive={activeKey === 'overview'}
+          onSelectOverview={() => setActiveKey('overview')}
           onSelect={openWorkspace}
           onAdd={() => {
             void workspaces.add();
@@ -59,8 +60,11 @@ function AppShell() {
           onRelocate={(id) => {
             void workspaces.relocate(id);
           }}
+          onArchive={(id) => {
+            void workspaces.archive(id);
+          }}
           onRemove={(id) => {
-            void workspaces.remove(id);
+            workspaces.remove(id);
           }}
         />
       }

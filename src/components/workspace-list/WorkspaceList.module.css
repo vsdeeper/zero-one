@@ -2,9 +2,30 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 0 var(--app-padding-xs) var(--app-padding-xs);
 }
 
-.header {
-  padding: var(--app-padding-xs) var(--app-padding-sm);
+.groupTitle {
+  width: 100%;
+}
+
+.add {
+  margin-inline-end: calc(-1 * var(--app-padding-xs));
+}
+
+/* 分组标题默认不拉满，加号才能靠到行尾 */
+.list :global(.ant-conversations-group-label) {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Conversations 没有空分组，隐藏锚点只为留下工作区标题 */
+.list :global(.ant-conversations-item).groupAnchor {
+  display: none;
+}
+
+/* 菜单外包层没有 class，吃到正文行高后 ellipsis 会偏上 */
+.list :global(.ant-conversations-item > div:last-child) {
+  display: flex;
+  align-items: center;
+  line-height: 1;
 }

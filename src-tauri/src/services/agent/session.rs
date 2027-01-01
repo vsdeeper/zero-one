@@ -878,6 +878,29 @@ impl AgentHub {
         Ok(())
     }
 
+    /// 归档工作区：停下会话并隐藏登记，对话、计划与路径映射都保留。
+    pub async fn archive_workspace(
+        &self,
+        workspaces: &WorkspaceService,
+        workspace_id: &str,
+    ) -> AppResult<()> {
+        self.stop_workspace_session(workspace_id).await;
+        let _persist = self.persist_lock.lock().await;
+        workspaces.archive(workspace_id).await?;
+        if let Some(db) = self.db() {
+            let pool = db.get_pool_or_connect().await?;
+            let current = crate::db::current_workspace::get_current_workspace(&pool).await?;
+            if current.as_deref() == Some(workspace_id) {
+                crate::db::current_workspace::set_current_workspace(
+                    &pool,
+                    crate::services::workspace::DEFAULT_WORKSPACE_ID,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn stop_workspace_session(&self, workspace_id: &str) {
         loop {
             let mut joins = Vec::new();
@@ -1789,7 +1812,7 @@ impl AgentHub {
                 events.plan_updated(plan);
             }
             if let Err(failure) = &result {
-                events.error(failure.error.to_string());
+                events.error(failure.error.user_message());
             }
             let mut finished = false;
             if let Some(agent) = main_slot_mut(&mut sessions, session_id) {
@@ -6925,6 +6948,39 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn archive_workspace_keeps_session_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = open_test_workspaces(dir.path());
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let added = workspaces.add(&project.to_string_lossy()).await.unwrap();
+        let hub = Arc::new(AgentHub::new().with_db(workspaces.db().clone()).with_paths(
+            crate::services::agent::paths::AgentPaths {
+                plans_dir: Some(dir.path().join("plans")),
+                ..crate::services::agent::paths::AgentPaths::isolated()
+            },
+        ));
+        let session = hub.get_session(&added.id).await.unwrap();
+        hub.archive_workspace(&workspaces, &added.id).await.unwrap();
+        assert!(workspaces
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .all(|workspace| workspace.id != added.id));
+        assert!(
+            super::session_db::load_session_row(workspaces.db(), &session.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let restored = workspaces.add(&project.to_string_lossy()).await.unwrap();
+        assert_eq!(restored.id, added.id);
+        let again = hub.get_session(&added.id).await.unwrap();
+        assert_eq!(again.id, session.id);
     }
 
     #[tokio::test]

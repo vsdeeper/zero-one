@@ -1,4 +1,5 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWrapper } from '@tests/render';
 import type { WorkspaceDto } from '@/lib/api';
@@ -21,9 +22,19 @@ import { useWorkspaces } from './use-workspaces';
 
 const defaultWorkspace: WorkspaceDto = {
   id: 'default',
-  name: '默认工作区',
+  name: '聊天',
   rootPath: 'C:\\app\\workspaces\\default',
   kind: 'default',
+  available: true,
+  createdAt: 1767225600000,
+  lastOpenedAt: 1767225600000,
+};
+
+const userWorkspace: WorkspaceDto = {
+  id: 'project',
+  name: 'project',
+  rootPath: 'D:\\work\\project',
+  kind: 'user',
   available: true,
   createdAt: 1767225600000,
   lastOpenedAt: 1767225600000,
@@ -54,5 +65,35 @@ describe('useWorkspaces', () => {
     });
     expect(result.current.selectedId).toBe('default');
     expect(onSelect).toHaveBeenCalledWith('default');
+  });
+
+  it('删除确认取消后不调用删除', async () => {
+    const user = userEvent.setup();
+    listWorkspaces.mockResolvedValue([defaultWorkspace, userWorkspace]);
+    const { result } = renderHook(() => useWorkspaces(vi.fn()), { wrapper: createWrapper() });
+    await waitFor(() => expect(result.current.workspaces).toHaveLength(2));
+
+    act(() => {
+      result.current.remove('project');
+    });
+    expect(await screen.findByRole('dialog')).toHaveTextContent('删除工作区');
+    expect(screen.getByRole('dialog')).toHaveTextContent(
+      '删除后会删除工作区登记、对话与本机计划文件，不会删除项目文件夹。确定删除 project？',
+    );
+    await user.click(screen.getByRole('button', { name: /取\s*消/ }));
+    expect(removeWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('删除确认后才调用删除', async () => {
+    const user = userEvent.setup();
+    listWorkspaces.mockResolvedValue([defaultWorkspace, userWorkspace]);
+    const { result } = renderHook(() => useWorkspaces(vi.fn()), { wrapper: createWrapper() });
+    await waitFor(() => expect(result.current.workspaces).toHaveLength(2));
+
+    act(() => {
+      result.current.remove('project');
+    });
+    await user.click(await screen.findByRole('button', { name: /删\s*除/ }));
+    await waitFor(() => expect(removeWorkspace).toHaveBeenCalledWith('project'));
   });
 });

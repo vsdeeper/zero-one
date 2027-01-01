@@ -33,7 +33,6 @@ export default function AgentPage({ chat, workspace, unavailable }: AgentPagePro
     <Flex vertical className={styles.page}>
       <MessageArea
         messages={chat.messages}
-        onSend={chat.send}
         onApprove={chat.sessionReady ? chat.approve : async () => undefined}
         hasMore={chat.hasMoreHistory}
         onLoadMore={chat.loadMoreHistory}

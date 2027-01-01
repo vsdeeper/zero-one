@@ -1,6 +1,5 @@
-import { screen } from '@testing-library/react';
+import { screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { renderWithProviders } from '@tests/render';
 
@@ -17,24 +16,19 @@ vi.mock('@/components/theme', () => ({
 
 import AppLayout from './AppLayout';
 import { DEFAULT_MENU_KEY, MENU_ITEMS } from './constants';
-import type { MenuKey } from './types';
 
 function renderLayout() {
-  function Harness() {
-    const [activeKey, setActiveKey] = useState<MenuKey>(DEFAULT_MENU_KEY);
-    return (
-      <AppLayout items={MENU_ITEMS} activeKey={activeKey} onSelect={setActiveKey}>
-        {activeKey === 'overview' ? <div>工作台内容</div> : <div>对话内容</div>}
-      </AppLayout>
-    );
-  }
-  return renderWithProviders(<Harness />);
+  return renderWithProviders(
+    <AppLayout items={MENU_ITEMS} activeKey={DEFAULT_MENU_KEY} siderExtra={<div>工作台</div>}>
+      <div>工作台内容</div>
+    </AppLayout>,
+  );
 }
 
 describe('AppLayout', () => {
-  it('渲染菜单、当前页标题与设置入口', () => {
+  it('渲染侧栏导航、当前页标题与设置入口', () => {
     renderLayout();
-    expect(screen.getByRole('menu')).toHaveTextContent('工作台');
+    expect(within(screen.getByRole('complementary')).getByText('工作台')).toBeInTheDocument();
     expect(screen.getByRole('banner')).toHaveTextContent('工作台');
     expect(screen.getByText('设置')).toBeInTheDocument();
   });
