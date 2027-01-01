@@ -51,7 +51,7 @@ describe('PlanCards', () => {
     renderCard();
     const actions = screen.getByRole('button', { name: '查看' }).parentElement;
     expect(actions).toHaveClass('ant-flex');
-    expect(actions).toHaveClass('ant-flex-justify-flex-end');
+    expect(actions?.parentElement).toHaveClass('ant-flex-justify-space-between');
   });
 
   it('不展示计划状态标签', () => {
@@ -100,9 +100,12 @@ describe('PlanCards', () => {
     expect(screen.getByRole('button', { name: '执行' })).toBeDisabled();
   });
 
-  it('有待办时展示进度', () => {
+  it('有待办时在操作行左侧展示进度', () => {
     renderCard({ plan: { ...pendingPlan, progress: { done: 3, total: 5 } } });
-    expect(screen.getByText('进度 3 / 5')).toBeInTheDocument();
+    const progress = screen.getByText('进度 3 / 5');
+    const actions = screen.getByRole('button', { name: '查看' }).parentElement;
+    expect(progress.parentElement?.parentElement).toBe(actions?.parentElement);
+    expect(progress.parentElement?.parentElement).toHaveClass('ant-flex-justify-space-between');
   });
 
   it('没有进度信息时不展示进度', () => {

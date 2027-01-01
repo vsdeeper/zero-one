@@ -2629,6 +2629,7 @@ describe('useAgentChat', () => {
               endsQuestion: false,
               waitingApproval: false,
               steerId: null,
+              createdAt: 0,
             },
           ],
           hasMore: true,
@@ -2650,6 +2651,7 @@ describe('useAgentChat', () => {
             endsQuestion: false,
             waitingApproval: false,
             steerId: null,
+            createdAt: 0,
           },
         ],
         hasMore: false,
@@ -2724,6 +2726,7 @@ describe('useAgentChat', () => {
               endsQuestion: false,
               waitingApproval: false,
               steerId: null,
+              createdAt: 0,
             },
           ],
           hasMore: true,
@@ -2763,6 +2766,7 @@ describe('useAgentChat', () => {
             endsQuestion: false,
             waitingApproval: false,
             steerId: null,
+            createdAt: 0,
           },
         ],
         hasMore: false,
@@ -2804,6 +2808,7 @@ describe('useAgentChat', () => {
           endsQuestion: false,
           waitingApproval: false,
           steerId: null,
+          createdAt: 0,
         },
       ],
       hasMore: false,
@@ -2862,6 +2867,7 @@ describe('useAgentChat', () => {
           endsQuestion: false,
           waitingApproval: false,
           steerId: null,
+          createdAt: 0,
         },
         {
           seq: 2,
@@ -2877,6 +2883,7 @@ describe('useAgentChat', () => {
           endsQuestion: false,
           waitingApproval: false,
           steerId: null,
+          createdAt: 0,
         },
       ],
       hasMore: false,
@@ -2948,6 +2955,7 @@ describe('useAgentChat', () => {
           endsQuestion: false,
           waitingApproval: false,
           steerId: null,
+          createdAt: 0,
         },
         {
           seq: 2,
@@ -2963,6 +2971,7 @@ describe('useAgentChat', () => {
           endsQuestion: false,
           waitingApproval: true,
           steerId: null,
+          createdAt: 0,
         },
       ],
       hasMore: false,
@@ -3022,6 +3031,7 @@ describe('useAgentChat', () => {
           endsQuestion: false,
           waitingApproval: false,
           steerId: null,
+          createdAt: 0,
         },
         {
           seq: 2,
@@ -3037,6 +3047,7 @@ describe('useAgentChat', () => {
           endsQuestion: false,
           waitingApproval: false,
           steerId: null,
+          createdAt: 0,
         },
       ],
       hasMore: false,
@@ -3044,6 +3055,147 @@ describe('useAgentChat', () => {
     const { result } = await renderChat();
     expect(result.current.pendingQuestion?.callId).toBe('q1');
     expect(result.current.pendingQuestion?.questions[0]?.question).toBe('选哪个');
+    const assistant = result.current.messages.find((item) => item.role === 'assistant');
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.streaming).toBe(true);
+      expect(assistant.endedAt).toBeNull();
+      expect(assistant.parts[0]).toMatchObject({ kind: 'tool', toolStatus: 'loading' });
+    }
+    act(() => {
+      emitTest?.({
+        kind: 'toolFinished',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+        callId: 'q1',
+        output: '问题 1：选哪个',
+        isError: false,
+        meta: { kind: 'question', answered: true, endedByMessage: false },
+      });
+      emitTest?.({
+        kind: 'reasoningDelta',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+        text: '接着做',
+      });
+    });
+    const resumed = result.current.messages.find((item) => item.role === 'assistant');
+    expect(resumed?.role).toBe('assistant');
+    if (resumed?.role === 'assistant') {
+      expect(resumed.parts[0]).toMatchObject({ kind: 'tool', toolStatus: 'success' });
+      expect(resumed.streaming).toBe(true);
+      expect(resumed.endedAt).toBeNull();
+    }
+    act(() => {
+      emitTest?.({
+        kind: 'turnFinished',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+        cancelled: false,
+      });
+    });
+    const finished = result.current.messages.find((item) => item.role === 'assistant');
+    expect(finished?.role).toBe('assistant');
+    if (finished?.role === 'assistant') {
+      expect(finished.streaming).toBe(false);
+      expect(finished.parts[0]).toMatchObject({ kind: 'tool', toolStatus: 'success' });
+    }
+  });
+
+  it('重开后本轮结束时收掉仍在闪动的未完成提问', async () => {
+    openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
+      id: 's1',
+      workspaceId: workspaceId || 'chat',
+      providerId: 'deepseek',
+      model: 'deepseek-flash',
+      mode: 'ask',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: 1,
+      lastTurn: 1,
+      pendingApproval: null,
+      pendingQuestion: {
+        callId: 'q1',
+        turnId: 1,
+        questions: [
+          {
+            question: '选哪个',
+            options: [
+              { label: '甲', recommended: true },
+              { label: '乙', recommended: false },
+            ],
+            multiSelect: false,
+          },
+        ],
+      },
+    }));
+    listAgentItems.mockResolvedValue({
+      items: [
+        {
+          seq: 1,
+          turnId: 1,
+          kind: 'user',
+          text: '问问',
+          callId: null,
+          name: null,
+          arguments: null,
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+          createdAt: 0,
+        },
+        {
+          seq: 2,
+          turnId: 1,
+          kind: 'toolCall',
+          text: null,
+          callId: 'q1',
+          name: 'ask_question',
+          arguments: '{}',
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+          createdAt: 0,
+        },
+      ],
+      hasMore: false,
+    });
+    const { result } = await renderChat();
+    act(() => {
+      emitTest?.({
+        kind: 'turnFinished',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        turnId: 1,
+        cancelled: false,
+      });
+    });
+    const assistant = result.current.messages.find((item) => item.role === 'assistant');
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.streaming).toBe(false);
+      expect(assistant.parts[0]).toMatchObject({
+        kind: 'tool',
+        toolStatus: 'error',
+        output: '本轮已中断',
+      });
+      expect(assistant.interrupted).toBe(true);
+    }
+    expect(result.current.pendingQuestion).toBeUndefined();
   });
 
   it('用量事件直接更新用量条，不再立刻回读数据库', async () => {

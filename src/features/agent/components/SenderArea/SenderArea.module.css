@@ -21,9 +21,16 @@
 .senderArea .modeTag {
   display: inline-flex;
   align-items: center;
-  font-weight: var(--app-font-weight-strong);
   gap: var(--app-margin-xxs);
   height: var(--app-control-height);
   border-radius: calc(var(--app-control-height) / 2);
   padding: 0 var(--app-padding-sm) !important;
+}
+
+.senderArea .modeTag :global(.ant-tag-close-icon) {
+  color: inherit;
+}
+
+.senderArea .modeTag :global(.ant-tag-close-icon:hover) {
+  opacity: 0.85;
 }

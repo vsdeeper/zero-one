@@ -12,10 +12,11 @@ import {
   formatShellDescription,
   formatToolContent,
   hasToolDetail,
+  isQuestionWaiting,
   isToolTiming,
 } from './utils';
 
-/** 工具调用卡片：耗时跟在工具名后弱化显示，审批与结果放在展开内容里；等待审批或提问时保持展开 */
+/** 工具调用卡片：耗时跟在工具名后弱化显示，审批与结果放在展开内容里；等待审批时保持展开 */
 function ToolCallCard({ part, onApprove, onManualExpand }: ToolCallCardProps) {
   const status = part.toolStatus ?? 'loading';
   const running = status === 'loading';
@@ -35,9 +36,8 @@ function ToolCallCard({ part, onApprove, onManualExpand }: ToolCallCardProps) {
   const [userExpanded, setUserExpanded] = useState(false);
   const [collapsedAfterDecision, setCollapsedAfterDecision] = useState(false);
   const pending = part.approvalStatus === 'pending';
-  const questionWaiting = isQuestion && running;
-  const forceOpen =
-    pending || questionWaiting || (isShell && part.approvalStatus === 'allowed' && running);
+  const questionWaiting = isQuestionWaiting(part);
+  const forceOpen = pending || (isShell && part.approvalStatus === 'allowed' && running);
   // 允许后执行失败时保留展开便于查看输出；成功、拒绝或取消后由 holdAfterFinish 再停留一会儿再收起
   const failedAfterAllow = part.approvalStatus === 'allowed' && failed;
   const autoCollapse =
@@ -45,7 +45,7 @@ function ToolCallCard({ part, onApprove, onManualExpand }: ToolCallCardProps) {
     (isQuestion && !running);
   const holdAfterFinish = useAutoCollapseHold(autoCollapse);
   const stayOpen =
-    (Boolean(part.approval) || isQuestion) &&
+    (Boolean(part.approval) || (isQuestion && !questionWaiting)) &&
     !collapsedAfterDecision &&
     (!autoCollapse || holdAfterFinish);
   const expanded = forceOpen || stayOpen || userExpanded;

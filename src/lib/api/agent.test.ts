@@ -28,6 +28,7 @@ import {
   addWorkspace,
   archiveWorkspace,
   listWorkspaces,
+  getWorkspaceGitBranch,
   relocateWorkspace,
   removeWorkspace,
 } from './workspace';
@@ -230,5 +231,9 @@ describe('workspace api', () => {
       id: 'w1',
       rootPath: 'D:\\work\\moved',
     });
+
+    invokeMock.mockResolvedValue('main');
+    await expect(getWorkspaceGitBranch('w1')).resolves.toBe('main');
+    expect(invokeMock).toHaveBeenCalledWith('workspace_git_branch', { id: 'w1' });
   });
 });

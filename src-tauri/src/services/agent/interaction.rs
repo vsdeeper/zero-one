@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use tokio::sync::oneshot;
 
 use crate::dto::agent::{ApprovalDecision, ApprovalDto, QuestionAnswerDto, QuestionDto};
+use crate::services::agent::tool_journal::{ToolJournal, ToolJournalEntry};
 
 #[derive(Debug)]
 pub enum QuestionOutcome {
@@ -34,6 +35,7 @@ struct Inner {
 #[derive(Default)]
 pub struct InteractionBroker {
     inner: Mutex<Inner>,
+    journal: ToolJournal,
 }
 
 impl std::fmt::Debug for InteractionBroker {
@@ -45,6 +47,14 @@ impl std::fmt::Debug for InteractionBroker {
 impl InteractionBroker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn journal(&self) -> &ToolJournal {
+        &self.journal
+    }
+
+    pub fn tool_record(&self, call_id: &str) -> Option<ToolJournalEntry> {
+        self.journal.snapshot(call_id)
     }
 
     /// 登记一次审批并返回等待端。调用方负责随后发出 ApprovalRequired 事件。

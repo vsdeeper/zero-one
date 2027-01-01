@@ -25,6 +25,7 @@ use super::persist::{self, StoredItem};
 use super::plan;
 use super::request_log::ModelRequestLog;
 pub use super::steer::{SteerEntry, SteerQueue, SteerSource};
+use super::tool_journal::ToolJournalEntry;
 use super::tools::{PlanContext, PlanTurnState, ReadState, ToolContext, ToolOutput, ToolSet};
 use crate::dto::agent::{AgentUsageDto, OccupancyDto, PlanStatus, RunMode, ToolResultMetaDto};
 use crate::error::AppError;
@@ -310,6 +311,7 @@ pub async fn run(
         let mut tool_calls = Vec::new();
         let mut stop_reason = StopReason::Stop;
         let mut interrupted = false;
+        let mut times = StreamTimes::default();
 
         let mut request_log = ModelRequestLog::start(&events, turn, &config.model);
         let stream_fut = adapter.stream(request, generation.clone());
@@ -407,10 +409,12 @@ pub async fn run(
                 }
                 match event {
                     Ok(StreamEvent::TextDelta(text)) => {
+                        times.note_text();
                         assistant_text.push_str(&text);
                         events.text_delta(text);
                     }
                     Ok(StreamEvent::ReasoningDelta(text)) => {
+                        times.note_reasoning();
                         reasoning_text.push_str(&text);
                         events.reasoning_delta(text);
                     }
@@ -471,6 +475,9 @@ pub async fn run(
                         request_log.failed(&error);
                         runtime.set_generating(false);
                         runtime.set_steer_interruptible(false);
+                        times.close();
+                        let stamped_reasoning = !reasoning_text.is_empty();
+                        let stamped_text = !assistant_text.is_empty();
                         append_assistant_turn(
                             &mut items,
                             &mut flags,
@@ -479,6 +486,13 @@ pub async fn run(
                             reasoning_text,
                             assistant_text,
                             tool_calls.clone(),
+                        );
+                        stamp_stream_times(
+                            &items,
+                            &mut flags,
+                            times,
+                            stamped_reasoning,
+                            stamped_text,
                         );
                         pair_tool_results(
                             &mut items,
@@ -507,6 +521,9 @@ pub async fn run(
             stop_reason = StopReason::Cancelled;
         }
 
+        times.close();
+        let stamped_reasoning = !reasoning_text.is_empty();
+        let stamped_text = !assistant_text.is_empty();
         append_assistant_turn(
             &mut items,
             &mut flags,
@@ -516,6 +533,7 @@ pub async fn run(
             assistant_text,
             tool_calls.clone(),
         );
+        stamp_stream_times(&items, &mut flags, times, stamped_reasoning, stamped_text);
         publish_history(&runtime, &items, &flags, &turns).await;
 
         if cancel.is_cancelled() || (stop_reason == StopReason::Cancelled && !interrupted) {
@@ -790,6 +808,19 @@ pub async fn run(
                     output.hidden,
                     None,
                 );
+                if let Some(stored) = flags.last_mut() {
+                    stored.question_answers = output.question_answers;
+                    stored.question_ended_by_message = matches!(
+                        output.meta,
+                        Some(ToolResultMetaDto::Question {
+                            ended_by_message: true,
+                            ..
+                        })
+                    );
+                }
+                if let Some(record) = tool_context.interaction.tool_record(id) {
+                    apply_tool_record(&items, &mut flags, id, &record);
+                }
             }
         }
         publish_history(&runtime, &items, &flags, &turns).await;
@@ -984,6 +1015,7 @@ async fn execute_batch(
     }
 
     let start = |id: &String, name: &String, arguments: &String| {
+        ctx.interaction.journal().mark_started(id);
         events.tool_started(
             id.clone(),
             name.clone(),
@@ -1010,6 +1042,7 @@ async fn execute_batch(
             let value = match parse_tool_arguments(arguments) {
                 Ok(value) => value,
                 Err(output) => {
+                    call_ctx.interaction.journal().mark_ended(id);
                     events.tool_finished(
                         (*id).clone(),
                         output.output.clone(),
@@ -1031,6 +1064,7 @@ async fn execute_batch(
                     ));
                 }
                 Err(output) => {
+                    call_ctx.interaction.journal().mark_ended(id);
                     if !output.hidden {
                         events.tool_finished(
                             (*id).clone(),
@@ -1052,6 +1086,7 @@ async fn execute_batch(
             indices.push(index);
             tasks.push(async move {
                 let output = tools.execute(&call_ctx, &name, &arguments).await;
+                call_ctx.interaction.journal().mark_ended(&id);
                 if !output.hidden {
                     events.tool_finished(
                         id,
@@ -1083,6 +1118,7 @@ async fn execute_batch(
             start(id, name, arguments);
             let call_ctx = ctx.for_call(id);
             let output = tool_set.execute(&call_ctx, name, arguments).await;
+            call_ctx.interaction.journal().mark_ended(id);
             let timed_out = matches!(
                 output.meta,
                 Some(ToolResultMetaDto::Shell {
@@ -1134,6 +1170,30 @@ async fn publish_history(
 ) {
     if let Some(on_items) = &runtime.on_items {
         on_items(items.to_vec(), flags.to_vec(), turns.to_vec()).await;
+    }
+}
+
+/// 把工具展示记录写到对应的调用和结果条目上
+fn apply_tool_record(
+    items: &[Item],
+    flags: &mut [StoredItem],
+    call_id: &str,
+    record: &ToolJournalEntry,
+) {
+    for (item, stored) in items.iter().zip(flags.iter_mut()) {
+        let matched = match item {
+            Item::ToolCall { id, .. } => id == call_id,
+            Item::ToolResult { call_id: id, .. } => id == call_id,
+            _ => false,
+        };
+        if !matched {
+            continue;
+        }
+        stored.questions = record.questions.clone();
+        stored.approval = record.approval.clone();
+        stored.approval_status = record.approval_status;
+        stored.started_at = record.started_at;
+        stored.ended_at = record.ended_at;
     }
 }
 
@@ -1284,6 +1344,75 @@ fn append_assistant_turn(
     }
     for call in tool_calls {
         push_item(items, flags, turns, call, persist_turn, false, None);
+    }
+}
+
+/// 把本次流式思考和正文的起止时间写回刚落下的条目
+fn stamp_stream_times(
+    items: &[Item],
+    flags: &mut [StoredItem],
+    times: StreamTimes,
+    stamped_reasoning: bool,
+    stamped_text: bool,
+) {
+    if stamped_reasoning {
+        if let Some(index) = items
+            .iter()
+            .rposition(|item| matches!(item, Item::Reasoning { .. }))
+        {
+            if let Some(stored) = flags.get_mut(index) {
+                stored.started_at = times.reasoning_started_at;
+                stored.ended_at = times.reasoning_ended_at;
+            }
+        }
+    }
+    if stamped_text {
+        if let Some(index) = items
+            .iter()
+            .rposition(|item| matches!(item, Item::AssistantText { .. }))
+        {
+            if let Some(stored) = flags.get_mut(index) {
+                stored.started_at = times.text_started_at;
+                stored.ended_at = times.text_ended_at;
+            }
+        }
+    }
+}
+
+/// 一次模型流里思考和正文的起止时刻
+#[derive(Debug, Clone, Copy, Default)]
+struct StreamTimes {
+    reasoning_started_at: Option<i64>,
+    reasoning_ended_at: Option<i64>,
+    text_started_at: Option<i64>,
+    text_ended_at: Option<i64>,
+}
+
+impl StreamTimes {
+    fn note_reasoning(&mut self) {
+        if self.reasoning_started_at.is_none() {
+            self.reasoning_started_at = Some(persist::now_millis());
+        }
+    }
+
+    fn note_text(&mut self) {
+        let now = persist::now_millis();
+        if self.reasoning_started_at.is_some() && self.reasoning_ended_at.is_none() {
+            self.reasoning_ended_at = Some(now);
+        }
+        if self.text_started_at.is_none() {
+            self.text_started_at = Some(now);
+        }
+    }
+
+    fn close(&mut self) {
+        let now = persist::now_millis();
+        if self.reasoning_started_at.is_some() && self.reasoning_ended_at.is_none() {
+            self.reasoning_ended_at = Some(now);
+        }
+        if self.text_started_at.is_some() && self.text_ended_at.is_none() {
+            self.text_ended_at = Some(now);
+        }
     }
 }
 
@@ -1485,6 +1614,10 @@ fn push_steer(
             false,
             Some(entry.id),
         );
+        if let Some(stored) = flags.last_mut() {
+            stored.ends_question = entry.ends_question;
+            stored.waiting_approval = entry.waiting_approval;
+        }
     }
     events.steer_injected(ids);
 }
@@ -1650,11 +1783,10 @@ mod tests {
         });
         let steer = {
             let queue = super::super::steer::new_queue();
-            queue.try_lock().unwrap().push(SteerEntry {
-                id: "st1".into(),
-                text: "改方向".into(),
-                source: SteerSource::User,
-            });
+            queue
+                .try_lock()
+                .unwrap()
+                .push(SteerEntry::user("st1", "改方向"));
             queue
         };
         let mut config =
@@ -2132,11 +2264,7 @@ mod tests {
         adapter.started.notified().await;
         {
             let mut queue = steer.lock().await;
-            queue.push(SteerEntry {
-                id: "st1".into(),
-                text: "改方向".into(),
-                source: SteerSource::User,
-            });
+            queue.push(SteerEntry::user("st1", "改方向"));
         }
         runtime.generation_interrupt.notify_one();
         let outcome = handle.await.unwrap().unwrap();
@@ -2228,11 +2356,7 @@ mod tests {
         adapter.started.notified().await;
         {
             let mut queue = steer.lock().await;
-            queue.push(SteerEntry {
-                id: "st1".into(),
-                text: "先别读".into(),
-                source: SteerSource::User,
-            });
+            queue.push(SteerEntry::user("st1", "先别读"));
         }
         runtime.generation_interrupt.notify_one();
         let outcome = handle.await.unwrap().unwrap();
@@ -2339,11 +2463,7 @@ mod tests {
         started.notified().await;
         {
             let mut queue = steer.lock().await;
-            queue.push(SteerEntry {
-                id: "st1".into(),
-                text: "补充".into(),
-                source: SteerSource::User,
-            });
+            queue.push(SteerEntry::user("st1", "补充"));
         }
         let outcome = handle.await.unwrap().unwrap();
         assert!(outcome.items.iter().any(|item| matches!(
@@ -2387,11 +2507,7 @@ mod tests {
         adapter.started.notified().await;
         {
             let mut queue = steer.lock().await;
-            queue.push(SteerEntry {
-                id: "st1".into(),
-                text: "不要带入".into(),
-                source: SteerSource::User,
-            });
+            queue.push(SteerEntry::user("st1", "不要带入"));
         }
         cancel.cancel();
         let outcome = handle.await.unwrap().unwrap();
@@ -2450,11 +2566,7 @@ mod tests {
         started.notified().await;
         {
             let mut queue = steer.lock().await;
-            queue.push(SteerEntry {
-                id: "st1".into(),
-                text: "不要带入".into(),
-                source: SteerSource::User,
-            });
+            queue.push(SteerEntry::user("st1", "不要带入"));
         }
         cancel.cancel();
         let outcome = handle.await.unwrap().unwrap();
@@ -2525,11 +2637,7 @@ mod tests {
         release.notify_one();
         tokio::task::yield_now().await;
         cancel.cancel();
-        held.push(SteerEntry {
-            id: "st1".into(),
-            text: "不要带入".into(),
-            source: SteerSource::User,
-        });
+        held.push(SteerEntry::user("st1", "不要带入"));
         drop(held);
         let outcome = handle.await.unwrap().unwrap();
         assert!(outcome.cancelled);
@@ -2630,11 +2738,7 @@ mod tests {
         started.notified().await;
         {
             let mut queue = steer.lock().await;
-            queue.push(SteerEntry {
-                id: "st-last".into(),
-                text: "不要截断".into(),
-                source: SteerSource::User,
-            });
+            queue.push(SteerEntry::user("st-last", "不要截断"));
         }
         runtime.generation_interrupt.notify_one();
         release.notify_one();
@@ -2728,11 +2832,7 @@ mod tests {
         release.notify_one();
         // 流已返回后循环会卡在队列检查上；此时入队的插话仍算工具尚未开始
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        held.push(SteerEntry {
-            id: "st-gap".into(),
-            text: "先别读".into(),
-            source: SteerSource::User,
-        });
+        held.push(SteerEntry::user("st-gap", "先别读"));
         drop(held);
         let outcome = handle.await.unwrap().unwrap();
 
@@ -2850,11 +2950,7 @@ mod tests {
         adapter.started.notified().await;
         {
             let mut queue = steer.lock().await;
-            queue.push(SteerEntry {
-                id: "st1".into(),
-                text: "改方向".into(),
-                source: SteerSource::User,
-            });
+            queue.push(SteerEntry::user("st1", "改方向"));
         }
         runtime.generation_interrupt.notify_one();
         adapter.armed.store(true, Ordering::SeqCst);
@@ -2907,11 +3003,7 @@ mod tests {
 
         // 卡住 open/drain 之前入队，保证第一条请求已经带上插话
         let mut held = held;
-        held.push(SteerEntry {
-            id: "st1".into(),
-            text: "改方向".into(),
-            source: SteerSource::User,
-        });
+        held.push(SteerEntry::user("st1", "改方向"));
         drop(held);
         started.notified().await;
         runtime.generation_interrupt.notify_one();
@@ -2961,20 +3053,12 @@ mod tests {
         });
 
         let mut held = held;
-        held.push(SteerEntry {
-            id: "st1".into(),
-            text: "先补充".into(),
-            source: SteerSource::User,
-        });
+        held.push(SteerEntry::user("st1", "先补充"));
         drop(held);
         started.notified().await;
         {
             let mut queue = steer.lock().await;
-            queue.push(SteerEntry {
-                id: "st2".into(),
-                text: "再纠正".into(),
-                source: SteerSource::User,
-            });
+            queue.push(SteerEntry::user("st2", "再纠正"));
         }
         runtime.generation_interrupt.notify_one();
         release.notify_one();
@@ -3076,6 +3160,19 @@ mod tests {
                 "finished:c1".to_string()
             ]
         );
+        let call = outcome
+            .flags
+            .iter()
+            .find(|flag| matches!(&flag.item, Item::ToolCall { id, .. } if id == "c1"))
+            .expect("应留下区外读取调用");
+        assert_eq!(
+            call.approval_status,
+            Some(crate::dto::agent::ApprovalStatusDto::Allowed)
+        );
+        assert!(call.approval.is_some());
+        let started = call.started_at.expect("批准后应记下执行开始");
+        let ended = call.ended_at.expect("完成后应记下执行结束");
+        assert!(ended >= started);
     }
 
     #[tokio::test]
@@ -3271,16 +3368,8 @@ mod tests {
         .expect("应进入审批等待");
         {
             let mut queue = steer.lock().await;
-            queue.push(SteerEntry {
-                id: "st1".into(),
-                text: "先停一下，等我决定".into(),
-                source: SteerSource::User,
-            });
-            queue.push(SteerEntry {
-                id: "st2".into(),
-                text: "先停一下，等我决定".into(),
-                source: SteerSource::User,
-            });
+            queue.push(SteerEntry::user("st1", "先停一下，等我决定"));
+            queue.push(SteerEntry::user("st2", "先停一下，等我决定"));
         }
         broker
             .respond_approval(&call_id, ApprovalDecision::Allow)
@@ -3299,5 +3388,86 @@ mod tests {
             vec!["看一下路径", "先停一下，等我决定", "先停一下，等我决定"]
         );
         assert!(has_assistant_text(&outcome.items, "已停下，等你决定。"));
+    }
+
+    #[tokio::test]
+    async fn ask_question_persists_parsed_questions_for_history() {
+        use crate::dto::agent::{AgentEventDto, QuestionAnswerDto};
+        let workspace = tempfile::tempdir().unwrap();
+        let adapter = Arc::new(ScriptedAdapter {
+            rounds: StdMutex::new(vec![
+                vec![StreamEvent::ToolCall {
+                    id: "q1".into(),
+                    name: "ask_question".into(),
+                    arguments: serde_json::json!({
+                        "questions": [{
+                            "question": "选哪个",
+                            "options": [
+                                { "label": "甲", "recommended": false },
+                                { "label": "乙", "recommended": true }
+                            ]
+                        }]
+                    })
+                    .to_string(),
+                }],
+                vec![
+                    StreamEvent::TextDelta("已记下".into()),
+                    StreamEvent::Done {
+                        stop_reason: StopReason::Stop,
+                    },
+                ],
+            ]),
+            seen_users: StdMutex::new(Vec::new()),
+        });
+        let broker = Arc::new(InteractionBroker::new());
+        let broker_emit = broker.clone();
+        let events = EventSink::main(
+            "s1",
+            Arc::new(move |event| {
+                if let AgentEventDto::QuestionRequired { call_id, .. } = event {
+                    broker_emit
+                        .respond_answer(
+                            &call_id,
+                            vec![QuestionAnswerDto {
+                                question_index: 0,
+                                selected: vec![0],
+                                other: None,
+                                skipped: false,
+                            }],
+                        )
+                        .unwrap();
+                }
+            }),
+        );
+        let mut config =
+            AgentConfig::main_agent("deepseek", "deepseek-flash", false, None, RunMode::Execute);
+        config.max_turns = 4;
+        let runtime = RunContext::new(workspace.path().to_path_buf())
+            .with_workspace("w".into())
+            .with_paths(Arc::new(AgentPaths::isolated()))
+            .with_outside(Arc::new(OutsideAccess::new()))
+            .with_interaction(broker);
+        let outcome = run(
+            config,
+            vec![Item::User {
+                text: "问问".into(),
+            }],
+            adapter,
+            CancellationToken::new(),
+            events,
+            super::super::steer::new_queue(),
+            runtime,
+        )
+        .await
+        .unwrap();
+        let call = outcome
+            .flags
+            .iter()
+            .find(|flag| matches!(&flag.item, Item::ToolCall { id, .. } if id == "q1"))
+            .expect("应留下提问调用");
+        let questions = call.questions.as_ref().expect("应落下解析后的题目");
+        assert_eq!(questions[0].options[0].label, "乙");
+        assert!(questions[0].options[0].recommended);
+        assert_eq!(questions[0].options[1].label, "甲");
     }
 }

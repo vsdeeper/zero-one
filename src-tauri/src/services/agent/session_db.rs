@@ -1,10 +1,9 @@
 //! 会话与库同步：加载、追加条目、写计划与用量。
 
-use chrono::Utc;
-
 use super::config::MAIN_AGENT_ID;
 use super::persist::{
-    encode_payload, item_kind, live_from_row, page_turns, LiveItem, StoredItem, HISTORY_PAGE_TURNS,
+    decode_payload, encode_payload, item_kind, live_from_row, now_millis, page_turns, LiveItem,
+    StoredItem, HISTORY_PAGE_TURNS,
 };
 use super::plan::PlanRecord;
 use crate::db::items::{list_items, replace_agent_items, ItemRow};
@@ -23,10 +22,6 @@ use crate::dto::agent::{
 };
 use crate::error::{AppError, AppResult};
 use crate::services::llm::Item;
-
-fn now_millis() -> i64 {
-    Utc::now().timestamp_millis()
-}
 
 fn mode_to_str(mode: RunMode) -> &'static str {
     match mode {
@@ -172,6 +167,21 @@ pub async fn sync_items(
     turn_ids: &[u32],
 ) -> AppResult<Vec<LiveItem>> {
     let pool = db.get_pool_or_connect().await?;
+    // 整表重写时按条目身份沿用原写入时间和行 id，避免上下文插入后 seq 错位
+    let previous: std::collections::HashMap<String, (i64, String)> =
+        list_items(&pool, session_id, MAIN_AGENT_ID)
+            .await?
+            .into_iter()
+            .filter_map(|row| {
+                let stored = decode_payload(&row.payload).ok()?;
+                let item_id = if stored.item_id.is_empty() {
+                    row.id.clone()
+                } else {
+                    stored.item_id
+                };
+                Some((item_id, (row.created_at, row.id)))
+            })
+            .collect();
     let mut rows = Vec::new();
     let mut live = Vec::new();
     for (index, item) in items.iter().enumerate() {
@@ -181,11 +191,16 @@ pub async fn sync_items(
             .unwrap_or_else(|| StoredItem::from_item(item.clone()));
         let mut stored = stored;
         stored.item = item.clone();
+        stored.ensure_item_id("");
         let payload = encode_payload(&stored).map_err(|err| AppError::Config(err.to_string()))?;
         let turn_id = turn_ids.get(index).copied().unwrap_or(0);
         let seq = (index as i64) + 1;
+        let (created_at, row_id) = previous
+            .get(&stored.item_id)
+            .cloned()
+            .unwrap_or_else(|| (now_millis(), uuid::Uuid::new_v4().to_string()));
         rows.push(ItemRow {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: row_id,
             session_id: session_id.to_string(),
             agent_id: MAIN_AGENT_ID.to_string(),
             parent_agent_id: None,
@@ -193,12 +208,13 @@ pub async fn sync_items(
             turn_id: turn_id as i64,
             kind: item_kind(item).to_string(),
             payload,
-            created_at: now_millis(),
+            created_at,
         });
         live.push(LiveItem {
             seq,
             turn_id,
             stored,
+            created_at,
         });
     }
     replace_agent_items(&pool, session_id, MAIN_AGENT_ID, &rows).await?;
@@ -242,6 +258,14 @@ fn item_dto(live: &LiveItem) -> AgentItemDto {
         ends_question: stored.ends_question,
         waiting_approval: stored.waiting_approval,
         steer_id: stored.steer_id.clone(),
+        created_at: live.created_at,
+        started_at: stored.started_at,
+        ended_at: stored.ended_at,
+        questions: stored.questions.clone(),
+        question_answers: stored.question_answers.clone(),
+        question_ended_by_message: Some(stored.question_ended_by_message),
+        approval: stored.approval.clone(),
+        approval_status: stored.approval_status,
     };
     match &stored.item {
         Item::System { text } | Item::User { text } | Item::AssistantText { text } => {

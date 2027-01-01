@@ -15,4 +15,6 @@ export const SETTINGS_KEYS = {
   hotkeys: HOTKEYS_SETTINGS_KEY,
   /** 模型供应商元数据（不含 API Key）；仅前端读写 */
   providers: 'providers',
+  /** 侧栏当前选中：工作台或对话 */
+  layout: 'layout',
 } as const;

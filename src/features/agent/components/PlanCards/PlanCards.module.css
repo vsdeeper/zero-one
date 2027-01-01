@@ -1,10 +1,7 @@
-.list {
-  flex: none;
-  margin-bottom: var(--app-margin-xs);
-}
-
 .card {
+  flex: none;
   width: 100%;
+  margin-bottom: var(--app-margin-xs);
 }
 
 .summary {

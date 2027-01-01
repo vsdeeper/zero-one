@@ -11,6 +11,8 @@ export type SenderAreaProps = {
   unavailable: boolean;
   /** 当前打开的是聊天时，不可用提示不引导重新指定路径 */
   chatWorkspace?: boolean;
+  /** 工作区当前 git 分支；没有分支时不展示 */
+  branch?: string;
   hasModels: boolean;
   cascaderOptions: ChatCascaderOption[];
   cascaderValue: string[] | undefined;

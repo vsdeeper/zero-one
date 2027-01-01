@@ -12,10 +12,6 @@ export function isQuestionAnswered(
   return draft.selected.some((index) => index >= 0 && index < question.options.length);
 }
 
-export function answeredCount(questions: QuestionDto[], drafts: QuestionDraft[]): number {
-  return questions.filter((question, index) => isQuestionAnswered(question, drafts[index])).length;
-}
-
 export function allAnswered(questions: QuestionDto[], drafts: QuestionDraft[]): boolean {
   return questions.every((question, index) => isQuestionAnswered(question, drafts[index]));
 }

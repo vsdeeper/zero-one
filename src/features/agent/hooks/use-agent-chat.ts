@@ -32,6 +32,7 @@ import {
   capOutput,
   closeAssistantParts,
   createChatId,
+  hasInterruptedTools,
   itemsToMessages,
   draftToAnswer,
   emptyQuestionDrafts,
@@ -94,25 +95,31 @@ function newAssistant(now: number): AssistantChatMessage {
 }
 
 /** 结束一则仍在输出的助手消息；未完成的工具记为中断 */
-function closeStreamingAssistant(message: AssistantChatMessage, now: number): AssistantChatMessage {
+function closeStreamingAssistant(
+  message: AssistantChatMessage,
+  now: number,
+  interrupted = false,
+): AssistantChatMessage {
+  const parts = closeAssistantParts(
+    message.parts.map((part) =>
+      part.kind === 'tool' && part.toolStatus === 'loading'
+        ? {
+            ...part,
+            toolStatus: 'error',
+            output: part.output ?? (part.approvalStatus === 'pending' ? '已取消' : '本轮已中断'),
+            approvalStatus: part.approvalStatus === 'pending' ? 'cancelled' : part.approvalStatus,
+            endedAt: now,
+          }
+        : part,
+    ),
+    now,
+  );
   return {
     ...message,
-    parts: closeAssistantParts(
-      message.parts.map((part) =>
-        part.kind === 'tool' && part.toolStatus === 'loading'
-          ? {
-              ...part,
-              toolStatus: 'error',
-              output: part.output ?? (part.approvalStatus === 'pending' ? '已取消' : '本轮已中断'),
-              approvalStatus: part.approvalStatus === 'pending' ? 'cancelled' : part.approvalStatus,
-              endedAt: now,
-            }
-          : part,
-      ),
-      now,
-    ),
+    parts,
     streaming: false,
     endedAt: Math.max(now, message.startedAt),
+    interrupted: interrupted || message.interrupted || hasInterruptedTools(parts),
   };
 }
 
@@ -581,6 +588,7 @@ export function useAgentChat() {
       (assistant, now) => ({
         ...assistant,
         streaming: true,
+        endedAt: null,
         parts: appendAssistantPart(assistant.parts, kind, text, now),
       }),
       assistantId,
@@ -611,7 +619,7 @@ export function useAgentChat() {
         workspaceRoot,
         toolStatus: 'loading',
       };
-      return { ...assistant, streaming: true, parts: [...parts, part] };
+      return { ...assistant, streaming: true, endedAt: null, parts: [...parts, part] };
     }, assistantId);
   };
 
@@ -687,12 +695,19 @@ export function useAgentChat() {
     setQuestionDrafts([]);
   };
 
-  const finishAssistant = () => {
+  const finishAssistant = (cancelled = false) => {
     const now = Date.now();
     setMessages((current) =>
       current.map((item) => {
-        if (item.role !== 'assistant' || !item.streaming) return item;
-        return closeStreamingAssistant(item, now);
+        if (item.role !== 'assistant') return item;
+        const unfinished = item.parts.some(
+          (part) => part.kind === 'tool' && part.toolStatus === 'loading',
+        );
+        // 历史还原后的助手消息 streaming 为 false，仍要把未完成工具收掉，避免标题一直闪
+        if (!item.streaming && !unfinished) {
+          return cancelled ? { ...item, interrupted: true } : item;
+        }
+        return closeStreamingAssistant(item, now, cancelled || unfinished);
       }),
     );
     clearQuestion();
@@ -910,7 +925,7 @@ export function useAgentChat() {
     if (event.kind === 'turnFinished') {
       const closing = event.turnId === currentTurnRef.current;
       noteFinished(event.turnId);
-      if (closing) finishAssistant();
+      if (closing) finishAssistant(event.cancelled);
       return;
     }
     if (event.kind === 'usage') {
@@ -1116,14 +1131,14 @@ export function useAgentChat() {
                     : item,
                 ),
               );
-              finishAssistant();
+              finishAssistant(true);
             }
           } else {
             discardQueuedSteers();
             if (currentTurnRef.current > finishedTurnRef.current) {
               noteFinished(currentTurnRef.current);
             }
-            finishAssistant();
+            finishAssistant(true);
           }
         });
       } finally {
@@ -1229,7 +1244,7 @@ export function useAgentChat() {
           if (currentTurnRef.current > finishedTurnRef.current) {
             noteFinished(currentTurnRef.current);
           }
-          finishAssistant();
+          finishAssistant(true);
           setExecutingPlanId(undefined);
         });
       } finally {

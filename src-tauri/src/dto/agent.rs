@@ -22,7 +22,7 @@ pub enum ApprovalDecision {
 }
 
 /// 区外读取审批覆盖的范围。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/api/bindings/ApprovalScope.ts")]
 pub enum ApprovalScope {
@@ -31,7 +31,7 @@ pub enum ApprovalScope {
 }
 
 /// 审批卡附带的脚本内容；超长时只给开头并标记已截断。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/api/bindings/ApprovalScriptDto.ts")]
 pub struct ApprovalScriptDto {
@@ -41,7 +41,7 @@ pub struct ApprovalScriptDto {
 }
 
 /// 区外写入要展示的改动。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/api/bindings/ApprovalChangeDto.ts")]
 pub struct ApprovalChangeDto {
@@ -50,8 +50,19 @@ pub struct ApprovalChangeDto {
     pub new_text: String,
 }
 
+/// 一次审批的处理结果；完成态历史靠它还原审批卡和是否计时。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/ApprovalStatusDto.ts")]
+pub enum ApprovalStatusDto {
+    Pending,
+    Allowed,
+    Denied,
+    Cancelled,
+}
+
 /// 审批卡内容：shell 与区外读取/修改共用同一种展示入口。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/api/bindings/ApprovalDto.ts")]
 pub enum ApprovalDto {
@@ -317,6 +328,36 @@ pub struct AgentItemDto {
     pub ends_question: bool,
     pub waiting_approval: bool,
     pub steer_id: Option<String>,
+    /// 条目写入时间，用来还原历史轮次用时
+    #[ts(type = "number")]
+    pub created_at: i64,
+    /// 该段开始时间；缺省时前端回落到写入时间。工具条目上表示执行开始
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub started_at: Option<i64>,
+    /// 该段结束时间；工具条目上表示执行结束
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub ended_at: Option<i64>,
+    /// 后端解析后的提问，历史还原用它而不是原始参数
+    #[serde(default)]
+    #[ts(optional)]
+    pub questions: Option<Vec<QuestionDto>>,
+    /// 提问卡结构化作答
+    #[serde(default)]
+    #[ts(optional)]
+    pub question_answers: Option<Vec<QuestionAnswerDto>>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub question_ended_by_message: Option<bool>,
+    /// 完成态审批卡内容
+    #[serde(default)]
+    #[ts(optional)]
+    pub approval: Option<ApprovalDto>,
+    /// 完成态审批结果
+    #[serde(default)]
+    #[ts(optional)]
+    pub approval_status: Option<ApprovalStatusDto>,
 }
 
 /// 一页历史；没有更早内容时 has_more 为 false

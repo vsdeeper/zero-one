@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod git;
 pub mod llm;
 pub mod path_open;
 pub mod providers;

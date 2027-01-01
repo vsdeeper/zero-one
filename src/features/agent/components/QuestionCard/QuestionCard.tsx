@@ -1,9 +1,11 @@
+import { LeftOutlined, RightOutlined } from '@ant-design/icons';
 import { Button, Card, Checkbox, Flex, Input, Radio, Typography } from 'antd';
-import { useState } from 'react';
+import type { InputRef } from 'antd';
+import { useEffect, useRef, useState } from 'react';
 import type { QuestionDraft } from '../../types';
 import type { QuestionCardProps } from './types';
 import { optionLetter, stripOptionPrefix } from '../../utils';
-import { allAnswered, answeredCount } from './utils';
+import { allAnswered } from './utils';
 import styles from './QuestionCard.module.css';
 
 /** 输入框上方的提问卡：分页展示题目，保留草稿，全部作答后才能继续 */
@@ -15,11 +17,17 @@ export default function QuestionCard({
 }: QuestionCardProps) {
   const [current, setCurrent] = useState(0);
   const [submitting, setSubmitting] = useState(false);
+  const otherInputRef = useRef<InputRef>(null);
   const question = questions[current];
   const draft = drafts[current];
+
+  useEffect(() => {
+    if (!draft?.otherSelected) return;
+    otherInputRef.current?.focus();
+  }, [current, draft?.otherSelected]);
+
   if (!question || !draft) return null;
 
-  const answered = answeredCount(questions, drafts);
   const complete = allAnswered(questions, drafts);
   const last = current === questions.length - 1;
   const update = (patch: Partial<QuestionDraft>) => onDraftChange(current, patch);
@@ -76,14 +84,7 @@ export default function QuestionCard({
     <Flex vertical gap="small" className={styles.wrap}>
       <Card size="small" className={styles.card}>
         <Flex vertical gap="var(--app-margin-sm)">
-          <Flex align="center" justify="space-between" gap="small">
-            <Typography.Text type="secondary">问题</Typography.Text>
-            {questions.length > 1 && (
-              <Typography.Text type="secondary">
-                {answered} / {questions.length}
-              </Typography.Text>
-            )}
-          </Flex>
+          <Typography.Text type="secondary">问题</Typography.Text>
           <Typography.Text>{question.question}</Typography.Text>
           <Flex vertical gap="var(--app-margin-xs)">
             {question.options.map((option, index) => {
@@ -120,7 +121,8 @@ export default function QuestionCard({
                   onChange={selectOther}
                 >
                   <Input
-                    className={styles.otherInput}
+                    ref={otherInputRef}
+                    className={`${styles.otherInput}${draft.otherSelected ? ` ${styles.otherInputActive}` : ''}`}
                     variant="borderless"
                     size="small"
                     value={draft.otherText}
@@ -145,7 +147,8 @@ export default function QuestionCard({
                   onChange={() => undefined}
                 >
                   <Input
-                    className={styles.otherInput}
+                    ref={otherInputRef}
+                    className={`${styles.otherInput}${draft.otherSelected ? ` ${styles.otherInputActive}` : ''}`}
                     variant="borderless"
                     size="small"
                     value={draft.otherText}
@@ -172,26 +175,24 @@ export default function QuestionCard({
                   <Button
                     type="text"
                     size="small"
-                    shape="round"
+                    shape="circle"
                     disabled={current === 0}
                     aria-label="上一题"
+                    icon={<LeftOutlined />}
                     onClick={() => setCurrent((value) => Math.max(0, value - 1))}
-                  >
-                    ‹
-                  </Button>
+                  />
                   <Typography.Text type="secondary">
                     {current + 1}/{questions.length}
                   </Typography.Text>
                   <Button
                     type="text"
                     size="small"
-                    shape="round"
+                    shape="circle"
                     disabled={last}
                     aria-label="下一题"
+                    icon={<RightOutlined />}
                     onClick={() => setCurrent((value) => Math.min(questions.length - 1, value + 1))}
-                  >
-                    ›
-                  </Button>
+                  />
                 </>
               )}
             </Flex>
@@ -216,6 +217,7 @@ export default function QuestionCard({
               ) : (
                 <Button
                   size="small"
+                  type="primary"
                   shape="round"
                   aria-label="下一步"
                   onClick={() => setCurrent((value) => Math.min(questions.length - 1, value + 1))}

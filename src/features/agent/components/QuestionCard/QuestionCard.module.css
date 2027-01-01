@@ -33,6 +33,23 @@
   width: 100%;
 }
 
+/* 未选中时「其他」是选项名，占位色跟输入正文一致；选中后不加这些规则，沿用默认占位灰。伪元素必须分开写，合成一组时 Chromium 会丢掉整条规则 */
+.otherRow .otherInput:not(.otherInputActive)::placeholder {
+  color: inherit;
+  opacity: 1;
+}
+
+.otherRow .otherInput:not(.otherInputActive)::-webkit-input-placeholder {
+  color: inherit;
+  -webkit-text-fill-color: currentColor;
+  opacity: 1;
+}
+
+.otherRow .otherInput:not(.otherInputActive)::-moz-placeholder {
+  color: inherit;
+  opacity: 1;
+}
+
 .actions {
   margin-left: auto;
 }

@@ -10,7 +10,9 @@ use serde_json::Value;
 use super::outside::{OutsideCheck, OutsideOperation};
 use super::tools::sensitive;
 use super::tools::{resolve_for_write, FileTarget, ToolContext, ToolOutput, ToolSet};
-use crate::dto::agent::{ApprovalChangeDto, ApprovalDecision, ApprovalDto, ApprovalScope, RunMode};
+use crate::dto::agent::{
+    ApprovalChangeDto, ApprovalDecision, ApprovalDto, ApprovalScope, ApprovalStatusDto, RunMode,
+};
 
 /// 单次工具调用的放行结论；审批与提问由工具执行阶段按调用顺序处理。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,15 +214,38 @@ async fn request_approval(ctx: &ToolContext, approval: ApprovalDto) -> ApprovalO
         Ok(receiver) => receiver,
         Err(message) => return ApprovalOutcome::Failed(message),
     };
+    ctx.interaction
+        .journal()
+        .record_approval_required(&ctx.call_id, approval.clone());
     events.approval_required(ctx.call_id.clone(), approval);
     match ctx
         .interaction
         .wait_approval(&ctx.call_id, receiver, &ctx.cancel)
         .await
     {
-        Some(ApprovalDecision::Allow) => ApprovalOutcome::Allowed,
-        Some(ApprovalDecision::Deny) => ApprovalOutcome::Denied,
-        None => ApprovalOutcome::Cancelled,
+        Some(ApprovalDecision::Allow) => {
+            ctx.interaction
+                .journal()
+                .record_approval_status(&ctx.call_id, ApprovalStatusDto::Allowed);
+            ctx.interaction
+                .journal()
+                .mark_execution_started(&ctx.call_id);
+            ApprovalOutcome::Allowed
+        }
+        Some(ApprovalDecision::Deny) => {
+            ctx.interaction
+                .journal()
+                .record_approval_status(&ctx.call_id, ApprovalStatusDto::Denied);
+            ctx.interaction.journal().mark_ended(&ctx.call_id);
+            ApprovalOutcome::Denied
+        }
+        None => {
+            ctx.interaction
+                .journal()
+                .record_approval_status(&ctx.call_id, ApprovalStatusDto::Cancelled);
+            ctx.interaction.journal().mark_ended(&ctx.call_id);
+            ApprovalOutcome::Cancelled
+        }
     }
 }
 

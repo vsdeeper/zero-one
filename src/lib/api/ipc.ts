@@ -37,6 +37,7 @@ export const Command = {
   WorkspaceArchive: 'workspace_archive',
   WorkspaceRemove: 'workspace_remove',
   WorkspaceRelocate: 'workspace_relocate',
+  WorkspaceGitBranch: 'workspace_git_branch',
   OpenPath: 'open_path',
 } as const;
 

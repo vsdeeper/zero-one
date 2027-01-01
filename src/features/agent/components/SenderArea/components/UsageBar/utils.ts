@@ -6,6 +6,17 @@ export function formatTokens(value: number): string {
   return String(value);
 }
 
+/** 占用估算值带 ~；满 1K 用 K/M，否则补 tok */
+export function formatApproxTokens(value: number): string {
+  if (value >= 1000) return `~${formatTokens(value)}`;
+  return `~${value} tok`;
+}
+
+/** 累计用量按完整 token 数展示 */
+export function formatTokenAmount(value: number): string {
+  return `${value.toLocaleString('en-US')} tok`;
+}
+
 export function cacheHitRate(usage: AgentUsageDto): string {
   const hit = usage.totals.cacheHitTokens;
   const miss = usage.totals.cacheMissTokens;
@@ -16,8 +27,15 @@ export function cacheHitRate(usage: AgentUsageDto): string {
 }
 
 export function occupancyPercent(usage: AgentUsageDto): string | undefined {
+  const ratio = occupancyRatio(usage);
+  if (ratio == null) return undefined;
+  return `${Math.round(ratio)}%`;
+}
+
+/** 当前输入占上下文窗口的百分比，供进度条使用 */
+export function occupancyRatio(usage: AgentUsageDto): number | undefined {
   if (usage.inputTokens == null || !usage.contextWindow) return undefined;
-  return `${Math.round((usage.inputTokens / usage.contextWindow) * 100)}%`;
+  return (usage.inputTokens / usage.contextWindow) * 100;
 }
 
 export function occupancyRows(

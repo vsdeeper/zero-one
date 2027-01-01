@@ -17,7 +17,7 @@ use super::outside::OutsideAccess;
 use super::paths::AgentPaths;
 use super::persist::StoredItem;
 use super::plan::{self, PlanRecord, SharedPlan};
-use super::runner::{self, RunContext, SteerEntry, SteerQueue, SteerSource};
+use super::runner::{self, RunContext, SteerEntry, SteerQueue};
 use super::session_db;
 use super::tools::{PlanContext, PlanTurnState, ReadState};
 use crate::db::manager::DbManager;
@@ -1168,11 +1168,7 @@ impl AgentHub {
         request.session_id = session_id.clone();
         request.input = input.clone();
 
-        let entry = SteerEntry {
-            id: steer_id.clone(),
-            text: input.clone(),
-            source: SteerSource::User,
-        };
+        let mut entry = SteerEntry::user(steer_id.clone(), input.clone());
         loop {
             {
                 let sessions = self.sessions.lock().await;
@@ -1198,9 +1194,11 @@ impl AgentHub {
                     } else {
                         let mut queue = agent.steer.lock().await;
                         if queue.is_accepting() {
-                            queue.push(entry);
                             let ends_question = agent.interaction.has_pending_question();
                             let waiting_approval = agent.interaction.has_pending_approval();
+                            entry.ends_question = ends_question;
+                            entry.waiting_approval = waiting_approval;
+                            queue.push(entry);
                             if let Some(runtime) = agent.runtime.as_ref() {
                                 if runtime.allows_steer_interrupt() {
                                     runtime.generation_interrupt.notify_one();
@@ -7736,6 +7734,102 @@ mod tests {
             Item::ToolResult { call_id, output, is_error: true }
                 if call_id == "c-crash" && output == "本轮已中断，未执行该工具"
         )));
+    }
+
+    #[tokio::test]
+    async fn rewrite_keeps_item_created_at() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let (items, flags, turns) = unpaired_history();
+        session_db::sync_items(workspaces.db(), &session.id, &items, &flags, &turns)
+            .await
+            .unwrap();
+        let first = hub.list_items(&session.id, None).await.unwrap();
+        let stamps: Vec<i64> = first.items.iter().map(|item| item.created_at).collect();
+        assert!(stamps.iter().all(|stamp| *stamp > 0));
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        session_db::sync_items(workspaces.db(), &session.id, &items, &flags, &turns)
+            .await
+            .unwrap();
+        let second = hub.list_items(&session.id, None).await.unwrap();
+        let again: Vec<i64> = second.items.iter().map(|item| item.created_at).collect();
+        assert_eq!(stamps, again);
+    }
+
+    #[tokio::test]
+    async fn insert_before_user_keeps_user_created_at() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let user = Item::User {
+            text: "你好".into(),
+        };
+        let user_flag = StoredItem::from_item(user.clone());
+        session_db::sync_items(
+            workspaces.db(),
+            &session.id,
+            std::slice::from_ref(&user),
+            std::slice::from_ref(&user_flag),
+            &[1],
+        )
+        .await
+        .unwrap();
+        let first = hub.list_items(&session.id, None).await.unwrap();
+        let user_stamp = first.items[0].created_at;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let items = vec![
+            Item::System {
+                text: "<current-mode>execute</current-mode>".into(),
+            },
+            user,
+        ];
+        let flags = vec![StoredItem::from_item(items[0].clone()), user_flag];
+        session_db::sync_items(workspaces.db(), &session.id, &items, &flags, &[1, 1])
+            .await
+            .unwrap();
+        let second = hub.list_items(&session.id, None).await.unwrap();
+        let restored = second
+            .items
+            .iter()
+            .find(|item| item.kind == "user")
+            .expect("用户消息仍在");
+        assert_eq!(restored.created_at, user_stamp);
+        assert_ne!(second.items[0].created_at, user_stamp);
+    }
+
+    #[tokio::test]
+    async fn insert_system_prompt_keeps_first_user_created_at() {
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let user = Item::User {
+            text: "第一句".into(),
+        };
+        let user_flag = StoredItem::from_item(user.clone());
+        session_db::sync_items(
+            workspaces.db(),
+            &session.id,
+            std::slice::from_ref(&user),
+            std::slice::from_ref(&user_flag),
+            &[1],
+        )
+        .await
+        .unwrap();
+        let first = hub.list_items(&session.id, None).await.unwrap();
+        let user_stamp = first.items[0].created_at;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let items = vec![
+            Item::System {
+                text: "基础提示".into(),
+            },
+            user,
+        ];
+        let flags = vec![StoredItem::from_item(items[0].clone()), user_flag];
+        session_db::sync_items(workspaces.db(), &session.id, &items, &flags, &[0, 1])
+            .await
+            .unwrap();
+        let second = hub.list_items(&session.id, None).await.unwrap();
+        assert_eq!(second.items[0].kind, "system");
+        assert_eq!(second.items[1].kind, "user");
+        assert_eq!(second.items[1].created_at, user_stamp);
     }
 
     #[tokio::test]

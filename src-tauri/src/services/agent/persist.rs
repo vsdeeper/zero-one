@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use super::context::{
@@ -10,8 +11,15 @@ use super::context::{
 };
 use super::tools::sensitive::{check_path, Intent};
 use crate::db::items::ItemRow;
-use crate::dto::agent::OccupancyDto;
+use crate::dto::agent::{
+    ApprovalDto, ApprovalStatusDto, OccupancyDto, QuestionAnswerDto, QuestionDto,
+};
 use crate::services::llm::{Item, ToolDefinition};
+
+/// 当前 Unix 毫秒时间戳
+pub fn now_millis() -> i64 {
+    Utc::now().timestamp_millis()
+}
 
 /// 工作区根目录 AGENTS.md 注入上限
 pub const AGENTS_MD_LIMIT: usize = 32 * 1024;
@@ -24,6 +32,9 @@ pub const HISTORY_PAGE_TURNS: usize = 20;
 pub struct StoredItem {
     #[serde(flatten)]
     pub item: Item,
+    /// 写入后不变的条目身份；整表重写时靠它对齐创建时间
+    #[serde(default)]
+    pub item_id: String,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
@@ -32,16 +43,55 @@ pub struct StoredItem {
     pub waiting_approval: bool,
     #[serde(default)]
     pub steer_id: Option<String>,
+    /// 该段开始时间；思考和正文在流式过程中确定，工具条目上是执行开始
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    /// 该段结束时间；工具条目上是执行结束
+    #[serde(default)]
+    pub ended_at: Option<i64>,
+    /// 后端解析后的提问，供历史还原
+    #[serde(default)]
+    pub questions: Option<Vec<QuestionDto>>,
+    /// 提问卡上的结构化作答，供历史还原
+    #[serde(default)]
+    pub question_answers: Option<Vec<QuestionAnswerDto>>,
+    #[serde(default)]
+    pub question_ended_by_message: bool,
+    /// 完成态审批卡内容
+    #[serde(default)]
+    pub approval: Option<ApprovalDto>,
+    /// 完成态审批结果
+    #[serde(default)]
+    pub approval_status: Option<ApprovalStatusDto>,
 }
 
 impl StoredItem {
     pub fn from_item(item: Item) -> Self {
         Self {
             item,
+            item_id: uuid::Uuid::new_v4().to_string(),
             hidden: false,
             ends_question: false,
             waiting_approval: false,
             steer_id: None,
+            started_at: None,
+            ended_at: None,
+            questions: None,
+            question_answers: None,
+            question_ended_by_message: false,
+            approval: None,
+            approval_status: None,
+        }
+    }
+
+    /// 旧 payload 没有身份时，沿用库行 id，避免下次重写被当成新条目
+    pub fn ensure_item_id(&mut self, fallback: &str) {
+        if self.item_id.is_empty() {
+            self.item_id = if fallback.is_empty() {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                fallback.to_string()
+            };
         }
     }
 }
@@ -52,6 +102,7 @@ pub struct LiveItem {
     pub seq: i64,
     pub turn_id: u32,
     pub stored: StoredItem,
+    pub created_at: i64,
 }
 
 pub fn item_kind(item: &Item) -> &'static str {
@@ -74,11 +125,13 @@ pub fn decode_payload(payload: &str) -> Result<StoredItem, serde_json::Error> {
 }
 
 pub fn live_from_row(row: &ItemRow) -> Option<LiveItem> {
-    let stored = decode_payload(&row.payload).ok()?;
+    let mut stored = decode_payload(&row.payload).ok()?;
+    stored.ensure_item_id(&row.id);
     Some(LiveItem {
         seq: row.seq,
         turn_id: row.turn_id as u32,
         stored,
+        created_at: row.created_at,
     })
 }
 
@@ -278,6 +331,7 @@ mod tests {
             stored: StoredItem::from_item(Item::User {
                 text: text.to_string(),
             }),
+            created_at: 0,
         }
     }
 

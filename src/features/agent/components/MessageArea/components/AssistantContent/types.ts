@@ -13,5 +13,6 @@ export type AssistantContentProps = {
   startedAt: number;
   endedAt: number | null;
   limitReached?: boolean;
+  interrupted?: boolean;
   onApprove: (callId: string, decision: ApprovalDecision) => Promise<void>;
 };

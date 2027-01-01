@@ -172,6 +172,7 @@ describe('agent utils', () => {
         endsQuestion: false,
         waitingApproval: false,
         steerId: null,
+        createdAt: 0,
       },
       {
         seq: 2,
@@ -187,6 +188,7 @@ describe('agent utils', () => {
         endsQuestion: false,
         waitingApproval: false,
         steerId: null,
+        createdAt: 0,
       },
       {
         seq: 3,
@@ -202,6 +204,7 @@ describe('agent utils', () => {
         endsQuestion: false,
         waitingApproval: false,
         steerId: null,
+        createdAt: 0,
       },
     ]);
     expect(messages).toHaveLength(2);
@@ -225,6 +228,7 @@ describe('agent utils', () => {
         endsQuestion: false,
         waitingApproval: false,
         steerId: null,
+        createdAt: 0,
       },
       {
         seq: 2,
@@ -240,6 +244,7 @@ describe('agent utils', () => {
         endsQuestion: false,
         waitingApproval: false,
         steerId: null,
+        createdAt: 0,
       },
       {
         seq: 3,
@@ -255,6 +260,7 @@ describe('agent utils', () => {
         endsQuestion: false,
         waitingApproval: false,
         steerId: null,
+        createdAt: 0,
       },
     ]);
     expect(messages).toHaveLength(1);
@@ -277,6 +283,7 @@ describe('agent utils', () => {
         endsQuestion: false,
         waitingApproval: false,
         steerId: null,
+        createdAt: 0,
       },
       {
         seq: 2,
@@ -292,6 +299,7 @@ describe('agent utils', () => {
         endsQuestion: false,
         waitingApproval: false,
         steerId: null,
+        createdAt: 0,
       },
     ]);
     const assistant = messages[1];
@@ -301,6 +309,71 @@ describe('agent utils', () => {
         kind: 'tool',
         toolStatus: 'error',
         output: '本轮已中断',
+      });
+      expect(assistant.interrupted).toBe(true);
+    }
+  });
+
+  it('重启后补上的中断提问标成已中断，不显示成已完成', () => {
+    const messages = itemsToMessages([
+      {
+        seq: 1,
+        turnId: 1,
+        kind: 'user',
+        text: '问问',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+      },
+      {
+        seq: 2,
+        turnId: 1,
+        kind: 'toolCall',
+        text: null,
+        callId: 'q1',
+        name: 'ask_question',
+        arguments: '{}',
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+      },
+      {
+        seq: 3,
+        turnId: 1,
+        kind: 'toolResult',
+        text: null,
+        callId: 'q1',
+        name: null,
+        arguments: null,
+        output: '本轮已中断，未执行该工具',
+        isError: true,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+      },
+    ]);
+    const assistant = messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.streaming).toBe(false);
+      expect(assistant.interrupted).toBe(true);
+      expect(assistant.parts[0]).toMatchObject({
+        kind: 'tool',
+        toolStatus: 'error',
+        output: '本轮已中断，未执行该工具',
       });
     }
   });
@@ -322,6 +395,7 @@ describe('agent utils', () => {
           endsQuestion: false,
           waitingApproval: false,
           steerId: null,
+          createdAt: 0,
         },
         {
           seq: 2,
@@ -337,6 +411,7 @@ describe('agent utils', () => {
           endsQuestion: false,
           waitingApproval: false,
           steerId: null,
+          createdAt: 0,
         },
       ],
       1,
@@ -345,6 +420,431 @@ describe('agent utils', () => {
     expect(assistant?.role).toBe('assistant');
     if (assistant?.role === 'assistant') {
       expect(assistant.parts[0]).toMatchObject({ kind: 'tool', toolStatus: 'loading' });
+      expect(assistant.streaming).toBe(true);
+      expect(assistant.endedAt).toBeNull();
+    }
+  });
+
+  it('进行中的提问在重开后保持输出中，避免标题停在已完成', () => {
+    const messages = itemsToMessages(
+      [
+        {
+          seq: 1,
+          turnId: 1,
+          kind: 'user',
+          text: '问问',
+          callId: null,
+          name: null,
+          arguments: null,
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+          createdAt: 0,
+        },
+        {
+          seq: 2,
+          turnId: 1,
+          kind: 'reasoning',
+          text: '先确认范围',
+          callId: null,
+          name: null,
+          arguments: null,
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+          createdAt: 0,
+        },
+        {
+          seq: 3,
+          turnId: 1,
+          kind: 'toolCall',
+          text: null,
+          callId: 'q1',
+          name: 'ask_question',
+          arguments: '{}',
+          output: null,
+          isError: null,
+          hidden: false,
+          endsQuestion: false,
+          waitingApproval: false,
+          steerId: null,
+          createdAt: 0,
+        },
+      ],
+      1,
+      5000,
+    );
+    const assistant = messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant).toMatchObject({ streaming: true, startedAt: 5000, endedAt: null });
+      expect(assistant.parts[1]).toMatchObject({
+        kind: 'tool',
+        toolStatus: 'loading',
+        startedAt: 5000,
+        endedAt: null,
+      });
+    }
+  });
+
+  it('插话把同一轮拆开后，工具结果仍写回原来的调用', () => {
+    const messages = itemsToMessages([
+      {
+        seq: 1,
+        turnId: 1,
+        kind: 'user',
+        text: '问问',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+      },
+      {
+        seq: 2,
+        turnId: 1,
+        kind: 'toolCall',
+        text: null,
+        callId: 'q1',
+        name: 'ask_question',
+        arguments: '{}',
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+      },
+      {
+        seq: 3,
+        turnId: 1,
+        kind: 'user',
+        text: '我直接回复',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: true,
+        waitingApproval: false,
+        steerId: 's1',
+        createdAt: 0,
+      },
+      {
+        seq: 4,
+        turnId: 1,
+        kind: 'toolResult',
+        text: null,
+        callId: 'q1',
+        name: null,
+        arguments: null,
+        output: '用户没有在提问卡上作答',
+        isError: false,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+      },
+    ]);
+    const assistant = messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.parts[0]).toMatchObject({
+        kind: 'tool',
+        toolStatus: 'success',
+        output: '用户没有在提问卡上作答',
+      });
+    }
+    expect(messages[2]).toMatchObject({
+      role: 'system',
+      steerId: 's1',
+      content: '我直接回复',
+      status: 'injected',
+      endsQuestion: true,
+    });
+  });
+
+  it('历史还原用条目落库时间计算本轮用时', () => {
+    const messages = itemsToMessages([
+      {
+        seq: 1,
+        turnId: 1,
+        kind: 'user',
+        text: '你好',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 1000,
+      },
+      {
+        seq: 2,
+        turnId: 1,
+        kind: 'assistantText',
+        text: '在',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 4000,
+      },
+    ]);
+    const assistant = messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.startedAt).toBe(1000);
+      expect(assistant.endedAt).toBe(4000);
+    }
+  });
+
+  it('历史还原用段落起止时间计算思考用时', () => {
+    const messages = itemsToMessages([
+      {
+        seq: 1,
+        turnId: 1,
+        kind: 'user',
+        text: '你好',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 1000,
+      },
+      {
+        seq: 2,
+        turnId: 1,
+        kind: 'reasoning',
+        text: '先想一下',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 5000,
+        startedAt: 1200,
+        endedAt: 4200,
+      },
+    ]);
+    const assistant = messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.parts[0]).toMatchObject({
+        kind: 'reasoning',
+        startedAt: 1200,
+        endedAt: 4200,
+      });
+    }
+  });
+
+  it('历史提问从参数和结果还原题目与作答', () => {
+    const messages = itemsToMessages([
+      {
+        seq: 1,
+        turnId: 1,
+        kind: 'user',
+        text: '问问',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+      },
+      {
+        seq: 2,
+        turnId: 1,
+        kind: 'toolCall',
+        text: null,
+        callId: 'q1',
+        name: 'ask_question',
+        arguments: JSON.stringify({
+          questions: [
+            {
+              question: '选哪个',
+              options: [
+                { label: 'A', recommended: false },
+                { label: 'B', recommended: true },
+              ],
+              multi_select: false,
+            },
+          ],
+        }),
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+        questions: [
+          {
+            question: '选哪个',
+            options: [
+              { label: 'B', recommended: true },
+              { label: 'A', recommended: false },
+            ],
+            multiSelect: false,
+          },
+        ],
+      },
+      {
+        seq: 3,
+        turnId: 1,
+        kind: 'toolResult',
+        text: null,
+        callId: 'q1',
+        name: null,
+        arguments: null,
+        output: '问题 1：选哪个',
+        isError: false,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+        questionAnswers: [{ questionIndex: 0, selected: [0], other: null, skipped: false }],
+        questionEndedByMessage: false,
+      },
+    ]);
+    const assistant = messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.parts[0]).toMatchObject({
+        kind: 'tool',
+        questions: [
+          {
+            question: '选哪个',
+            options: [
+              { label: 'B', recommended: true },
+              { label: 'A', recommended: false },
+            ],
+            multiSelect: false,
+          },
+        ],
+        questionAnswers: [{ questionIndex: 0, selected: [0], other: null, skipped: false }],
+      });
+    }
+  });
+
+  it('历史工具耗时用落库的执行起止，不把审批等待算进去', () => {
+    const messages = itemsToMessages([
+      {
+        seq: 1,
+        turnId: 1,
+        kind: 'user',
+        text: '跑命令',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 1000,
+      },
+      {
+        seq: 2,
+        turnId: 1,
+        kind: 'toolCall',
+        text: null,
+        callId: 'c1',
+        name: 'run_shell',
+        arguments: '{"command":"echo hi"}',
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 2000,
+        startedAt: 8000,
+        endedAt: 9000,
+        approval: {
+          kind: 'shell',
+          command: 'echo hi',
+          timeoutSeconds: 120,
+          scripts: [],
+          risks: [],
+        },
+        approvalStatus: 'allowed',
+      },
+      {
+        seq: 3,
+        turnId: 1,
+        kind: 'toolResult',
+        text: null,
+        callId: 'c1',
+        name: null,
+        arguments: null,
+        output: 'hi',
+        isError: false,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 9500,
+        startedAt: 8000,
+        endedAt: 9000,
+        approval: {
+          kind: 'shell',
+          command: 'echo hi',
+          timeoutSeconds: 120,
+          scripts: [],
+          risks: [],
+        },
+        approvalStatus: 'allowed',
+      },
+    ]);
+    const assistant = messages[1];
+    expect(assistant?.role).toBe('assistant');
+    if (assistant?.role === 'assistant') {
+      expect(assistant.startedAt).toBe(1000);
+      expect(assistant.endedAt).toBe(9500);
+      expect(assistant.parts[0]).toMatchObject({
+        kind: 'tool',
+        startedAt: 8000,
+        endedAt: 9000,
+        approvalStatus: 'allowed',
+      });
     }
   });
 });

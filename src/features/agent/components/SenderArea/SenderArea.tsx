@@ -16,6 +16,7 @@ function SenderArea({
   sessionReady = true,
   unavailable,
   chatWorkspace = false,
+  branch,
   hasModels,
   cascaderOptions,
   cascaderValue,
@@ -139,7 +140,7 @@ function SenderArea({
           </Flex>
         )}
       />
-      <UsageBar usage={usage} />
+      <UsageBar usage={usage} branch={branch} />
     </div>
   );
 }

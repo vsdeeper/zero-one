@@ -22,34 +22,36 @@ export default function PlanCards({
   const actionLabel = building ? '构建中' : '执行';
 
   return (
-    <Flex vertical gap="small" className={styles.list}>
-      <Card key={plan.id} size="small" className={styles.card}>
-        <Flex vertical gap="small">
-          <Flex align="center" justify="space-between" gap="small">
-            <Typography.Text strong ellipsis={{ tooltip: plan.title }}>
-              {plan.title}
-            </Typography.Text>
-            <Button
-              type="text"
-              size="small"
-              shape="circle"
-              icon={<MinusOutlined />}
-              aria-label="隐藏计划"
-              onClick={onHide}
-            />
+    <Card size="small" className={styles.card}>
+      <Flex vertical gap="small">
+        <Flex align="center" justify="space-between" gap="small">
+          <Typography.Text strong ellipsis={{ tooltip: plan.title }}>
+            {plan.title}
+          </Typography.Text>
+          <Button
+            type="text"
+            size="small"
+            shape="circle"
+            icon={<MinusOutlined />}
+            aria-label="隐藏计划"
+            onClick={onHide}
+          />
+        </Flex>
+        {plan.summary && (
+          <Typography.Paragraph className={styles.summary}>{plan.summary}</Typography.Paragraph>
+        )}
+        {!plan.bodyAvailable && (
+          <Typography.Text type="warning">计划正文仅保存在创建它的设备上</Typography.Text>
+        )}
+        <Flex align="center" justify="space-between" gap="small">
+          <Flex align="center">
+            {plan.progress && (
+              <Typography.Text type="secondary">
+                进度 {plan.progress.done} / {plan.progress.total}
+              </Typography.Text>
+            )}
           </Flex>
-          {plan.summary && (
-            <Typography.Paragraph className={styles.summary}>{plan.summary}</Typography.Paragraph>
-          )}
-          {plan.progress && (
-            <Typography.Text type="secondary">
-              进度 {plan.progress.done} / {plan.progress.total}
-            </Typography.Text>
-          )}
-          {!plan.bodyAvailable && (
-            <Typography.Text type="warning">计划正文仅保存在创建它的设备上</Typography.Text>
-          )}
-          <Flex justify="flex-end" gap="small">
+          <Flex gap="small">
             <Button
               variant="filled"
               aria-label="查看"
@@ -73,7 +75,7 @@ export default function PlanCards({
             </Button>
           </Flex>
         </Flex>
-      </Card>
-    </Flex>
+      </Flex>
+    </Card>
   );
 }

@@ -1,3 +1,22 @@
 .bar {
+  width: 100%;
   padding: var(--app-padding-xxs) 0 0;
+}
+
+.usage {
+  margin-left: auto;
+}
+
+.ring {
+  cursor: pointer;
+}
+
+.panel {
+  min-width: 240px;
+}
+
+.panel,
+.panel :global(.ant-typography) {
+  font-size: var(--app-font-size-sm);
+  line-height: var(--app-line-height-sm);
 }

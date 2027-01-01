@@ -81,6 +81,8 @@ export type AssistantChatMessage = {
   startedAt: number;
   endedAt: number | null;
   limitReached?: boolean;
+  /** 退出、取消或还原时本轮没有正常结束 */
+  interrupted?: boolean;
 };
 
 export type ChatMessage = UserChatMessage | AssistantChatMessage | SteerChatMessage;

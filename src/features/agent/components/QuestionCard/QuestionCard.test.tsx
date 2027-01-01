@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
@@ -57,13 +57,16 @@ describe('QuestionCard', () => {
     const recommended = screen.getByRole('radio', { name: 'A. 甲（推荐）' });
     expect(recommended).not.toBeChecked();
     expect(screen.queryByRole('button', { name: '继续' })).not.toBeInTheDocument();
-    expect(screen.getByText('0 / 2')).toBeInTheDocument();
+    expect(screen.queryByText('0 / 2')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '上一题' })).toHaveClass('ant-btn-circle');
+    expect(screen.getByRole('button', { name: '下一题' })).toHaveClass('ant-btn-circle');
+    expect(screen.getByRole('button', { name: '下一步' })).toHaveClass('ant-btn-primary');
     await user.click(screen.getByRole('button', { name: '跳过' }));
     expect(screen.getByText('2/2')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '继续' })).toBeDisabled();
   });
 
-  it('只有一题时不显示作答进度', () => {
+  it('只有一题时不显示切题按钮', () => {
     render(
       <QuestionCard
         questions={[questions[0]]}
@@ -79,7 +82,8 @@ describe('QuestionCard', () => {
         onSubmit={vi.fn(async () => true)}
       />,
     );
-    expect(screen.queryByText('0 / 1')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '上一题' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '下一题' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '继续' })).toBeInTheDocument();
   });
 
@@ -102,8 +106,10 @@ describe('QuestionCard', () => {
     render(<Harness onSubmit={vi.fn(async () => true)} />);
     expect(screen.queryByRole('button', { name: '收起提问' })).not.toBeInTheDocument();
     expect(screen.getByRole('radio', { name: '其他' })).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('其他').className).not.toMatch(/otherInputActive/);
     expect(screen.getByRole('button', { name: '跳过' })).toHaveClass('ant-btn-text');
     await user.click(screen.getByPlaceholderText('其他'));
+    expect(screen.getByPlaceholderText('其他').className).toMatch(/otherInputActive/);
     await user.click(screen.getByRole('button', { name: '下一步' }));
     await user.click(screen.getByRole('button', { name: '跳过' }));
     expect(screen.getByRole('button', { name: '继续' })).toBeDisabled();
@@ -111,6 +117,16 @@ describe('QuestionCard', () => {
     await user.type(screen.getByPlaceholderText('其他'), '补充');
     await user.click(screen.getByRole('button', { name: '下一步' }));
     expect(screen.getByRole('button', { name: '继续' })).toBeEnabled();
+  });
+
+  it('勾选其他前的单选或多选后输入框自动聚焦', async () => {
+    const user = userEvent.setup();
+    render(<Harness onSubmit={vi.fn(async () => true)} />);
+    await user.click(screen.getByRole('radio', { name: '其他' }));
+    await waitFor(() => expect(screen.getByPlaceholderText('其他')).toHaveFocus());
+    await user.click(screen.getByRole('button', { name: '下一步' }));
+    await user.click(screen.getByRole('checkbox', { name: '其他' }));
+    await waitFor(() => expect(screen.getByPlaceholderText('其他')).toHaveFocus());
   });
 
   it('选项文案去掉模型自带的序号前缀', () => {

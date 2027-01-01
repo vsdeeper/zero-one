@@ -40,6 +40,7 @@ const {
   addWorkspace,
   openDialog,
   openPath,
+  getWorkspaceGitBranch,
   assistantRenders,
   startAgent,
   subscribeAgent,
@@ -52,6 +53,7 @@ const {
   addWorkspace: vi.fn(),
   openDialog: vi.fn(),
   openPath: vi.fn(),
+  getWorkspaceGitBranch: vi.fn(async (): Promise<string | null> => null),
   assistantRenders: { count: 0 },
   startAgent: vi.fn(),
   subscribeAgent: vi.fn(),
@@ -139,6 +141,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     listWorkspaces,
     addWorkspace,
     openPath,
+    getWorkspaceGitBranch,
     startAgent,
     subscribeAgent,
     openAgentWorkspace: async () => ({
@@ -290,6 +293,8 @@ describe('AgentPage', () => {
     openDialog.mockReset();
     listWorkspaces.mockResolvedValue([defaultWorkspace, projectWorkspace]);
     startAgent.mockReset();
+    getWorkspaceGitBranch.mockReset();
+    getWorkspaceGitBranch.mockResolvedValue(null);
     processPartCalls.length = 0;
     toolContentCalls.length = 0;
     senderRenders.count = 0;
@@ -300,6 +305,20 @@ describe('AgentPage', () => {
     vi.useRealTimers();
     window.ResizeObserver = OriginalResizeObserver;
     globalThis.ResizeObserver = OriginalResizeObserver;
+  });
+
+  it('有 git 分支时在输入区左侧展示当前分支', async () => {
+    getWorkspaceGitBranch.mockResolvedValue('feature/harness-m5');
+    renderWithProviders(
+      <AgentPage
+        chat={createChat()}
+        workspace={{ ...projectWorkspace, available: true }}
+        unavailable={false}
+      />,
+    );
+    expect(
+      await screen.findByRole('button', { name: '当前分支 feature/harness-m5' }),
+    ).toBeInTheDocument();
   });
 
   it('空会话不展示欢迎与快捷提示', () => {
@@ -337,8 +356,8 @@ describe('AgentPage', () => {
     const user = userEvent.setup();
     renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     expect(screen.getByText('你好')).toBeInTheDocument();
-    expect(findTurnTitle('已完成 用时 2秒')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '已完成 用时 2秒' }));
+    expect(findTurnTitle('已完成 2秒')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '已完成 2秒' }));
     const thinkTitle = document.querySelector('.ant-think-status-text');
     expect(thinkTitle).toHaveTextContent('思考了 1秒');
     expect(thinkTitle?.closest('.ant-think')).toHaveClass(assistantContentStyles.think);
@@ -476,7 +495,7 @@ describe('AgentPage', () => {
       ],
     });
     renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
-    await user.click(screen.getByRole('button', { name: '已完成 用时 4秒' }));
+    await user.click(screen.getByRole('button', { name: '已完成 4秒' }));
 
     const titles = Array.from(document.querySelectorAll('.ant-think-status-text'));
     expect(titles).toHaveLength(2);
@@ -487,7 +506,7 @@ describe('AgentPage', () => {
     expect(assistantText.indexOf('思考了 1秒')).toBeLessThan(assistantText.indexOf('中间结论'));
     expect(assistantText.indexOf('中间结论')).toBeLessThan(assistantText.indexOf('思考了 2秒'));
     expect(assistantText.indexOf('思考了 2秒')).toBeLessThan(assistantText.indexOf('最终答复'));
-    expect(findTurnTitle('已完成 用时 4秒')).toBeInTheDocument();
+    expect(findTurnTitle('已完成 4秒')).toBeInTheDocument();
   });
 
   it('外层折叠只收起思考，正文仍展示', async () => {
@@ -518,10 +537,10 @@ describe('AgentPage', () => {
 
     expect(document.querySelector('.ant-think-status-text')).toBeNull();
     expect(screen.getByText('答复正文')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '已完成 用时 8秒' }));
+    await user.click(screen.getByRole('button', { name: '已完成 8秒' }));
     expect(document.querySelector('.ant-think-status-text')).toHaveTextContent('思考了 1秒');
     expect(screen.getByText('答复正文')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '已完成 用时 8秒' }));
+    await user.click(screen.getByRole('button', { name: '已完成 8秒' }));
     expect(document.querySelector('.ant-think-status-text')).toBeNull();
     expect(screen.getByText('答复正文')).toBeInTheDocument();
   });
@@ -687,8 +706,8 @@ describe('AgentPage', () => {
     });
     renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
 
-    const title = findTurnTitle('已完成 用时 2秒');
-    expect(screen.queryByRole('button', { name: '已完成 用时 2秒' })).not.toBeInTheDocument();
+    const title = findTurnTitle('已完成 2秒');
+    expect(screen.queryByRole('button', { name: '已完成 2秒' })).not.toBeInTheDocument();
     expect(title.closest('button')).toBeNull();
     expect(title.parentElement?.querySelector('.anticon-down')).toBeNull();
     expect(
@@ -715,7 +734,7 @@ describe('AgentPage', () => {
     });
     renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
 
-    const button = screen.getByRole('button', { name: '已完成 用时 2秒' });
+    const button = screen.getByRole('button', { name: '已完成 2秒' });
     expect(button.querySelector('.anticon-down')).not.toBeNull();
   });
 
@@ -737,9 +756,9 @@ describe('AgentPage', () => {
       ],
     });
     renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
-    expect(findTurnTitle('工作中 用时 8秒')).toBeInTheDocument();
+    expect(findTurnTitle('工作中 8秒')).toBeInTheDocument();
     expect(
-      findTurnTitle('工作中 用时 8秒').querySelector(`.${durationTextStyles.duration}`),
+      findTurnTitle('工作中 8秒').querySelector(`.${durationTextStyles.duration}`),
     ).toHaveTextContent('8秒');
     expect(screen.getByRole('status', { name: '正在等待回复' })).toBeInTheDocument();
   });
@@ -1097,11 +1116,11 @@ describe('AgentPage', () => {
     expect(screen.queryByText('读取目录')).not.toBeInTheDocument();
     expect(screen.getByText('项目概览：ai-profile')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: '已完成 用时 4秒' }));
+    await user.click(screen.getByRole('button', { name: '已完成 4秒' }));
     expect(screen.getByText('我会先读取工作区的目录结构和关键文件。')).toBeInTheDocument();
     expect(screen.getByText('读取目录')).toBeInTheDocument();
     expect(screen.getByText('项目概览：ai-profile')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '已完成 用时 4秒' }));
+    await user.click(screen.getByRole('button', { name: '已完成 4秒' }));
     expect(screen.queryByText('我会先读取工作区的目录结构和关键文件。')).not.toBeInTheDocument();
     expect(screen.queryByText('读取目录')).not.toBeInTheDocument();
     expect(screen.getByText('项目概览：ai-profile')).toBeInTheDocument();
@@ -1120,8 +1139,8 @@ describe('AgentPage', () => {
               id: 'tool1',
               kind: 'tool',
               text: '',
-              startedAt: 0,
-              endedAt: 3000,
+              startedAt: 1000,
+              endedAt: 4000,
               callId: 'c1',
               name: 'read_file',
               arguments: '{"path":"src/main.rs"}',
@@ -1132,8 +1151,8 @@ describe('AgentPage', () => {
               id: 'tool2',
               kind: 'tool',
               text: '',
-              startedAt: 0,
-              endedAt: 200,
+              startedAt: 1000,
+              endedAt: 1200,
               callId: 'c2',
               name: 'grep',
               arguments: '{"pattern":"("}',
@@ -1151,7 +1170,7 @@ describe('AgentPage', () => {
     });
     renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
     // jsdom 里指针坐标会落到工作区选择上，这里只切换折叠，避免带出选择框清除按钮
-    fireEvent.click(screen.getByRole('button', { name: '已完成 用时 2秒' }));
+    fireEvent.click(screen.getByRole('button', { name: '已完成 2秒' }));
 
     expect(screen.getByText('读取文件')).toBeInTheDocument();
     expect(screen.getByText('搜索内容')).not.toHaveClass('ant-typography-danger');
@@ -1200,7 +1219,7 @@ describe('AgentPage', () => {
     expect(result).toHaveTextContent('正则表达式无效');
     expect(result?.textContent).not.toContain('"pattern"');
 
-    await user.click(screen.getByRole('button', { name: '已完成 用时 2秒' }));
+    await user.click(screen.getByRole('button', { name: '已完成 2秒' }));
     expect(screen.queryByText('读取文件')).not.toBeInTheDocument();
     expect(screen.getByText('代码结论')).toBeInTheDocument();
   });
@@ -1891,6 +1910,37 @@ describe('AgentPage', () => {
     expect(screen.getAllByText('先停一下，等我决定')).toHaveLength(2);
     expect(screen.getByText('已停下，等你决定。')).toBeInTheDocument();
     expect(screen.queryByText('等待审批，审批处理后交给智能助手')).not.toBeInTheDocument();
+  });
+
+  it('中断的历史轮次标题显示已中断', () => {
+    const chat = createChat({
+      messages: [
+        {
+          id: '2',
+          role: 'assistant',
+          parts: [
+            {
+              id: 'q1',
+              kind: 'tool',
+              text: '',
+              startedAt: 0,
+              endedAt: 0,
+              callId: 'q1',
+              name: 'ask_question',
+              toolStatus: 'error',
+              output: '本轮已中断，未执行该工具',
+            },
+          ],
+          streaming: false,
+          startedAt: 0,
+          endedAt: 0,
+          interrupted: true,
+        },
+      ],
+    });
+    renderWithProviders(<AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />);
+    expect(findTurnTitle('已中断 0毫秒')).toBeInTheDocument();
+    expect(screen.queryByText('已完成')).not.toBeInTheDocument();
   });
 
   it('助手消息达到轮数上限时标明已达上限', () => {

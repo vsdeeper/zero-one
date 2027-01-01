@@ -20,6 +20,23 @@ pub struct SteerEntry {
     pub id: String,
     pub text: String,
     pub source: SteerSource,
+    /// 发出时正在等提问卡作答
+    pub ends_question: bool,
+    /// 发出时正在等审批
+    pub waiting_approval: bool,
+}
+
+impl SteerEntry {
+    /// 测试或内部调度用的普通插话，不带提问/审批标记
+    pub fn user(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            source: SteerSource::User,
+            ends_question: false,
+            waiting_approval: false,
+        }
+    }
 }
 
 #[derive(Debug, Default)]

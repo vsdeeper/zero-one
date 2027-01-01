@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { App } from 'antd';
 import { open } from '@tauri-apps/plugin-dialog';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   addWorkspace,
   archiveWorkspace,
@@ -17,6 +17,7 @@ export const workspacesQueryKey = ['workspaces'] as const;
 /** 外壳上的工作区列表与选择；启动选中由打开接口恢复，点选立刻高亮 */
 export function useWorkspaces(onSelect: (id: string | undefined) => void) {
   const { message, modal } = App.useApp();
+  const queryClient = useQueryClient();
   const [selectedId, setSelectedId] = useState<string>();
   const query = useQuery({
     queryKey: workspacesQueryKey,
@@ -80,6 +81,7 @@ export function useWorkspaces(onSelect: (id: string | undefined) => void) {
     if (!path) return;
     try {
       await relocateWorkspace(id, path);
+      await queryClient.invalidateQueries({ queryKey: ['workspace-git-branch', id] });
       await reload();
       message.success('已重新指定工作区路径');
     } catch (error) {

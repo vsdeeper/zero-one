@@ -2,6 +2,6 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  margin: 0 calc(-1 * var(--app-padding-lg));
-  padding: 0 calc(var(--app-padding-lg) - var(--scrollbar-size)) 0 var(--app-padding-lg);
+  margin: 0 calc(-1 * var(--app-padding-md));
+  padding: 0 calc(var(--app-padding-md) - var(--scrollbar-size)) 0 var(--app-padding-md);
 }

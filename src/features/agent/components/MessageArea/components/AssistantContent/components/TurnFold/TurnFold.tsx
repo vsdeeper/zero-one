@@ -12,6 +12,7 @@ export default function TurnFold({
   startedAt,
   endedAt,
   streaming,
+  interrupted = false,
   collapsible,
   answerStarted = false,
   forceExpanded = false,
@@ -19,10 +20,10 @@ export default function TurnFold({
 }: TurnFoldProps) {
   const { expanded, toggle, markManualExpand } = useTurnFoldExpanded(answerStarted, forceExpanded);
   const now = useNow(streaming);
-  const title = formatTurnTitle(startedAt, endedAt, now);
+  const title = formatTurnTitle(startedAt, endedAt, now, interrupted);
   const label = (
     <>
-      <span>{formatTurnStatus(endedAt)}</span>{' '}
+      <span>{formatTurnStatus(endedAt, interrupted)}</span>{' '}
       <DurationText {...getTurnDuration(startedAt, endedAt, now)} />
     </>
   );

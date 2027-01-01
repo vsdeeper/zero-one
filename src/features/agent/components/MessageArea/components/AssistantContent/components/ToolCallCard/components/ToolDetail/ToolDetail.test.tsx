@@ -699,7 +699,26 @@ describe('ToolDetail', () => {
         onApprove={onApprove}
       />,
     );
-    expect(view.getByText('用哪个方案？未作答')).toBeInTheDocument();
+    expect(view.getByText('用哪个方案？')).toBeInTheDocument();
+    expect(view.getByText('未作答')).toBeInTheDocument();
     expect(view.queryByText('原始结果')).toBeNull();
+  });
+
+  it('提问等待作答时不展示题目', () => {
+    const part: ChatPart = {
+      ...toolPart('ask_question'),
+      endedAt: null,
+      toolStatus: 'loading',
+      questions: [{ question: '用哪个方案？', options: [], multiSelect: false }],
+    };
+    const view = render(
+      <ToolDetail
+        part={part}
+        content={{ summary: [], items: [], text: [{ text: '原始结果' }] }}
+        onApprove={onApprove}
+      />,
+    );
+    expect(view.queryByText('用哪个方案？')).toBeNull();
+    expect(view.queryByText('等待回答…')).toBeNull();
   });
 });

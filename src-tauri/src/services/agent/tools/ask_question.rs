@@ -16,7 +16,7 @@ impl Tool for AskQuestion {
     }
 
     fn description(&self) -> &'static str {
-        "向用户展示一个或几个明确选项的问题并等待回答，回答会作为工具结果交回，本轮不会结束。只在需要用户在几个明确选项中选择时使用；开放式问题或能从工作区、对话中找到答案的问题不要提问。一次 1 到 5 题，每题 2 到 3 个选项，「其他」由界面固定提供；题目和选项写简短，题目尽量不超过 40 字，选项尽量不超过 20 字。选项只写内容，不要带 A、B、C 这类序号。只有某个选项明显更合理时才标推荐。不要与写文件、run_shell 或计划工具放在同一批调用。"
+        "向用户展示一个或几个明确选项的问题并等待回答，回答会作为工具结果交回，本轮不会结束。只在需要用户在几个明确选项中选择时使用；开放式问题或能从工作区、对话中找到答案的问题不要提问。一次 1 到 5 题，每题 2 到 4 个选项，「其他」由界面固定提供；题目和选项写简短，题目尽量不超过 40 字，选项尽量不超过 20 字。选项只写内容，不要带 A、B、C 这类序号。只有某个选项明显更合理时才标推荐。不要与写文件、run_shell 或计划工具放在同一批调用。"
     }
 
     fn parameters(&self) -> Value {
@@ -34,7 +34,7 @@ impl Tool for AskQuestion {
                             "options": {
                                 "type": "array",
                                 "minItems": 2,
-                                "maxItems": 3,
+                                "maxItems": 4,
                                 "items": {
                                     "type": "object",
                                     "properties": {
@@ -63,6 +63,9 @@ impl Tool for AskQuestion {
             Ok(questions) => questions,
             Err(output) => return output,
         };
+        ctx.interaction
+            .journal()
+            .record_questions(&ctx.call_id, questions.clone());
         if ctx.cancel.is_cancelled() {
             return ToolOutput::error("本轮已中断，提问已取消");
         }
@@ -80,6 +83,7 @@ impl Tool for AskQuestion {
                 "提问尚未展示，已有新的用户消息在等待处理；该消息会在当前工具批次结束后交给你。",
                 false,
                 true,
+                Vec::new(),
             );
         }
         let receiver = match ctx
@@ -99,12 +103,13 @@ impl Tool for AskQuestion {
         {
             QuestionWait::Answered(answers) => {
                 let text = format_answers(&questions, &answers);
-                question_output(&text, true, false)
+                question_output(&text, true, false, answers)
             }
             QuestionWait::EndedByMessage => question_output(
                 "用户没有在提问卡上作答，改用消息回复；这条消息会在当前工具批次结束后作为新的用户消息交给你，请按消息内容判断意图。",
                 false,
                 true,
+                Vec::new(),
             ),
             QuestionWait::Cancelled => {
                 let mut output = ToolOutput::error("本轮已中断，提问已取消");
@@ -118,11 +123,20 @@ impl Tool for AskQuestion {
     }
 }
 
-fn question_output(text: &str, answered: bool, ended_by_message: bool) -> ToolOutput {
-    ToolOutput::ok(text.to_string()).with_meta(ToolResultMetaDto::Question {
+fn question_output(
+    text: &str,
+    answered: bool,
+    ended_by_message: bool,
+    answers: Vec<crate::dto::agent::QuestionAnswerDto>,
+) -> ToolOutput {
+    let mut output = ToolOutput::ok(text.to_string()).with_meta(ToolResultMetaDto::Question {
         answered,
         ended_by_message,
-    })
+    });
+    if !answers.is_empty() {
+        output.question_answers = Some(answers);
+    }
+    output
 }
 
 /// 模型有时会把 A/B/C 写进选项，界面还会再标一次，这里先去掉这类前缀。
@@ -171,9 +185,9 @@ fn parse_questions(args: &Value) -> Result<Vec<QuestionDto>, ToolOutput> {
             .get("options")
             .and_then(Value::as_array)
             .ok_or_else(|| ToolOutput::error(format!("第 {number} 题缺少选项")))?;
-        if !(2..=3).contains(&options.len()) {
+        if !(2..=4).contains(&options.len()) {
             return Err(ToolOutput::error(format!(
-                "第 {number} 题必须有 2 到 3 个选项"
+                "第 {number} 题必须有 2 到 4 个选项"
             )));
         }
         let mut parsed = Vec::new();
@@ -245,7 +259,7 @@ mod tests {
     use crate::services::agent::interaction::InteractionBroker;
     use crate::services::agent::outside::OutsideAccess;
     use crate::services::agent::paths::AgentPaths;
-    use crate::services::agent::steer::{new_queue, SteerEntry, SteerSource};
+    use crate::services::agent::steer::{new_queue, SteerEntry};
     use tokio_util::sync::CancellationToken;
 
     fn context(
@@ -339,11 +353,10 @@ mod tests {
     async fn existing_steer_skips_showing_question() {
         let broker = Arc::new(InteractionBroker::new());
         let queue = new_queue();
-        queue.lock().await.push(SteerEntry {
-            id: "st-1".into(),
-            text: "我有别的问题".into(),
-            source: SteerSource::User,
-        });
+        queue
+            .lock()
+            .await
+            .push(SteerEntry::user("st-1", "我有别的问题"));
         let emitted = Arc::new(StdMutex::new(false));
         let emitted_clone = emitted.clone();
         let emit = Arc::new(move |event: AgentEventDto| {
@@ -388,11 +401,25 @@ mod tests {
         let output = parse_questions(&json!({
             "questions": [{
                 "question": "选哪个",
-                "options": [{ "label": "a" }, { "label": "b" }, { "label": "c" }, { "label": "d" }]
+                "options": [
+                    { "label": "a" },
+                    { "label": "b" },
+                    { "label": "c" },
+                    { "label": "d" },
+                    { "label": "e" }
+                ]
             }]
         }))
         .unwrap_err();
-        assert!(output.output.contains("2 到 3"));
+        assert!(output.output.contains("2 到 4"));
+        let questions = parse_questions(&json!({
+            "questions": [{
+                "question": "选哪个",
+                "options": [{ "label": "a" }, { "label": "b" }, { "label": "c" }, { "label": "d" }]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(questions[0].options.len(), 4);
         let output = parse_questions(&json!({
             "questions": [{
                 "question": "选哪个",

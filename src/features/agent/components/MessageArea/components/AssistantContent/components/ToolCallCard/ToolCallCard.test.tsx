@@ -96,7 +96,7 @@ describe('ToolCallCard', () => {
     expect(screen.getByText('以当前账号权限运行命令 · 120 秒超时终止')).toBeInTheDocument();
   });
 
-  it('提问默认展开，作答后先保持展开再自动收起', async () => {
+  it('提问等待时不展开题目，作答后先保持展开再自动收起', async () => {
     const waiting: ChatPart = {
       id: 'part-q',
       kind: 'tool',
@@ -119,7 +119,8 @@ describe('ToolCallCard', () => {
     };
     const onApprove = vi.fn(async () => undefined);
     const { rerender } = renderWithProviders(<ToolCallCard part={waiting} onApprove={onApprove} />);
-    expect(screen.getByText('先做哪个功能？等待回答…')).toBeInTheDocument();
+    expect(screen.getByText('提问')).toBeInTheDocument();
+    expect(screen.queryByText('先做哪个功能？')).not.toBeInTheDocument();
 
     rerender(
       <ToolCallCard
@@ -132,15 +133,14 @@ describe('ToolCallCard', () => {
         onApprove={onApprove}
       />,
     );
-    expect(screen.getByText('先做哪个功能？A. 简历模板')).toBeInTheDocument();
+    expect(screen.getByText('先做哪个功能？')).toBeInTheDocument();
+    expect(screen.getByText('A. 简历模板')).toBeInTheDocument();
     await act(async () => {
       await new Promise((resolve) => {
         window.setTimeout(resolve, AUTO_COLLAPSE_DELAY_MS);
       });
     });
-    await waitFor(() =>
-      expect(screen.queryByText('先做哪个功能？A. 简历模板')).not.toBeInTheDocument(),
-    );
+    await waitFor(() => expect(screen.queryByText('先做哪个功能？')).not.toBeInTheDocument());
   });
 
   it('命令成功结束后先保持展开再自动收起，失败时保持展开', async () => {

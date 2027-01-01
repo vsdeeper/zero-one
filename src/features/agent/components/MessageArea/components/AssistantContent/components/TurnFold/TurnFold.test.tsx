@@ -39,7 +39,7 @@ describe('TurnFold', () => {
     renderFold({ answerStarted: true });
     expect(screen.queryByText('过程内容')).not.toBeInTheDocument();
     expect(screen.getByText('答复正文')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '已完成 用时 2秒' })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: '已完成 2秒' })).toHaveAttribute(
       'aria-expanded',
       'false',
     );
@@ -76,7 +76,7 @@ describe('TurnFold', () => {
       streaming: true,
       answerStarted: false,
     });
-    const fold = screen.getByRole('button', { name: /工作中 用时/ });
+    const fold = screen.getByRole('button', { name: /工作中/ });
     await user.click(fold);
     expect(screen.queryByText('过程内容')).not.toBeInTheDocument();
     await user.click(fold);
@@ -97,10 +97,24 @@ describe('TurnFold', () => {
     expect(screen.getByText('答复正文')).toBeInTheDocument();
   });
 
+  it('中断的历史轮次标题显示已中断', () => {
+    renderWithProviders(
+      <TurnFold startedAt={0} endedAt={0} streaming={false} interrupted collapsible>
+        {(expanded) => (
+          <>
+            {expanded ? <div>过程内容</div> : null}
+            <div>答复正文</div>
+          </>
+        )}
+      </TurnFold>,
+    );
+    expect(screen.getByRole('button', { name: '已中断 0毫秒' })).toBeInTheDocument();
+  });
+
   it('等待审批时即使已有答复也保持展开', () => {
     renderFold({ answerStarted: true, forceExpanded: true });
     expect(screen.getByText('过程内容')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '已完成 用时 2秒' })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: '已完成 2秒' })).toHaveAttribute(
       'aria-expanded',
       'true',
     );

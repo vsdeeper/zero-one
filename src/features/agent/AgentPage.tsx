@@ -6,12 +6,14 @@ import PlanCards from './components/PlanCards';
 import PlanTabs from './components/PlanTabs';
 import QuestionCard from './components/QuestionCard';
 import SenderArea from './components/SenderArea';
+import { useWorkspaceGitBranch } from './hooks/use-workspace-git-branch';
 import type { AgentPageProps } from './types';
 import styles from './AgentPage.module.css';
 
 /** 聊天页：消息、工具调用、插话与模型选择 */
 export default function AgentPage({ chat, workspace, unavailable }: AgentPageProps) {
   const { message } = App.useApp();
+  const branch = useWorkspaceGitBranch(workspace, unavailable, chat.running);
   const hasModels = chat.modelOptions.length > 0;
   const inputDisabled = !hasModels || unavailable || !chat.sessionReady;
   const [hiddenPlanId, setHiddenPlanId] = useState<string>();
@@ -36,6 +38,7 @@ export default function AgentPage({ chat, workspace, unavailable }: AgentPagePro
         onApprove={chat.sessionReady ? chat.approve : async () => undefined}
         hasMore={chat.hasMoreHistory}
         onLoadMore={chat.loadMoreHistory}
+        resetKey={chat.workspaceId}
       />
       <PlanCards
         plan={planVisible && !questionOpen ? currentPlan : undefined}
@@ -73,6 +76,7 @@ export default function AgentPage({ chat, workspace, unavailable }: AgentPagePro
         sessionReady={chat.sessionReady}
         unavailable={unavailable}
         chatWorkspace={workspace?.kind === 'chat'}
+        branch={branch}
         hasModels={hasModels}
         cascaderOptions={chat.cascaderOptions}
         cascaderValue={chat.cascaderValue}

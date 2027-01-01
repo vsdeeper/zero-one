@@ -43,11 +43,13 @@ export default function WorkspaceList({
             <Flex align="center" justify="space-between" className={styles.groupTitle}>
               <span>{WORKSPACE_GROUP}</span>
               <Tooltip title="添加工作区">
+                {/* 文本按钮默认正文色，比分组标题更重 */}
                 <Button
                   type="text"
                   size="small"
                   shape="circle"
                   className={styles.add}
+                  styles={{ root: { color: 'inherit' } }}
                   icon={<PlusOutlined />}
                   aria-label="添加工作区"
                   onClick={(event) => {

@@ -407,6 +407,33 @@ impl WorkspaceService {
         Ok(())
     }
 
+    /// 读取可用工作区根目录，不更新最近打开时间。目录不可用时返回 None。
+    pub async fn available_root(&self, id: &str) -> AppResult<Option<PathBuf>> {
+        self.reject_if_swapping()?;
+        let _guard = self.guard.lock().await;
+        self.reject_if_swapping()?;
+        let pool = self.pool().await?;
+        let map = self.load_paths()?;
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(AppError::InvalidArgument("工作区 id 不能为空".into()));
+        }
+        let row = get_workspace(&pool, id)
+            .await?
+            .ok_or_else(|| AppError::InvalidArgument("工作区不存在".into()))?;
+        Self::reject_if_archived(&row)?;
+        if row.kind == KIND_CHAT {
+            self.restore_default_dir()?;
+        }
+        let Some(root) = self.mapped_root(&row, &map) else {
+            return Ok(None);
+        };
+        if !root.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(normalize_existing_dir(&root)?))
+    }
+
     /// 启动 agent 前确认工作区存在且根目录可用，返回规范化根目录
     pub async fn require_available(&self, id: &str) -> AppResult<PathBuf> {
         self.reject_if_swapping()?;
@@ -1259,5 +1286,62 @@ mod tests {
         let lower = added.root_path.to_lowercase();
         let err = fx.service.add(&lower).await.unwrap_err();
         assert!(err.to_string().contains("已经是工作区"));
+    }
+
+    #[tokio::test]
+    async fn available_root_does_not_touch_last_opened() {
+        let fx = fixture();
+        let project = mkdir(&fx.projects, "repo");
+        let added = fx.service.add(&project.to_string_lossy()).await.unwrap();
+        let pool = fx.service.db().get_pool().await.unwrap();
+        let before = get_workspace(&pool, &added.id).await.unwrap().unwrap();
+
+        let root = fx.service.available_root(&added.id).await.unwrap().unwrap();
+        assert!(root.is_dir());
+        let after = get_workspace(&pool, &added.id).await.unwrap().unwrap();
+        assert_eq!(after.last_opened_at, before.last_opened_at);
+
+        assert!(fx
+            .service
+            .available_root("from-other-device")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("不存在"));
+        assert!(fx
+            .service
+            .available_root("  ")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("不能为空"));
+    }
+
+    #[tokio::test]
+    async fn available_root_returns_none_when_directory_is_missing() {
+        let fx = fixture();
+        let pool = fx.service.db().get_pool_or_connect().await.unwrap();
+        fx.service.list().await.unwrap();
+        insert_workspace(
+            &pool,
+            &WorkspaceRow {
+                id: "from-other-device".into(),
+                name: "remote-project".into(),
+                kind: KIND_USER.to_string(),
+                settings: "{}".into(),
+                archived: 0,
+                created_at: now_millis(),
+                last_opened_at: now_millis(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fx.service
+                .available_root("from-other-device")
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

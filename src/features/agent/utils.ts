@@ -10,6 +10,7 @@ import type {
   ChatPartKind,
   ChatReasoningOption,
   QuestionDraft,
+  SteerChatMessage,
   UserChatMessage,
 } from './types';
 
@@ -192,10 +193,115 @@ export function capOutput(text: string, limit = 20000): string {
   return text.length <= limit ? text : text.slice(text.length - limit);
 }
 
+/** 工具结果是否表示本轮被中断或取消，而不是正常跑完 */
+export function isInterruptedToolOutput(output: string | undefined): boolean {
+  if (!output) return false;
+  return output.startsWith('本轮已中断') || output === '已取消';
+}
+
+/** 助手消息里是否已有中断或取消的工具结果 */
+export function hasInterruptedTools(parts: ChatPart[]): boolean {
+  return parts.some((part) => part.kind === 'tool' && isInterruptedToolOutput(part.output));
+}
+
+/** 把工具结果写回对应调用；插话会把同一轮拆成多段助手消息，结果可能落在后一段 */
+function applyToolResult(
+  messages: ChatMessage[],
+  assistant: AssistantChatMessage | undefined,
+  callId: string,
+  output: string | undefined,
+  isError: boolean | null,
+) {
+  const apply = (message: ChatMessage | undefined) => {
+    if (message?.role !== 'assistant') return false;
+    const part = message.parts.find((entry) => entry.kind === 'tool' && entry.callId === callId);
+    if (!part) return false;
+    part.output = output;
+    part.toolStatus = isError ? 'error' : 'success';
+    return true;
+  };
+  if (apply(assistant)) return;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (apply(messages[index])) return;
+  }
+}
+
+/** 进行中的一轮没有落库时间，从恢复时刻重新计时，避免标题停在已完成且用时为 0 */
+function resumeActiveAssistant(message: AssistantChatMessage, now: number): AssistantChatMessage {
+  const last = message.parts.length - 1;
+  return {
+    ...message,
+    streaming: true,
+    startedAt: now,
+    endedAt: null,
+    parts: message.parts.map((part, index) => {
+      const runningTool = part.kind === 'tool' && (part.toolStatus ?? 'loading') === 'loading';
+      // 已结束的工具保持原来的结束时间，避免恢复后耗时重新累计
+      const openTail = index === last && part.kind !== 'tool';
+      if (!runningTool && !openTail) return part;
+      return { ...part, startedAt: now, endedAt: null };
+    }),
+  };
+}
+
+/** 条目落库时间；旧数据或测试缺省时记 0 */
+function itemCreatedAt(item: AgentItemDto): number {
+  return item.createdAt > 0 ? item.createdAt : 0;
+}
+
+/** 段开始时间；没有单独起止时回落到写入时间 */
+function itemStartedAt(item: AgentItemDto): number {
+  return item.startedAt && item.startedAt > 0 ? item.startedAt : itemCreatedAt(item);
+}
+
+/** 段结束时间；没有单独起止时回落到开始时间 */
+function itemEndedAt(item: AgentItemDto): number {
+  return item.endedAt && item.endedAt > 0 ? item.endedAt : itemStartedAt(item);
+}
+
+/** 工具执行开始时间；没有落库执行起点时记 0，避免把写入时间当成执行耗时 */
+function toolStartedAt(item: AgentItemDto): number {
+  return item.startedAt && item.startedAt > 0 ? item.startedAt : 0;
+}
+
+/** 工具执行结束时间；没有落库终点时保持空 */
+function toolEndedAt(item: AgentItemDto): number | null {
+  return item.endedAt && item.endedAt > 0 ? item.endedAt : null;
+}
+
+/** 把历史条目上的提问、审批和执行起止补到工具片段上 */
+function applyHistoryToolMeta(part: ChatPart, item: AgentItemDto) {
+  const startedAt = toolStartedAt(item);
+  const endedAt = toolEndedAt(item);
+  if (startedAt > 0) part.startedAt = startedAt;
+  if (endedAt != null) part.endedAt = endedAt;
+  if (item.questions) part.questions = item.questions;
+  if (item.approval) part.approval = item.approval;
+  if (item.approvalStatus) part.approvalStatus = item.approvalStatus;
+  if (item.questionAnswers) part.questionAnswers = item.questionAnswers;
+  if (item.questionEndedByMessage) part.questionEndedByMessage = true;
+}
+
+/** 新一段开始时，把上一段的结束时间补到这一刻 */
+function closePreviousPart(assistant: AssistantChatMessage, at: number) {
+  const last = assistant.parts[assistant.parts.length - 1];
+  if (!last || at <= 0) return;
+  if (last.endedAt == null || last.endedAt === last.startedAt || last.endedAt === 0) {
+    last.endedAt = at;
+  }
+}
+
 /** 把落库条目还原成消息流；系统说明与隐藏工具结果不展示 */
-export function itemsToMessages(items: AgentItemDto[], activeTurn?: number | null): ChatMessage[] {
+export function itemsToMessages(
+  items: AgentItemDto[],
+  activeTurn?: number | null,
+  now = Date.now(),
+): ChatMessage[] {
   const messages: ChatMessage[] = [];
   let assistant: AssistantChatMessage | undefined;
+  let assistantTurn: number | undefined;
+  let turnStartedAt = 0;
+  let assistantLastAt = 0;
   const hiddenCalls = new Set(
     items
       .filter((item) => item.kind === 'toolResult' && item.hidden && item.callId)
@@ -204,14 +310,39 @@ export function itemsToMessages(items: AgentItemDto[], activeTurn?: number | nul
   const closeAssistant = () => {
     if (!assistant) return;
     assistant.streaming = false;
-    assistant.endedAt = assistant.endedAt ?? assistant.startedAt;
+    const endedAt = assistantLastAt || assistant.startedAt;
+    assistant.endedAt = endedAt;
+    closePreviousPart(assistant, endedAt);
+    const last = assistant.parts[assistant.parts.length - 1];
+    if (last && (last.endedAt == null || last.endedAt === 0)) {
+      last.endedAt = endedAt;
+    }
+    // 重启后未配对调用会补上中断结果，标题不能再写成已完成
+    if (hasInterruptedTools(assistant.parts)) assistant.interrupted = true;
     messages.push(assistant);
     assistant = undefined;
+    assistantTurn = undefined;
+    assistantLastAt = 0;
   };
   for (const item of items) {
     if (item.kind === 'system') continue;
     if (item.kind === 'user') {
       closeAssistant();
+      if (item.steerId) {
+        const steer: SteerChatMessage = {
+          id: `item-${item.seq}`,
+          role: 'system',
+          steerId: item.steerId,
+          content: item.text ?? '',
+          status: 'injected',
+          waitingApproval: item.waitingApproval,
+          endsQuestion: item.endsQuestion,
+          streaming: false,
+        };
+        messages.push(steer);
+        continue;
+      }
+      turnStartedAt = itemCreatedAt(item);
       const user: UserChatMessage = {
         id: `item-${item.seq}`,
         role: 'user',
@@ -223,56 +354,87 @@ export function itemsToMessages(items: AgentItemDto[], activeTurn?: number | nul
     }
     if (item.kind === 'toolCall' && item.callId && hiddenCalls.has(item.callId)) continue;
     if (item.kind === 'toolResult' && item.hidden) continue;
+    const at = itemCreatedAt(item);
+    const startedAt = itemStartedAt(item);
+    const endedAt = itemEndedAt(item);
     if (!assistant) {
+      const turnStart = turnStartedAt || startedAt;
       assistant = {
         id: `turn-${item.turnId}-${item.seq}`,
         role: 'assistant',
         parts: [],
         streaming: false,
-        startedAt: 0,
-        endedAt: 0,
+        startedAt: turnStart,
+        endedAt: turnStart,
       };
+      assistantTurn = item.turnId;
     }
     if (item.kind === 'reasoning' && item.text) {
+      closePreviousPart(assistant, startedAt);
       assistant.parts.push({
         id: `item-${item.seq}`,
         kind: 'reasoning',
         text: item.text,
-        startedAt: 0,
-        endedAt: 0,
+        startedAt,
+        endedAt,
       });
+      assistantLastAt = endedAt || at || assistantLastAt;
     } else if (item.kind === 'assistantText' && item.text) {
+      closePreviousPart(assistant, startedAt);
       assistant.parts.push({
         id: `item-${item.seq}`,
         kind: 'text',
         text: item.text,
-        startedAt: 0,
-        endedAt: 0,
+        startedAt,
+        endedAt,
       });
+      assistantLastAt = endedAt || at || assistantLastAt;
     } else if (item.kind === 'toolCall') {
-      assistant.parts.push({
+      closePreviousPart(assistant, at || startedAt);
+      const toolPart: ChatPart = {
         id: `item-${item.seq}`,
         kind: 'tool',
         text: '',
-        startedAt: 0,
-        endedAt: 0,
+        startedAt: toolStartedAt(item),
+        endedAt: toolEndedAt(item),
         callId: item.callId ?? undefined,
         name: item.name ?? undefined,
         arguments: item.arguments ?? undefined,
         toolStatus: item.turnId === activeTurn ? 'loading' : 'error',
         output: item.turnId === activeTurn ? undefined : '本轮已中断',
-      });
+      };
+      applyHistoryToolMeta(toolPart, item);
+      assistant.parts.push(toolPart);
+      assistantLastAt = toolEndedAt(item) || at || assistantLastAt;
     } else if (item.kind === 'toolResult' && item.callId) {
-      const part = assistant.parts.find(
-        (entry) => entry.kind === 'tool' && entry.callId === item.callId,
-      );
-      if (part) {
-        part.output = item.output ?? undefined;
-        part.toolStatus = item.isError ? 'error' : 'success';
+      applyToolResult(messages, assistant, item.callId, item.output ?? undefined, item.isError);
+      const owner = assistant.parts.some(
+        (part) => part.kind === 'tool' && part.callId === item.callId,
+      )
+        ? assistant
+        : [...messages]
+            .reverse()
+            .find(
+              (message) =>
+                message.role === 'assistant' &&
+                message.parts.some((part) => part.kind === 'tool' && part.callId === item.callId),
+            );
+      if (owner?.role === 'assistant') {
+        const part = owner.parts.find(
+          (entry) => entry.kind === 'tool' && entry.callId === item.callId,
+        );
+        if (part) applyHistoryToolMeta(part, item);
       }
+      assistantLastAt = at || assistantLastAt;
     }
   }
+  const resumeTurn = assistantTurn;
   closeAssistant();
+  const last = messages[messages.length - 1];
+  // 只有当前页最后一条仍是进行中的助手消息时才恢复输出中，避免加载更早历史时把旧回复标成工作中
+  if (activeTurn != null && resumeTurn === activeTurn && last?.role === 'assistant') {
+    messages[messages.length - 1] = resumeActiveAssistant(last, now);
+  }
   return messages;
 }
 

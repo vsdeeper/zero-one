@@ -1,5 +1,5 @@
 .page {
   height: 100%;
   min-height: 0;
-  padding: var(--app-padding-md) var(--app-padding-lg);
+  padding: var(--app-padding-sm) var(--app-padding-md);
 }

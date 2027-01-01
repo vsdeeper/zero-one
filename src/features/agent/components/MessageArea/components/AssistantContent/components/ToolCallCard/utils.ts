@@ -16,8 +16,18 @@ import type {
   ToolTextSegment,
 } from './types';
 
+/** 提问仍在等用户在提问卡上作答；改用消息回复后不再视为等待 */
+export function isQuestionWaiting(part: ChatPart): boolean {
+  return (
+    part.name === 'ask_question' &&
+    (part.toolStatus ?? 'loading') === 'loading' &&
+    !part.questionEndedByMessage
+  );
+}
+
 /** 工具调用是否处于需要计时的执行阶段；等待审批和未获批准的调用不计时 */
 export function isToolTiming(part: ChatPart): boolean {
+  if (part.startedAt <= 0) return false;
   if (part.approval) return part.approvalStatus === 'allowed';
   // 命令都要先审批，审批到达前还没有开始执行
   return !(part.name === 'run_shell' && part.endedAt == null);
@@ -792,7 +802,11 @@ function formatToolContentBody({
 
 /** 与 ToolDetail 的展示内容保持一致，决定卡片是否需要展开入口 */
 export function hasToolDetail(part: ChatPart, content: ToolContent): boolean {
-  if (part.approval || part.name === 'run_shell' || part.name === 'ask_question') return true;
+  if (part.approval || part.name === 'run_shell') return true;
+  // 等待作答时题目在输入框上方的提问卡，时间线里不再展开一份
+  if (part.name === 'ask_question') {
+    return !isQuestionWaiting(part) && Boolean(part.questions?.length);
+  }
   return hasToolResultDetails(part.name, content);
 }
 

@@ -43,3 +43,15 @@ pub async fn workspace_relocate(
 ) -> AppResult<WorkspaceDto> {
     state.workspaces.relocate(&id, &root_path).await
 }
+
+/// 读取工作区当前 git 分支；没有仓库或没有分支时返回空
+#[tauri::command]
+pub async fn workspace_git_branch(
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<Option<String>> {
+    let Some(root) = state.workspaces.available_root(&id).await? else {
+        return Ok(None);
+    };
+    Ok(crate::services::git::current_branch(&root))
+}

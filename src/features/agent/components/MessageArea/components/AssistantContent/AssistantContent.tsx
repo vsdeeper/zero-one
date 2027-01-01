@@ -20,6 +20,7 @@ function AssistantContent({
   startedAt,
   endedAt,
   limitReached,
+  interrupted,
   onApprove,
 }: AssistantContentProps) {
   // 有可收起的过程内容时，外层标题才提供折叠
@@ -37,6 +38,7 @@ function AssistantContent({
       startedAt={startedAt}
       endedAt={endedAt}
       streaming={streaming}
+      interrupted={interrupted}
       collapsible={collapsible}
       answerStarted={answerStarted}
       forceExpanded={forceExpanded}
@@ -76,7 +78,7 @@ function AssistantContent({
                     content: { marginTop: 0, paddingInlineStart: 0, borderInlineStart: 0 },
                   }}
                   title={
-                    <Flex component="span" align="center" gap="var(--app-margin-xs)">
+                    <Flex component="span" align="center" gap="var(--app-margin-xxs)">
                       <span>思考了</span> <DurationText {...formatThinkDuration(part, now)} />
                     </Flex>
                   }

@@ -28,3 +28,8 @@ export function removeWorkspace(id: string): Promise<void> {
 export function relocateWorkspace(id: string, rootPath: string): Promise<WorkspaceDto> {
   return call<WorkspaceDto>(Command.WorkspaceRelocate, { id, rootPath });
 }
+
+/** 读取工作区当前 git 分支；没有仓库或没有分支时返回 null */
+export function getWorkspaceGitBranch(id: string): Promise<string | null> {
+  return call<string | null>(Command.WorkspaceGitBranch, { id });
+}

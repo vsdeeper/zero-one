@@ -110,6 +110,8 @@ pub struct ToolOutput {
     pub meta: Option<ToolResultMetaDto>,
     /// 不展示的调用（前置拒绝、超时后被跳过）不广播工具事件
     pub hidden: bool,
+    /// 提问卡结构化作答，写入条目供历史还原
+    pub question_answers: Option<Vec<crate::dto::agent::QuestionAnswerDto>>,
 }
 
 impl ToolOutput {
@@ -119,6 +121,7 @@ impl ToolOutput {
             is_error: false,
             meta: None,
             hidden: false,
+            question_answers: None,
         }
     }
 
@@ -128,6 +131,7 @@ impl ToolOutput {
             is_error: true,
             meta: None,
             hidden: false,
+            question_answers: None,
         }
     }
 
@@ -137,6 +141,7 @@ impl ToolOutput {
             is_error: true,
             meta: None,
             hidden: true,
+            question_answers: None,
         }
     }
 
