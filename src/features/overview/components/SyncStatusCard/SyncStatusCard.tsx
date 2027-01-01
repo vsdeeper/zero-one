@@ -102,9 +102,7 @@ export default function SyncStatusCard() {
             <Typography.Text className={styles.value} ellipsis={{ tooltip: data?.remoteDataDir }}>
               {data?.remoteDataDir || NOT_CONFIGURED_TEXT}
             </Typography.Text>
-            <Button type="link" onClick={handlePickDirectory}>
-              {PICK_DIR_TEXT}
-            </Button>
+            <Typography.Link onClick={handlePickDirectory}>{PICK_DIR_TEXT}</Typography.Link>
           </Flex>
 
           {data && !remoteConfigured ? (

@@ -6,7 +6,7 @@ import type { PlanCardsProps } from './types';
 
 const pendingPlan = {
   id: 'p1',
-  workspaceId: 'default',
+  workspaceId: 'chat',
   title: '修复同步',
   summary: '按步骤处理',
   status: 'pending' as const,

@@ -23,12 +23,14 @@ pub const SYNCABLE_DIR_NAME: &str = "data";
 pub const ASSETS_DIR_NAME: &str = "assets";
 /// 用户数据根目录名，位于家目录下
 pub const USER_DATA_DIR_NAME: &str = ".zeroone";
-/// 默认工作区所在的目录名，位于用户数据根下
+/// 聊天根目录所在的目录名，位于用户数据根下
 pub const WORKSPACES_DIR_NAME: &str = "workspaces";
 /// 本机计划正文目录，不参与同步。
 pub const PLANS_DIR_NAME: &str = "plans";
-/// 默认工作区目录名
-pub const DEFAULT_WORKSPACE_DIR_NAME: &str = "default";
+/// 聊天根目录名
+pub const CHAT_WORKSPACE_DIR_NAME: &str = "chat";
+/// 改名前的内置工作区目录名与 id，启动时迁到 chat
+const LEGACY_DEFAULT_DIR_NAME: &str = "default";
 /// 用户工作区本机路径映射，放在应用数据根，不参与同步
 pub const WORKSPACES_FILE_NAME: &str = "workspaces.json";
 
@@ -66,8 +68,8 @@ pub struct ResolvedPaths {
     pub sync_path: PathBuf,
     /// 用户工作区本机路径映射，固定在应用数据根
     pub workspaces_path: PathBuf,
-    /// 默认工作区根目录：`<用户数据根>/workspaces/default/`
-    pub default_workspace_dir: PathBuf,
+    /// 聊天根目录：`<用户数据根>/workspaces/chat/`
+    pub chat_workspace_dir: PathBuf,
     /// 本机计划正文：`<用户数据根>/plans/`
     pub plans_dir: PathBuf,
 }
@@ -75,6 +77,25 @@ pub struct ResolvedPaths {
 fn create_dir(path: &Path, label: &str) -> AppResult<()> {
     fs::create_dir_all(path)
         .map_err(|err| AppError::Config(format!("创建{label} {} 失败: {err}", path.display())))
+}
+
+/// 目标还不存在时把旧目录改名为新目录；两边都在则保留新目录，避免覆盖已有文件
+fn adopt_legacy_dir(legacy: &Path, current: &Path) -> AppResult<()> {
+    if current.exists() || !legacy.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = current.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            AppError::Config(format!("创建目录 {} 失败: {err}", parent.display()))
+        })?;
+    }
+    fs::rename(legacy, current).map_err(|err| {
+        AppError::Config(format!(
+            "迁移目录 {} 到 {} 失败: {err}",
+            legacy.display(),
+            current.display()
+        ))
+    })
 }
 
 /// 解析路径：库在 `<用户数据根>/data/app.db`，本机设置、sync.json 与 workspaces.json 在应用数据根。
@@ -87,17 +108,24 @@ pub fn resolve_paths(app_dir: &Path, user_dir: &Path) -> AppResult<ResolvedPaths
     create_dir(&data_dir, "可同步数据目录")?;
     let assets_dir = data_dir.join(ASSETS_DIR_NAME);
     create_dir(&assets_dir, "对话资源目录")?;
-    let default_workspace_dir = user_dir
-        .join(WORKSPACES_DIR_NAME)
-        .join(DEFAULT_WORKSPACE_DIR_NAME);
-    create_dir(&default_workspace_dir, "默认工作区目录")?;
+    let workspaces_root = user_dir.join(WORKSPACES_DIR_NAME);
+    let chat_workspace_dir = workspaces_root.join(CHAT_WORKSPACE_DIR_NAME);
+    adopt_legacy_dir(
+        &workspaces_root.join(LEGACY_DEFAULT_DIR_NAME),
+        &chat_workspace_dir,
+    )?;
+    create_dir(&chat_workspace_dir, "聊天目录")?;
     let plans_dir = user_dir.join(PLANS_DIR_NAME);
+    adopt_legacy_dir(
+        &plans_dir.join(LEGACY_DEFAULT_DIR_NAME),
+        &plans_dir.join(CHAT_WORKSPACE_DIR_NAME),
+    )?;
     Ok(ResolvedPaths {
         target: DbTarget::File(data_dir.join(DB_FILE_NAME)),
         sync_path: app_dir.join(SYNC_FILE_NAME),
         workspaces_path: app_dir.join(WORKSPACES_FILE_NAME),
         assets_dir,
-        default_workspace_dir,
+        chat_workspace_dir,
         plans_dir,
         data_dir,
         app_dir,
@@ -139,12 +167,12 @@ mod tests {
         assert_eq!(paths.sync_path, app_dir.join(SYNC_FILE_NAME));
         assert_eq!(paths.workspaces_path, app_dir.join(WORKSPACES_FILE_NAME));
         assert_eq!(
-            paths.default_workspace_dir,
+            paths.chat_workspace_dir,
             user_dir
                 .join(WORKSPACES_DIR_NAME)
-                .join(DEFAULT_WORKSPACE_DIR_NAME)
+                .join(CHAT_WORKSPACE_DIR_NAME)
         );
-        assert!(paths.default_workspace_dir.is_dir());
+        assert!(paths.chat_workspace_dir.is_dir());
         let _ = fs::remove_dir_all(app_dir.parent().unwrap());
     }
 
@@ -174,5 +202,34 @@ mod tests {
         );
         let _ = fs::remove_dir_all(app_dir.parent().unwrap());
         let _ = fs::remove_file(&user_dir);
+    }
+
+    /// 旧版把聊天文件和计划放在 default 下，启动时应搬到 chat 并保留内容
+    #[test]
+    fn adopts_legacy_default_workspace_and_plan_dirs() {
+        let (app_dir, user_dir) = temp_pair("legacy-chat");
+        let legacy_workspace = user_dir
+            .join(WORKSPACES_DIR_NAME)
+            .join(LEGACY_DEFAULT_DIR_NAME);
+        let legacy_plans = user_dir.join(PLANS_DIR_NAME).join(LEGACY_DEFAULT_DIR_NAME);
+        fs::create_dir_all(&legacy_workspace).unwrap();
+        fs::create_dir_all(&legacy_plans).unwrap();
+        fs::write(legacy_workspace.join("note.txt"), b"keep-file").unwrap();
+        fs::write(legacy_plans.join("p1.md"), b"keep-plan").unwrap();
+
+        let paths = resolve_paths(&app_dir, &user_dir).unwrap();
+
+        assert!(paths.chat_workspace_dir.join("note.txt").is_file());
+        assert_eq!(
+            fs::read(paths.chat_workspace_dir.join("note.txt")).unwrap(),
+            b"keep-file"
+        );
+        assert_eq!(
+            fs::read(paths.plans_dir.join(CHAT_WORKSPACE_DIR_NAME).join("p1.md")).unwrap(),
+            b"keep-plan"
+        );
+        assert!(!legacy_workspace.exists());
+        assert!(!legacy_plans.exists());
+        let _ = fs::remove_dir_all(app_dir.parent().unwrap());
     }
 }

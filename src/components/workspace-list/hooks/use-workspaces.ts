@@ -93,7 +93,7 @@ export function useWorkspaces(onSelect: (id: string | undefined) => void) {
       const list = await reload();
       if (!list) return;
       if (currentId === id) {
-        const fallback = list.find((item) => item.kind === 'default') ?? list[0];
+        const fallback = list.find((item) => item.kind === 'chat') ?? list[0];
         choose(fallback?.id);
       }
     } catch (error) {

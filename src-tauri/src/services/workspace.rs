@@ -18,9 +18,9 @@ use crate::db::workspaces::{
 use crate::dto::workspace::{WorkspaceDto, WorkspaceKind};
 use crate::error::{AppError, AppResult};
 
-pub const DEFAULT_WORKSPACE_NAME: &str = "聊天";
-pub const DEFAULT_WORKSPACE_ID: &str = "default";
-const KIND_DEFAULT: &str = "default";
+pub const CHAT_WORKSPACE_NAME: &str = "聊天";
+pub const CHAT_WORKSPACE_ID: &str = "chat";
+const KIND_CHAT: &str = "chat";
 const KIND_USER: &str = "user";
 
 /// 用户工作区 id 到本机路径的映射，只由本服务写入
@@ -111,13 +111,13 @@ impl WorkspaceService {
 
     /// 默认工作区目录由应用托管；登记在而目录丢失时重建空目录
     fn restore_default_dir(&self) -> AppResult<()> {
-        if self.paths.default_workspace_dir.is_dir() {
+        if self.paths.chat_workspace_dir.is_dir() {
             return Ok(());
         }
-        fs::create_dir_all(&self.paths.default_workspace_dir).map_err(|err| {
+        fs::create_dir_all(&self.paths.chat_workspace_dir).map_err(|err| {
             AppError::Config(format!(
-                "创建默认工作区目录 {} 失败: {err}",
-                self.paths.default_workspace_dir.display()
+                "创建聊天目录 {} 失败: {err}",
+                self.paths.chat_workspace_dir.display()
             ))
         })?;
         Ok(())
@@ -126,11 +126,11 @@ impl WorkspaceService {
     /// 首次启动创建默认工作区登记及其目录；登记已存在时若目录丢失则重建
     async fn ensure_default(&self, pool: &crate::db::DbPool) -> AppResult<()> {
         let rows = list_workspaces(pool).await?;
-        if let Some(row) = rows.iter().find(|row| row.kind == KIND_DEFAULT) {
+        if let Some(row) = rows.iter().find(|row| row.kind == KIND_CHAT) {
             self.restore_default_dir()?;
             // 默认工作区名称由应用管理，已有登记跟上当前展示名
-            if row.name != DEFAULT_WORKSPACE_NAME {
-                update_workspace_name(pool, &row.id, DEFAULT_WORKSPACE_NAME).await?;
+            if row.name != CHAT_WORKSPACE_NAME {
+                update_workspace_name(pool, &row.id, CHAT_WORKSPACE_NAME).await?;
             }
             return Ok(());
         }
@@ -139,9 +139,9 @@ impl WorkspaceService {
         insert_workspace(
             pool,
             &WorkspaceRow {
-                id: DEFAULT_WORKSPACE_ID.to_string(),
-                name: DEFAULT_WORKSPACE_NAME.to_string(),
-                kind: KIND_DEFAULT.to_string(),
+                id: CHAT_WORKSPACE_ID.to_string(),
+                name: CHAT_WORKSPACE_NAME.to_string(),
+                kind: KIND_CHAT.to_string(),
                 settings: "{}".to_string(),
                 archived: 0,
                 created_at: now,
@@ -191,8 +191,8 @@ impl WorkspaceService {
     }
 
     fn mapped_root(&self, row: &WorkspaceRow, map: &WorkspacePathMap) -> Option<PathBuf> {
-        if row.kind == KIND_DEFAULT {
-            return Some(self.paths.default_workspace_dir.clone());
+        if row.kind == KIND_CHAT {
+            return Some(self.paths.chat_workspace_dir.clone());
         }
         map.paths.get(&row.id).map(PathBuf::from)
     }
@@ -268,8 +268,8 @@ impl WorkspaceService {
         let row = get_workspace(&pool, id.trim())
             .await?
             .ok_or_else(|| AppError::InvalidArgument("工作区不存在".into()))?;
-        if row.kind == KIND_DEFAULT {
-            return Err(AppError::InvalidArgument("默认工作区不可归档".into()));
+        if row.kind == KIND_CHAT {
+            return Err(AppError::InvalidArgument("聊天不能归档".into()));
         }
         if row.archived != 0 {
             return Ok(());
@@ -305,8 +305,8 @@ impl WorkspaceService {
         let row = get_workspace(&pool, id.trim())
             .await?
             .ok_or_else(|| AppError::InvalidArgument("工作区不存在".into()))?;
-        if row.kind == KIND_DEFAULT {
-            return Err(AppError::InvalidArgument("默认工作区不可移除".into()));
+        if row.kind == KIND_CHAT {
+            return Err(AppError::InvalidArgument("聊天不能删除".into()));
         }
         let original = self.load_paths()?;
         self.reject_if_swapping()?;
@@ -360,10 +360,8 @@ impl WorkspaceService {
         let row = get_workspace(&pool, id.trim())
             .await?
             .ok_or_else(|| AppError::InvalidArgument("工作区不存在".into()))?;
-        if row.kind == KIND_DEFAULT {
-            return Err(AppError::InvalidArgument(
-                "默认工作区不可重新指定路径".into(),
-            ));
+        if row.kind == KIND_CHAT {
+            return Err(AppError::InvalidArgument("聊天不能重新指定路径".into()));
         }
         Self::reject_if_archived(&row)?;
         let root = self.validate_candidate(root_path)?;
@@ -424,19 +422,17 @@ impl WorkspaceService {
             .await?
             .ok_or_else(|| AppError::InvalidArgument("工作区不存在".into()))?;
         Self::reject_if_archived(&row)?;
-        if row.kind == KIND_DEFAULT {
+        if row.kind == KIND_CHAT {
             self.restore_default_dir()?;
         }
         let Some(root) = self.mapped_root(&row, &map) else {
-            return Err(AppError::InvalidArgument(format!(
-                "工作区 {} 不可用，尚未指定本机路径，请重新指定路径",
-                row.name
+            return Err(AppError::InvalidArgument(Self::unavailable_message(
+                &row, true,
             )));
         };
         if !root.is_dir() {
-            return Err(AppError::InvalidArgument(format!(
-                "工作区 {} 不可用，目录已被移动或删除，请重新指定路径",
-                row.name
+            return Err(AppError::InvalidArgument(Self::unavailable_message(
+                &row, false,
             )));
         }
         touch_workspace(&pool, &row.id, now_millis()).await?;
@@ -469,16 +465,15 @@ impl WorkspaceService {
             return Err(AppError::InvalidArgument("工作区不存在".into()));
         };
         Self::reject_if_archived(row)?;
-        if row.kind == KIND_DEFAULT {
+        if row.kind == KIND_CHAT {
             self.restore_default_dir()?;
         }
         let root = self
             .mapped_root(row, &map)
             .ok_or_else(|| AppError::InvalidArgument("工作区不存在".into()))?;
         if !root.is_dir() {
-            return Err(AppError::InvalidArgument(format!(
-                "工作区 {} 不可用，目录已被移动或删除，请重新指定路径",
-                row.name
+            return Err(AppError::InvalidArgument(Self::unavailable_message(
+                row, false,
             )));
         }
         normalize_existing_dir(&root)
@@ -533,14 +528,20 @@ impl WorkspaceService {
             }
             let existing = normalize_for_compare(&existing_root);
             if paths_equal(root, &existing) {
-                return Err(AppError::InvalidArgument(format!(
-                    "这个目录已经是工作区 {name}，请换一个目录"
-                )));
+                let message = if id == CHAT_WORKSPACE_ID {
+                    "这个目录已经是聊天的目录，请换一个目录".to_string()
+                } else {
+                    format!("这个目录已经是工作区 {name}，请换一个目录")
+                };
+                return Err(AppError::InvalidArgument(message));
             }
             if is_same_or_within(root, &existing) || is_same_or_within(&existing, root) {
-                return Err(AppError::InvalidArgument(format!(
-                    "这个目录和工作区 {name} 有重叠，请换一个目录"
-                )));
+                let message = if id == CHAT_WORKSPACE_ID {
+                    "这个目录和聊天的目录有重叠，请换一个目录".to_string()
+                } else {
+                    format!("这个目录和工作区 {name} 有重叠，请换一个目录")
+                };
+                return Err(AppError::InvalidArgument(message));
             }
         }
         Ok(())
@@ -584,6 +585,24 @@ impl WorkspaceService {
         Ok(())
     }
 
+    /// 工作区根目录不可用时的提示；聊天不能重新指定路径，只说明目录不可用
+    fn unavailable_message(row: &WorkspaceRow, missing_path: bool) -> String {
+        if row.kind == KIND_CHAT {
+            return "聊天目录不可用，请稍后重试".into();
+        }
+        if missing_path {
+            format!(
+                "工作区 {} 不可用，尚未指定本机路径，请重新指定路径",
+                row.name
+            )
+        } else {
+            format!(
+                "工作区 {} 不可用，目录已被移动或删除，请重新指定路径",
+                row.name
+            )
+        }
+    }
+
     fn to_dto(&self, row: &WorkspaceRow, map: &WorkspacePathMap) -> WorkspaceDto {
         let root = self.mapped_root(row, map);
         let available = root.as_ref().is_some_and(|path| path.is_dir());
@@ -594,8 +613,8 @@ impl WorkspaceService {
                 .as_ref()
                 .map(|path| path_to_string(path))
                 .unwrap_or_default(),
-            kind: if row.kind == KIND_DEFAULT {
-                WorkspaceKind::Default
+            kind: if row.kind == KIND_CHAT {
+                WorkspaceKind::Chat
             } else {
                 WorkspaceKind::User
             },
@@ -747,11 +766,11 @@ mod tests {
         let fx = fixture();
         let list = fx.service.list().await.unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, DEFAULT_WORKSPACE_ID);
-        assert_eq!(list[0].kind, WorkspaceKind::Default);
-        assert_eq!(list[0].name, DEFAULT_WORKSPACE_NAME);
+        assert_eq!(list[0].id, CHAT_WORKSPACE_ID);
+        assert_eq!(list[0].kind, WorkspaceKind::Chat);
+        assert_eq!(list[0].name, CHAT_WORKSPACE_NAME);
         assert!(list[0].available);
-        assert!(fx.user_dir.join("workspaces").join("default").is_dir());
+        assert!(fx.user_dir.join("workspaces").join("chat").is_dir());
         assert!(fx.user_dir.join("data").join("app.db").is_file());
         assert!(fx.user_dir.join("data").join("assets").is_dir());
         assert!(!fx.app_dir.join("app.db").exists());
@@ -766,7 +785,7 @@ mod tests {
         assert!(!columns.iter().any(|name| name == "root_path"));
 
         let err = fx.service.remove(&list[0].id).await.unwrap_err();
-        assert!(err.to_string().contains("不可移除"));
+        assert!(err.to_string().contains("不能删除"));
 
         let other = mkdir(&fx.projects, "other");
         let err = fx
@@ -774,7 +793,7 @@ mod tests {
             .relocate(&list[0].id, &other.to_string_lossy())
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("不可重新指定路径"));
+        assert!(err.to_string().contains("不能重新指定路径"));
     }
 
     #[tokio::test]
@@ -782,20 +801,20 @@ mod tests {
         let fx = fixture();
         fx.service.list().await.unwrap();
         let pool = fx.service.db().get_pool().await.unwrap();
-        update_workspace_name(&pool, DEFAULT_WORKSPACE_ID, "默认工作区")
+        update_workspace_name(&pool, CHAT_WORKSPACE_ID, "默认工作区")
             .await
             .unwrap();
         fx.service.invalidate_default_ready().await;
         let list = fx.service.list().await.unwrap();
-        assert_eq!(list[0].name, DEFAULT_WORKSPACE_NAME);
+        assert_eq!(list[0].name, CHAT_WORKSPACE_NAME);
     }
 
     #[tokio::test]
-    async fn missing_default_workspace_dir_is_recreated() {
+    async fn missing_chat_workspace_dir_is_recreated() {
         let fx = fixture();
         let list = fx.service.list().await.unwrap();
         let default_id = list[0].id.clone();
-        let dir = fx.user_dir.join("workspaces").join("default");
+        let dir = fx.user_dir.join("workspaces").join("chat");
         fs::remove_dir_all(&dir).unwrap();
         assert!(!dir.is_dir());
 
@@ -854,7 +873,7 @@ mod tests {
 
         let err = fx
             .service
-            .add(&fx.paths.default_workspace_dir.to_string_lossy())
+            .add(&fx.paths.chat_workspace_dir.to_string_lossy())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("用户数据目录"));
@@ -967,7 +986,7 @@ mod tests {
         assert!(found.available);
         assert_eq!(
             list.iter()
-                .filter(|item| item.kind == WorkspaceKind::Default)
+                .filter(|item| item.kind == WorkspaceKind::Chat)
                 .count(),
             1
         );
@@ -987,8 +1006,8 @@ mod tests {
         let fx = fixture();
         let project = mkdir(&fx.projects, "archive-me");
         let added = fx.service.add(&project.to_string_lossy()).await.unwrap();
-        let err = fx.service.archive(DEFAULT_WORKSPACE_ID).await.unwrap_err();
-        assert!(err.to_string().contains("不可归档"));
+        let err = fx.service.archive(CHAT_WORKSPACE_ID).await.unwrap_err();
+        assert!(err.to_string().contains("不能归档"));
 
         fx.service.archive(&added.id).await.unwrap();
         assert!(!fx
@@ -1199,13 +1218,13 @@ mod tests {
 
         let list = fx.service.list().await.unwrap();
         assert!(
-            list.iter().all(|item| item.id != DEFAULT_WORKSPACE_ID),
+            list.iter().all(|item| item.id != CHAT_WORKSPACE_ID),
             "就绪标记仍为 true 时不应补登记默认工作区"
         );
 
         fx.service.invalidate_default_ready().await;
         let list = fx.service.list().await.unwrap();
-        assert_eq!(list[0].id, DEFAULT_WORKSPACE_ID);
+        assert_eq!(list[0].id, CHAT_WORKSPACE_ID);
         assert!(list[0].available);
     }
 
@@ -1218,13 +1237,13 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        fs::remove_dir_all(fx.user_dir.join("workspaces").join("default")).unwrap();
+        fs::remove_dir_all(fx.user_dir.join("workspaces").join("chat")).unwrap();
 
         fx.service.reset_after_pull().await.unwrap();
         let list = fx.service.list().await.unwrap();
-        assert_eq!(list[0].id, DEFAULT_WORKSPACE_ID);
+        assert_eq!(list[0].id, CHAT_WORKSPACE_ID);
         assert!(list[0].available);
-        assert!(fx.user_dir.join("workspaces").join("default").is_dir());
+        assert!(fx.user_dir.join("workspaces").join("chat").is_dir());
     }
 
     #[cfg(windows)]

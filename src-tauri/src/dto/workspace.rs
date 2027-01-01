@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// 工作区种类：默认工作区由应用管理
+/// 工作区种类：聊天由应用管理
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/api/bindings/WorkspaceKind.ts")]
 pub enum WorkspaceKind {
-    Default,
+    Chat,
     User,
 }
 

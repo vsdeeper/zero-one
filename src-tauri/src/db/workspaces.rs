@@ -16,10 +16,10 @@ pub struct WorkspaceRow {
     pub last_opened_at: i64,
 }
 
-/// 列出全部工作区，默认工作区在前，其余按最近打开时间排序
+/// 列出全部工作区，聊天在前，其余按最近打开时间排序
 pub async fn list_workspaces(pool: &DbPool) -> Result<Vec<WorkspaceRow>, sqlx::Error> {
     sqlx::query_as::<_, WorkspaceRow>(
-        "SELECT id, name, kind, settings, archived, created_at, last_opened_at FROM workspaces ORDER BY CASE kind WHEN 'default' THEN 0 ELSE 1 END, last_opened_at DESC, rowid",
+        "SELECT id, name, kind, settings, archived, created_at, last_opened_at FROM workspaces ORDER BY CASE kind WHEN 'chat' THEN 0 ELSE 1 END, last_opened_at DESC, rowid",
     )
     .fetch_all(pool)
     .await
@@ -62,7 +62,7 @@ pub async fn delete_workspace_on<'e, E>(executor: E, id: &str) -> Result<u64, sq
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let result = sqlx::query("DELETE FROM workspaces WHERE id = ? AND kind <> 'default'")
+    let result = sqlx::query("DELETE FROM workspaces WHERE id = ? AND kind <> 'chat'")
         .bind(id)
         .execute(executor)
         .await?;
@@ -89,25 +89,30 @@ pub async fn touch_workspace(pool: &DbPool, id: &str, opened_at: i64) -> Result<
     Ok(())
 }
 
-/// 设置归档标记；默认工作区不可归档
+/// 设置归档标记；聊天不可归档
 pub async fn set_workspace_archived(
     pool: &DbPool,
     id: &str,
     archived: bool,
 ) -> Result<u64, sqlx::Error> {
-    let result =
-        sqlx::query("UPDATE workspaces SET archived = ? WHERE id = ? AND kind <> 'default'")
-            .bind(if archived { 1 } else { 0 })
-            .bind(id)
-            .execute(pool)
-            .await?;
+    let result = sqlx::query("UPDATE workspaces SET archived = ? WHERE id = ? AND kind <> 'chat'")
+        .bind(if archived { 1 } else { 0 })
+        .bind(id)
+        .execute(pool)
+        .await?;
     Ok(result.rows_affected())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use sqlx::migrate::Migrator;
+
     use crate::db::manager::DbManager;
     use crate::db::paths::DbTarget;
+    use crate::db::pool::{build_pool, file_options};
 
     #[tokio::test]
     async fn migrates_workspaces_table_without_root_path() {
@@ -175,5 +180,98 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(current, 1);
+    }
+
+    /// 旧库里的 default 工作区在升级后应改成 chat，会话、计划与当前选中跟着走
+    #[tokio::test]
+    async fn rewrites_legacy_default_workspace_identity_to_chat() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("app.db");
+        let legacy_dir = root.path().join("legacy-migrations");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for entry in fs::read_dir(&migrations).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let version = name
+                .split('_')
+                .next()
+                .and_then(|prefix| prefix.parse::<u32>().ok())
+                .unwrap_or(0);
+            if name.ends_with(".sql") && version > 0 && version < 8 {
+                fs::copy(entry.path(), legacy_dir.join(&name)).unwrap();
+            }
+        }
+
+        let pool = build_pool(&DbTarget::File(db_path.clone()), file_options(&db_path))
+            .await
+            .unwrap();
+        Migrator::new(legacy_dir.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO workspaces (id, name, kind, settings, archived, created_at, last_opened_at)
+             VALUES ('default', '聊天', 'default', '{}', 0, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_sessions (id, workspace_id, provider_id, model, mode, reasoning_enabled, reasoning_effort, created_at, updated_at)
+             VALUES ('s-default', 'default', NULL, NULL, 'execute', 1, NULL, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO plans (id, session_id, agent_id, workspace_id, title, summary, status, submitted, submitted_hash, created_at, updated_at)
+             VALUES ('p-default', 's-default', 'main', 'default', '旧计划', '摘要', 'pending', 0, NULL, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO current_workspace (id, workspace_id) VALUES (1, 'default')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let db = DbManager::new(DbTarget::File(db_path));
+        db.connect().await.unwrap();
+        let pool = db.get_pool().await.unwrap();
+        let workspace: (String, String) =
+            sqlx::query_as("SELECT id, kind FROM workspaces WHERE id = 'chat'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(workspace, ("chat".into(), "chat".into()));
+        let leftover: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM workspaces WHERE id = 'default'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(leftover, 0);
+        let session_workspace: String =
+            sqlx::query_scalar("SELECT workspace_id FROM agent_sessions WHERE id = 's-default'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(session_workspace, "chat");
+        let plan_workspace: String =
+            sqlx::query_scalar("SELECT workspace_id FROM plans WHERE id = 'p-default'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(plan_workspace, "chat");
+        let current: String =
+            sqlx::query_scalar("SELECT workspace_id FROM current_workspace WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(current, "chat");
+        db.close().await.unwrap();
     }
 }

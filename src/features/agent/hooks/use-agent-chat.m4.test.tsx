@@ -93,7 +93,7 @@ describe('useAgentChat M4 交互', () => {
     steerAgent.mockResolvedValue({ outcome: 'queued', turnId: 1 });
     openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
       id: workspaceId === 'other' ? 's-other' : 's1',
-      workspaceId: workspaceId || 'default',
+      workspaceId: workspaceId || 'chat',
       providerId: 'deepseek',
       model: 'deepseek-flash',
       mode: 'execute',

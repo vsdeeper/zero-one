@@ -99,7 +99,7 @@ describe('SyncStatusCard', () => {
     renderCard();
 
     await screen.findByText('尚未选择云盘目录，选择后才能推送或拉取');
-    await user.click(screen.getByRole('button', { name: '选择目录' }));
+    await user.click(screen.getByText('选择目录'));
 
     await waitFor(() => expect(setSyncConfig).toHaveBeenCalledWith('D:/new-cloud'));
   });

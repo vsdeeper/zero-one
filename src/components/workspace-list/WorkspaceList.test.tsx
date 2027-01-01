@@ -7,10 +7,10 @@ import WorkspaceList from './WorkspaceList';
 
 const workspaces: WorkspaceDto[] = [
   {
-    id: 'default',
+    id: 'chat',
     name: '聊天',
-    rootPath: 'C:\\app\\workspaces\\default',
-    kind: 'default',
+    rootPath: 'C:\\app\\workspaces\\chat',
+    kind: 'chat',
     available: true,
     createdAt: 1,
     lastOpenedAt: 1,
@@ -35,7 +35,7 @@ describe('WorkspaceList', () => {
     renderWithProviders(
       <WorkspaceList
         workspaces={workspaces}
-        selectedId="default"
+        selectedId="chat"
         overviewActive={false}
         onSelectOverview={onSelectOverview}
         onSelect={onSelect}
@@ -57,7 +57,7 @@ describe('WorkspaceList', () => {
     await user.click(screen.getByText('project（不可用）'));
     expect(onSelect).toHaveBeenCalledWith('project');
     await user.click(chat);
-    expect(onSelect).toHaveBeenCalledWith('default');
+    expect(onSelect).toHaveBeenCalledWith('chat');
     await user.click(screen.getByText('工作台'));
     expect(onSelectOverview).toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '添加工作区' }));
@@ -71,7 +71,7 @@ describe('WorkspaceList', () => {
     renderWithProviders(
       <WorkspaceList
         workspaces={workspaces}
-        selectedId="default"
+        selectedId="chat"
         overviewActive={false}
         onSelectOverview={vi.fn()}
         onSelect={vi.fn()}
@@ -98,7 +98,7 @@ describe('WorkspaceList', () => {
     renderWithProviders(
       <WorkspaceList
         workspaces={[workspaces[0]]}
-        selectedId="default"
+        selectedId="chat"
         overviewActive={false}
         onSelectOverview={vi.fn()}
         onSelect={vi.fn()}

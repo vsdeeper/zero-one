@@ -9,6 +9,8 @@ export type SenderAreaProps = {
   /** 打开完成前禁用取消等操作 */
   sessionReady?: boolean;
   unavailable: boolean;
+  /** 当前打开的是聊天时，不可用提示不引导重新指定路径 */
+  chatWorkspace?: boolean;
   hasModels: boolean;
   cascaderOptions: ChatCascaderOption[];
   cascaderValue: string[] | undefined;

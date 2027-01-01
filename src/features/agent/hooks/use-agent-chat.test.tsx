@@ -90,7 +90,7 @@ describe('useAgentChat', () => {
     steerAgent.mockResolvedValue({ outcome: 'queued', turnId: 1 });
     openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
       id: workspaceId === 'other' ? 's-other' : 's1',
-      workspaceId: workspaceId || 'default',
+      workspaceId: workspaceId || 'chat',
       providerId: 'deepseek',
       model: 'deepseek-flash',
       mode: 'execute',
@@ -1964,7 +1964,7 @@ describe('useAgentChat', () => {
     await act(async () => {
       release?.({
         id: 's1',
-        workspaceId: 'default',
+        workspaceId: 'chat',
         providerId: 'deepseek',
         model: 'deepseek-flash',
         mode: 'execute',
@@ -1993,7 +1993,7 @@ describe('useAgentChat', () => {
         kind: 'planUpdated',
         plan: {
           id: 'p1',
-          workspaceId: 'default',
+          workspaceId: 'chat',
           title: '修复同步',
           summary: '核对文件后修改',
           status: 'pending',
@@ -2115,7 +2115,7 @@ describe('useAgentChat', () => {
       };
       const plan = {
         id: 'p1',
-        workspaceId: 'default',
+        workspaceId: 'chat',
         title: '修复同步',
         summary: '核对文件后修改',
         bodyAvailable: true,
@@ -2171,7 +2171,7 @@ describe('useAgentChat', () => {
         kind: 'planUpdated',
         plan: {
           id: 'p-default',
-          workspaceId: 'default',
+          workspaceId: 'chat',
           title: '默认工作区计划',
           summary: '摘要',
           status: 'pending',
@@ -2188,7 +2188,7 @@ describe('useAgentChat', () => {
       await result.current.send('生成计划');
     });
     expect(result.current.plans).toEqual([
-      expect.objectContaining({ id: 'p-default', workspaceId: 'default' }),
+      expect.objectContaining({ id: 'p-default', workspaceId: 'chat' }),
     ]);
     act(() => {
       result.current.selectWorkspace('other');
@@ -2196,11 +2196,11 @@ describe('useAgentChat', () => {
     await waitFor(() => expect(result.current.workspaceId).toBe('other'));
     expect(result.current.plans).toEqual([]);
     act(() => {
-      result.current.selectWorkspace('default');
+      result.current.selectWorkspace('chat');
     });
     await waitFor(() =>
       expect(result.current.plans).toEqual([
-        expect.objectContaining({ id: 'p-default', workspaceId: 'default' }),
+        expect.objectContaining({ id: 'p-default', workspaceId: 'chat' }),
       ]),
     );
   });
@@ -2219,7 +2219,7 @@ describe('useAgentChat', () => {
           kind: 'planUpdated',
           plan: {
             id,
-            workspaceId: 'default',
+            workspaceId: 'chat',
             title: id,
             summary: '摘要',
             status: 'pending',
@@ -2251,7 +2251,7 @@ describe('useAgentChat', () => {
         kind: 'planUpdated',
         plan: {
           id: 'p1',
-          workspaceId: 'default',
+          workspaceId: 'chat',
           title: '计划',
           summary: '摘要',
           status: 'pending',
@@ -2265,7 +2265,7 @@ describe('useAgentChat', () => {
     getAgentPlan.mockResolvedValue({
       plan: {
         id: 'p1',
-        workspaceId: 'default',
+        workspaceId: 'chat',
         title: '计划',
         summary: '摘要',
         status: 'pending',
@@ -2299,7 +2299,7 @@ describe('useAgentChat', () => {
       };
       const plan = {
         id: 'p1',
-        workspaceId: 'default',
+        workspaceId: 'chat',
         title: '修复同步',
         summary: '核对文件后修改',
         bodyAvailable: true,
@@ -2338,7 +2338,7 @@ describe('useAgentChat', () => {
           parentAgentId: null,
           plan: {
             id: 'p1',
-            workspaceId: 'default',
+            workspaceId: 'chat',
             title: '新计划',
             summary: '摘要',
             status: 'pending',
@@ -2373,7 +2373,7 @@ describe('useAgentChat', () => {
         kind: 'planUpdated',
         plan: {
           id: 'p1',
-          workspaceId: 'default',
+          workspaceId: 'chat',
           title: '旧轮覆盖',
           summary: '旧摘要',
           status: 'running',
@@ -2387,7 +2387,7 @@ describe('useAgentChat', () => {
         kind: 'planUpdated',
         plan: {
           id: 'p2',
-          workspaceId: 'default',
+          workspaceId: 'chat',
           title: '旧轮新计划',
           summary: '旧摘要',
           status: 'pending',
@@ -2408,7 +2408,7 @@ describe('useAgentChat', () => {
         kind: 'planUpdated',
         plan: {
           id: 'p1',
-          workspaceId: 'default',
+          workspaceId: 'chat',
           title: '旧轮覆盖',
           summary: '旧摘要',
           status: 'completed',
@@ -2550,9 +2550,9 @@ describe('useAgentChat', () => {
       });
     });
     act(() => {
-      result.current.selectWorkspace('default');
+      result.current.selectWorkspace('chat');
     });
-    await waitFor(() => expect(result.current.workspaceId).toBe('default'));
+    await waitFor(() => expect(result.current.workspaceId).toBe('chat'));
     await waitFor(() => {
       const assistant = result.current.messages.find((item) => item.role === 'assistant');
       expect(assistant?.role).toBe('assistant');
@@ -2662,7 +2662,7 @@ describe('useAgentChat', () => {
     });
     await waitFor(() => expect(result.current.workspaceId).toBe('other'));
     act(() => {
-      result.current.selectWorkspace('default');
+      result.current.selectWorkspace('chat');
     });
     await waitFor(() => expect(result.current.messages[0]).toMatchObject({ content: '第二轮' }));
     expect(result.current.hasMoreHistory).toBe(true);
@@ -2676,7 +2676,7 @@ describe('useAgentChat', () => {
   it('启动时不传工作区 id，按打开接口恢复会话', async () => {
     const { result } = await renderChat();
     expect(openAgentWorkspace).toHaveBeenCalledWith(undefined);
-    expect(result.current.workspaceId).toBe('default');
+    expect(result.current.workspaceId).toBe('chat');
     expect(result.current.sessionReady).toBe(true);
   });
 
@@ -2776,7 +2776,7 @@ describe('useAgentChat', () => {
   it('重开仍在运行的会话后能继续收事件', async () => {
     openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
       id: workspaceId === 'other' ? 's-other' : 's1',
-      workspaceId: workspaceId || 'default',
+      workspaceId: workspaceId || 'chat',
       providerId: 'deepseek',
       model: 'deepseek-flash',
       mode: 'execute',
@@ -2883,7 +2883,7 @@ describe('useAgentChat', () => {
     });
     openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
       id: 's1',
-      workspaceId: workspaceId || 'default',
+      workspaceId: workspaceId || 'chat',
       providerId: 'deepseek',
       model: 'deepseek-flash',
       mode: 'execute',
@@ -2910,7 +2910,7 @@ describe('useAgentChat', () => {
   it('重开仍在等待审批的会话会恢复审批卡', async () => {
     openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
       id: 's1',
-      workspaceId: workspaceId || 'default',
+      workspaceId: workspaceId || 'chat',
       providerId: 'deepseek',
       model: 'deepseek-flash',
       mode: 'execute',
@@ -2981,7 +2981,7 @@ describe('useAgentChat', () => {
   it('重开仍在等待提问的会话会恢复提问卡', async () => {
     openAgentWorkspace.mockImplementation(async (workspaceId?: string) => ({
       id: 's1',
-      workspaceId: workspaceId || 'default',
+      workspaceId: workspaceId || 'chat',
       providerId: 'deepseek',
       model: 'deepseek-flash',
       mode: 'ask',

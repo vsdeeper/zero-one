@@ -60,8 +60,8 @@ async fn two_devices_sync_through_shared_remote() {
     assert!(device_b.paths.data_dir.join(DB_BACKUP_FILE_NAME).exists());
     assert!(device_b.db.is_connected().await, "拉取后应已重连");
     let list = workspaces_b.list().await.unwrap();
-    assert_eq!(list[0].kind, WorkspaceKind::Default);
-    assert_eq!(list[0].id, "default");
+    assert_eq!(list[0].kind, WorkspaceKind::Chat);
+    assert_eq!(list[0].id, "chat");
     assert!(list[0].available);
 
     // B：新增数据并推送，A 应能看到云盘出现了别的最新快照

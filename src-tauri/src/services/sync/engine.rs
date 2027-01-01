@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(preview.remote_changed, Some(false));
         let workspaces = WorkspaceService::new(manager.clone(), paths.clone());
         let list = workspaces.list().await.unwrap();
-        assert_eq!(list[0].id, "default");
+        assert_eq!(list[0].id, "chat");
         let preview = preview::preview(&paths).unwrap();
         assert_eq!(preview.local_changed, Some(false));
         let local_db = paths.data_dir.join(DB_FILE_NAME);
@@ -608,11 +608,11 @@ mod tests {
         let manager = connected(&paths).await;
         push(&manager, &paths).await.unwrap();
 
-        if let Some(parent) = paths.default_workspace_dir.parent() {
+        if let Some(parent) = paths.chat_workspace_dir.parent() {
             fs::create_dir_all(parent).unwrap();
         }
-        let _ = fs::remove_dir_all(&paths.default_workspace_dir);
-        fs::write(&paths.default_workspace_dir, b"blocked").unwrap();
+        let _ = fs::remove_dir_all(&paths.chat_workspace_dir);
+        fs::write(&paths.chat_workspace_dir, b"blocked").unwrap();
 
         let err = pull_idle(&manager, &paths).await.unwrap_err();
         assert!(
@@ -629,7 +629,7 @@ mod tests {
         assert!(data.error_message.is_some());
         assert!(manager.is_connected().await);
 
-        let _ = fs::remove_file(&paths.default_workspace_dir);
+        let _ = fs::remove_file(&paths.chat_workspace_dir);
         cleanup(manager, base, remote).await;
     }
 
@@ -672,7 +672,7 @@ mod tests {
 
         manager.connect().await.unwrap();
         let list = workspaces.list().await.unwrap();
-        assert_eq!(list[0].id, "default");
+        assert_eq!(list[0].id, "chat");
 
         cleanup(manager, base, remote).await;
     }

@@ -143,7 +143,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     subscribeAgent,
     openAgentWorkspace: async () => ({
       id: 's1',
-      workspaceId: 'default',
+      workspaceId: 'chat',
       providerId: 'deepseek',
       model: 'deepseek-flash',
       mode: 'execute',
@@ -176,10 +176,10 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 }));
 
 const defaultWorkspace: WorkspaceDto = {
-  id: 'default',
+  id: 'chat',
   name: '聊天',
-  rootPath: 'C:\\app\\workspaces\\default',
-  kind: 'default',
+  rootPath: 'C:\\app\\workspaces\\chat',
+  kind: 'chat',
   available: true,
   createdAt: 1767225600000,
   lastOpenedAt: 1767225600000,
@@ -256,10 +256,10 @@ function createChat(overrides: Partial<AgentChatController> = {}): AgentChatCont
     ],
     cascaderValue: ['deepseek::deepseek-flash', 'high'],
     setCascaderValue: vi.fn(),
-    workspaceId: 'default',
+    workspaceId: 'chat',
     sessionReady: true,
     selectWorkspace: vi.fn(),
-    openWorkspace: vi.fn(async () => 'default'),
+    openWorkspace: vi.fn(async () => 'chat'),
     send: vi.fn(async () => true),
     executePlan: vi.fn(async () => true),
     loadPlan: vi.fn(async () => undefined),
@@ -864,6 +864,17 @@ describe('AgentPage', () => {
     expect(
       screen.getByPlaceholderText('当前工作区不可用，请选择其他工作区或重新指定路径。'),
     ).toBeDisabled();
+  });
+
+  it('不可用的聊天不提示重新指定路径', () => {
+    renderWithProviders(
+      <AgentPage
+        chat={createChat()}
+        workspace={{ ...defaultWorkspace, available: false }}
+        unavailable={true}
+      />,
+    );
+    expect(screen.getByPlaceholderText('聊天目录不可用，请稍后重试。')).toBeDisabled();
   });
 
   it.each([
@@ -1629,7 +1640,7 @@ describe('AgentPage', () => {
     expect(openPath).toHaveBeenCalledWith('D:\\work\\zero-one\\.claude', 'D:\\work\\zero-one');
     await user.click(screen.getByRole('link', { name: 'src/main.rs' }));
     expect(openPath).toHaveBeenCalledWith('D:\\work\\zero-one\\src\\main.rs', 'D:\\work\\zero-one');
-    expect(screen.queryByText(/C:\\app\\workspaces\\default 目录/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/C:\\app\\workspaces\\chat 目录/)).not.toBeInTheDocument();
     expect(screen.queryByText(/工作区根目录/)).not.toBeInTheDocument();
   });
 
@@ -1906,7 +1917,7 @@ describe('AgentPage', () => {
       plans: [
         {
           id: 'p1',
-          workspaceId: 'default',
+          workspaceId: 'chat',
           title: '修复同步',
           summary: '按步骤处理',
           status: 'pending',
@@ -1954,7 +1965,7 @@ describe('AgentPage', () => {
           plans: [
             {
               id: 'p1',
-              workspaceId: 'default',
+              workspaceId: 'chat',
               title: '修复同步',
               summary: '按步骤处理',
               status: 'discarded',
@@ -1978,7 +1989,7 @@ describe('AgentPage', () => {
       const chat = useAgentChat();
       const { selectWorkspace, workspaceId } = chat;
       useEffect(() => {
-        if (workspaceId !== 'default') selectWorkspace('default');
+        if (workspaceId !== 'chat') selectWorkspace('chat');
       }, [selectWorkspace, workspaceId]);
       return <AgentPage chat={chat} workspace={defaultWorkspace} unavailable={false} />;
     }
@@ -2074,7 +2085,7 @@ describe('AgentPage', () => {
         callId: 'tool-current',
         name: 'read_file',
         arguments: '{"path":"current-tool.md"}',
-        workspaceRoot: 'C:\\app\\workspaces\\default',
+        workspaceRoot: 'C:\\app\\workspaces\\chat',
       });
       emit(second, {
         kind: 'toolFinished',

@@ -20,7 +20,7 @@ export default function WorkspaceList({
   onRemove,
 }: WorkspaceListProps) {
   const activeKey = overviewActive ? OVERVIEW_ITEM_KEY : selectedId;
-  const chat = workspaces.find((item) => item.kind === 'default');
+  const chat = workspaces.find((item) => item.kind === 'chat');
   const userWorkspaces = workspaces.filter((item) => item.kind === 'user');
   // 分组至少要有一项才会渲染标题；无自建工作区时用隐藏项把标题和添加按钮留住
   const showGroupAnchor = Boolean(chat) && userWorkspaces.length === 0;
@@ -93,7 +93,7 @@ export default function WorkspaceList({
         ]}
         menu={(item) => {
           const workspace = workspaces.find((entry) => entry.id === item.key);
-          if (!workspace || workspace.kind === 'default') return undefined;
+          if (!workspace || workspace.kind === 'chat') return undefined;
           return {
             items: [
               { key: 'relocate', label: '重新指定路径' },

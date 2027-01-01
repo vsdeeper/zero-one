@@ -72,6 +72,7 @@ export default function AgentPage({ chat, workspace, unavailable }: AgentPagePro
         inputDisabled={inputDisabled}
         sessionReady={chat.sessionReady}
         unavailable={unavailable}
+        chatWorkspace={workspace?.kind === 'chat'}
         hasModels={hasModels}
         cascaderOptions={chat.cascaderOptions}
         cascaderValue={chat.cascaderValue}

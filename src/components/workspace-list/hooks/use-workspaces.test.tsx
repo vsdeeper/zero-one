@@ -21,10 +21,10 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 import { useWorkspaces } from './use-workspaces';
 
 const defaultWorkspace: WorkspaceDto = {
-  id: 'default',
+  id: 'chat',
   name: '聊天',
-  rootPath: 'C:\\app\\workspaces\\default',
-  kind: 'default',
+  rootPath: 'C:\\app\\workspaces\\chat',
+  kind: 'chat',
   available: true,
   createdAt: 1767225600000,
   lastOpenedAt: 1767225600000,
@@ -61,10 +61,10 @@ describe('useWorkspaces', () => {
     const { result } = renderHook(() => useWorkspaces(onSelect), { wrapper: createWrapper() });
     await waitFor(() => expect(result.current.workspaces).toHaveLength(1));
     act(() => {
-      result.current.choose('default');
+      result.current.choose('chat');
     });
-    expect(result.current.selectedId).toBe('default');
-    expect(onSelect).toHaveBeenCalledWith('default');
+    expect(result.current.selectedId).toBe('chat');
+    expect(onSelect).toHaveBeenCalledWith('chat');
   });
 
   it('删除确认取消后不调用删除', async () => {

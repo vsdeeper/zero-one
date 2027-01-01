@@ -15,6 +15,7 @@ function SenderArea({
   inputDisabled,
   sessionReady = true,
   unavailable,
+  chatWorkspace = false,
   hasModels,
   cascaderOptions,
   cascaderValue,
@@ -48,7 +49,9 @@ function SenderArea({
           !hasModels
             ? '请先在设置中添加模型供应商和可用模型。'
             : unavailable
-              ? '当前工作区不可用，请选择其他工作区或重新指定路径。'
+              ? chatWorkspace
+                ? '聊天目录不可用，请稍后重试。'
+                : '当前工作区不可用，请选择其他工作区或重新指定路径。'
               : running
                 ? '执行中，发送的消息将作为插话'
                 : '请输入'

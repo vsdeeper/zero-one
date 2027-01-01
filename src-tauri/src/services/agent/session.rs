@@ -579,7 +579,7 @@ impl AgentHub {
                 .or_else(|| {
                     listed
                         .iter()
-                        .find(|item| item.kind == crate::dto::workspace::WorkspaceKind::Default)
+                        .find(|item| item.kind == crate::dto::workspace::WorkspaceKind::Chat)
                         .map(|item| item.id.clone())
                 })
                 .or_else(|| listed.first().map(|item| item.id.clone()))
@@ -853,7 +853,7 @@ impl AgentHub {
             if current.as_deref() == Some(workspace_id) {
                 crate::db::current_workspace::set_current_workspace_on(
                     &mut *tx,
-                    crate::services::workspace::DEFAULT_WORKSPACE_ID,
+                    crate::services::workspace::CHAT_WORKSPACE_ID,
                 )
                 .await?;
             }
@@ -893,7 +893,7 @@ impl AgentHub {
             if current.as_deref() == Some(workspace_id) {
                 crate::db::current_workspace::set_current_workspace(
                     &pool,
-                    crate::services::workspace::DEFAULT_WORKSPACE_ID,
+                    crate::services::workspace::CHAT_WORKSPACE_ID,
                 )
                 .await?;
             }
@@ -4929,7 +4929,7 @@ mod tests {
     }
 
     fn default_workspace_root() -> PathBuf {
-        test_workspace().user_dir.join("workspaces").join("default")
+        test_workspace().user_dir.join("workspaces").join("chat")
     }
 
     #[tokio::test]

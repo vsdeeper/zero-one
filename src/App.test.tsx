@@ -24,10 +24,10 @@ vi.mock('@/lib/api', async (importOriginal) => {
     cancelAgent: vi.fn(async () => undefined),
     listWorkspaces: vi.fn(async () => [
       {
-        id: 'default',
+        id: 'chat',
         name: '聊天',
-        rootPath: 'C:\\app\\workspaces\\default',
-        kind: 'default',
+        rootPath: 'C:\\app\\workspaces\\chat',
+        kind: 'chat',
         available: true,
         createdAt: 1,
         lastOpenedAt: 1,
@@ -35,7 +35,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     ]),
     openAgentWorkspace: vi.fn(async () => ({
       id: 's1',
-      workspaceId: 'default',
+      workspaceId: 'chat',
       providerId: null,
       model: null,
       mode: 'execute',
