@@ -11,7 +11,7 @@ use crate::dto::agent::{
 use crate::error::AppResult;
 use crate::state::AppState;
 
-/// 订阅会话事件流；重复订阅时替换旧的 Channel
+/// 订阅会话事件流；重复订阅时只替换接收端，进行中的轮次随后续事件改走新 Channel
 #[tauri::command]
 pub async fn agent_subscribe(
     state: State<'_, AppState>,

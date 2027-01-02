@@ -41,7 +41,8 @@ use crate::services::workspace::WorkspaceService;
 pub type AgentEmit = Arc<dyn Fn(AgentEventDto) -> bool + Send + Sync>;
 
 struct Subscription {
-    emit: AgentEmit,
+    /// 当前接收端；重订时只换这里，进行中的轮次下次发送就会走到新 Channel
+    emit: Arc<std::sync::Mutex<AgentEmit>>,
     send_lock: Arc<std::sync::Mutex<()>>,
     active_cancel: Arc<std::sync::Mutex<Option<(u32, CancellationToken)>>>,
 }
@@ -336,17 +337,23 @@ impl AgentHub {
         self
     }
 
-    /// 订阅会话事件。重复订阅时替换旧出口，开发环境 StrictMode 会订两次。
+    /// 订阅会话事件。重复订阅时只替换接收端，保留发送锁和取消槽，开发环境 StrictMode 会订两次。
     pub async fn subscribe(&self, session_id: &str, emit: AgentEmit) -> AppResult<()> {
         let session_id = session_id.trim();
         if session_id.is_empty() {
             return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
         }
         let mut subscriptions = self.subscriptions.lock().await;
+        if let Some(existing) = subscriptions.get(session_id) {
+            // 与发送共用同一把锁，避免替换过程中同一事件落到新旧两个接收端
+            let _guard = existing.send_lock.lock().expect("发送锁 poisoned");
+            *existing.emit.lock().expect("订阅锁 poisoned") = emit;
+            return Ok(());
+        }
         subscriptions.insert(
             session_id.to_string(),
             Subscription {
-                emit,
+                emit: Arc::new(std::sync::Mutex::new(emit)),
                 send_lock: Arc::new(std::sync::Mutex::new(())),
                 active_cancel: Arc::new(std::sync::Mutex::new(None)),
             },
@@ -375,7 +382,8 @@ impl AgentHub {
         let session_id = session_id.to_string();
         Arc::new(move |event| {
             let _guard = send_lock.lock().expect("发送锁 poisoned");
-            if emit(event) {
+            let current = emit.lock().expect("订阅锁 poisoned").clone();
+            if current(event) {
                 return true;
             }
             tracing::warn!(session_id = %session_id, "会话事件发送失败，取消本轮");
@@ -2589,7 +2597,7 @@ mod tests {
                 .lock()
                 .await
                 .get(&session_id)
-                .map(|subscription| subscription.emit.clone());
+                .map(|subscription| subscription.emit.lock().expect("订阅锁 poisoned").clone());
             self.subscribe(
                 &session_id,
                 Arc::new(move |event| {
@@ -6720,6 +6728,158 @@ mod tests {
             .unwrap()
             .iter()
             .any(|event| matches!(event, AgentEventDto::TurnFinished { .. })));
+    }
+
+    #[tokio::test]
+    async fn resubscribe_during_turn_moves_later_events_to_new_listener() {
+        default_workspace_file("resub-live.txt", "内容\n");
+        let server = MockServer::start().await;
+        mount_once(
+            &server,
+            tool_calls_sse(&[("read-live", "read_file", r#"{"path":"resub-live.txt"}"#)]),
+            400,
+        )
+        .await;
+        mount_once(&server, sse_hello(), 200).await;
+
+        let hub = Arc::new(AgentHub::new());
+        let first = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let second = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_clone = first.clone();
+        hub.subscribe(
+            "resub-live",
+            Arc::new(move |event| {
+                first_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        let accepted = hub
+            .start(
+                &Client::new(),
+                start_request("resub-live", 1, "问", &server.uri()),
+                Some("sk-test"),
+                test_workspaces(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if first
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, AgentEventDto::TurnStarted { .. }))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("等待本轮开始超时");
+
+        let first_count = first.lock().unwrap().len();
+        let second_clone = second.clone();
+        hub.subscribe(
+            "resub-live",
+            Arc::new(move |event| {
+                second_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        wait_turn_finished(&second, accepted.turn_id).await;
+
+        assert_eq!(first.lock().unwrap().len(), first_count);
+        let got = second.lock().unwrap();
+        let tool_started = got.iter().position(|event| {
+            matches!(event, AgentEventDto::ToolStarted { call_id, .. } if call_id == "read-live")
+        });
+        let tool_finished = got.iter().position(|event| {
+            matches!(event, AgentEventDto::ToolFinished { call_id, .. } if call_id == "read-live")
+        });
+        let text = got.iter().position(
+            |event| matches!(event, AgentEventDto::TextDelta { text, .. } if text == "你好"),
+        );
+        let finished = got.iter().position(|event| {
+            matches!(event, AgentEventDto::TurnFinished { turn_id, .. } if *turn_id == accepted.turn_id)
+        });
+        let tool_started = tool_started.expect("新接收端应收到工具开始");
+        let tool_finished = tool_finished.expect("新接收端应收到工具结束");
+        let text = text.expect("新接收端应收到后续文本");
+        let finished = finished.expect("新接收端应收到本轮结束");
+        assert!(tool_started < tool_finished && tool_finished < text && text < finished);
+    }
+
+    #[tokio::test]
+    async fn send_failure_after_resubscribe_cancels_the_turn() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let hub = Arc::new(AgentHub::new());
+        let first = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_clone = first.clone();
+        hub.subscribe(
+            "resub-fail",
+            Arc::new(move |event| {
+                first_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            start_request("resub-fail", 1, "问", &server.uri()),
+            Some("sk-test"),
+            test_workspaces(),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if first
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, AgentEventDto::TurnStarted { .. }))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("等待本轮开始超时");
+
+        hub.subscribe("resub-fail", Arc::new(|_| false))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let sessions = hub.sessions.lock().await;
+                if main_slot(&sessions, "resub-fail")
+                    .is_some_and(|agent| agent.active_turn.is_none())
+                {
+                    break;
+                }
+                drop(sessions);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("重订后发送失败应结束本轮");
     }
 
     #[tokio::test]

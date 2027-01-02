@@ -62,7 +62,7 @@ function toIpcError(error: unknown): IpcError {
 /** 按会话留住 Channel，切走工作区后后台循环仍能把事件送到前端 */
 const sessionChannels = new Map<string, Channel<AgentEventDto>>();
 
-/** 订阅会话事件流；重复订阅时后端替换旧 Channel */
+/** 订阅会话事件流；重复订阅时后端只替换接收端，进行中的轮次改走新 Channel */
 export async function subscribeAgent(
   sessionId: string,
   onEvent: (event: AgentEventDto) => void,
