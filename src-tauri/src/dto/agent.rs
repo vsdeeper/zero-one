@@ -360,6 +360,21 @@ pub struct AgentItemDto {
     #[serde(default)]
     #[ts(optional)]
     pub approval_status: Option<ApprovalStatusDto>,
+    /// 本轮达到轮数上限时标在该轮最后一条可见条目上
+    #[serde(default)]
+    #[ts(optional)]
+    pub limit_reached: Option<bool>,
+}
+
+/// 仍在排队、尚未写入历史的插话
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/api/bindings/QueuedSteerDto.ts")]
+pub struct QueuedSteerDto {
+    pub steer_id: String,
+    pub text: String,
+    pub waiting_approval: bool,
+    pub ends_question: bool,
 }
 
 /// 一页历史；没有更早内容时 has_more 为 false
@@ -369,6 +384,13 @@ pub struct AgentItemDto {
 pub struct AgentItemPageDto {
     pub items: Vec<AgentItemDto>,
     pub has_more: bool,
+    /// 这页历史已经覆盖到的事件序号；更大的事件还没写进历史
+    #[ts(type = "number")]
+    pub history_seq: u64,
+    /// 写出这页历史时正在进行的轮次；空闲为 null
+    pub active_turn: Option<u32>,
+    /// 写出这页历史时仍在排队的插话；加载更早历史时为空
+    pub queued_steers: Vec<QueuedSteerDto>,
 }
 
 /// 更新会话的模型、模式与推理
@@ -483,6 +505,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         plan: PlanDto,
     },
     #[serde(rename_all = "camelCase")]
@@ -490,6 +514,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         title: String,
     },
     #[serde(rename_all = "camelCase")]
@@ -497,6 +523,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         text: String,
     },
@@ -505,6 +533,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         text: String,
     },
@@ -513,6 +543,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         call_id: String,
         name: String,
@@ -525,6 +557,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         call_id: String,
         output: String,
@@ -536,6 +570,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         call_id: String,
         delta: String,
@@ -545,15 +581,31 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         call_id: String,
         approval: ApprovalDto,
+    },
+    /// 用户已处理或本轮取消了这次审批；重放时用来收掉仍显示待审批的卡片
+    #[serde(rename_all = "camelCase")]
+    ApprovalResolved {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
+        turn_id: u32,
+        call_id: String,
+        status: ApprovalStatusDto,
     },
     #[serde(rename_all = "camelCase")]
     QuestionRequired {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         call_id: String,
         questions: Vec<QuestionDto>,
@@ -563,6 +615,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         /// 落库后的占用与累计；contextWindow 由前端按该会话模型补上
         usage: AgentUsageDto,
@@ -572,6 +626,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         cancelled: bool,
     },
@@ -581,6 +637,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         steer_id: Option<String>,
     },
@@ -589,6 +647,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         steer_id: String,
         text: String,
         waiting_approval: bool,
@@ -599,6 +659,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         steer_ids: Vec<String>,
     },
     #[serde(rename_all = "camelCase")]
@@ -606,6 +668,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         steer_ids: Vec<String>,
     },
     #[serde(rename_all = "camelCase")]
@@ -613,6 +677,8 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
     },
     #[serde(rename_all = "camelCase")]
@@ -620,9 +686,61 @@ pub enum AgentEventDto {
         session_id: String,
         agent_id: String,
         parent_agent_id: Option<String>,
+        #[ts(type = "number")]
+        seq: u64,
         turn_id: u32,
         message: String,
     },
+}
+
+impl AgentEventDto {
+    /// 会话内递增序号；尚未发出时为 0
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::PlanUpdated { seq, .. }
+            | Self::TitleUpdated { seq, .. }
+            | Self::TextDelta { seq, .. }
+            | Self::ReasoningDelta { seq, .. }
+            | Self::ToolStarted { seq, .. }
+            | Self::ToolFinished { seq, .. }
+            | Self::ToolOutputDelta { seq, .. }
+            | Self::ApprovalRequired { seq, .. }
+            | Self::ApprovalResolved { seq, .. }
+            | Self::QuestionRequired { seq, .. }
+            | Self::Usage { seq, .. }
+            | Self::TurnFinished { seq, .. }
+            | Self::TurnStarted { seq, .. }
+            | Self::SteerQueued { seq, .. }
+            | Self::SteerInjected { seq, .. }
+            | Self::SteerDiscarded { seq, .. }
+            | Self::LimitReached { seq, .. }
+            | Self::Error { seq, .. } => *seq,
+        }
+    }
+
+    /// 发送前写入会话序号
+    pub fn set_seq(&mut self, next: u64) {
+        match self {
+            Self::PlanUpdated { seq, .. }
+            | Self::TitleUpdated { seq, .. }
+            | Self::TextDelta { seq, .. }
+            | Self::ReasoningDelta { seq, .. }
+            | Self::ToolStarted { seq, .. }
+            | Self::ToolFinished { seq, .. }
+            | Self::ToolOutputDelta { seq, .. }
+            | Self::ApprovalRequired { seq, .. }
+            | Self::ApprovalResolved { seq, .. }
+            | Self::QuestionRequired { seq, .. }
+            | Self::Usage { seq, .. }
+            | Self::TurnFinished { seq, .. }
+            | Self::TurnStarted { seq, .. }
+            | Self::SteerQueued { seq, .. }
+            | Self::SteerInjected { seq, .. }
+            | Self::SteerDiscarded { seq, .. }
+            | Self::LimitReached { seq, .. }
+            | Self::Error { seq, .. } => *seq = next,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -680,6 +798,7 @@ mod tests {
             session_id: "s".into(),
             agent_id: "main".into(),
             parent_agent_id: None,
+            seq: 1,
             turn_id: 1,
             text: "你好".into(),
         };

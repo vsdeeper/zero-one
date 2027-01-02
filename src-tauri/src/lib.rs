@@ -12,9 +12,9 @@ pub mod shell;
 pub mod state;
 
 use commands::agent::{
-    agent_answer, agent_approve, agent_cancel, agent_execute_plan, agent_get_plan, agent_get_usage,
-    agent_list_items, agent_open_workspace, agent_start, agent_steer, agent_store_generation,
-    agent_subscribe, agent_update_session,
+    agent_answer, agent_approve, agent_cancel, agent_execute_plan, agent_get_plan,
+    agent_get_session, agent_get_usage, agent_list_items, agent_open_workspace, agent_start,
+    agent_steer, agent_store_generation, agent_subscribe, agent_update_session,
 };
 use commands::color_picker::{apply_color_picker_prefs, start_color_pick};
 use commands::health::db_status;
@@ -166,6 +166,7 @@ pub fn run() {
             agent_get_plan,
             agent_execute_plan,
             agent_open_workspace,
+            agent_get_session,
             agent_list_items,
             agent_update_session,
             agent_get_usage,

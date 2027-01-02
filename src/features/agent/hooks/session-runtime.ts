@@ -24,6 +24,8 @@ export type SessionRuntime = {
   executingPlanId?: string;
   executingTurn?: number;
   errorNotified: boolean;
+  /** 已应用到界面的最大事件序号；更小或相等的事件不再重放 */
+  lastSeq: number;
 };
 
 /** 新会话或尚未打开过的会话的初始界面状态 */
@@ -40,5 +42,6 @@ export function emptySessionRuntime(): SessionRuntime {
     mode: 'execute',
     plans: [],
     errorNotified: false,
+    lastSeq: 0,
   };
 }

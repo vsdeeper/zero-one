@@ -847,4 +847,80 @@ describe('agent utils', () => {
       });
     }
   });
+
+  it('历史还原已达上限，且不影响其他轮次', () => {
+    const messages = itemsToMessages([
+      {
+        seq: 1,
+        turnId: 1,
+        kind: 'user',
+        text: '第一问',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+      },
+      {
+        seq: 2,
+        turnId: 1,
+        kind: 'assistantText',
+        text: '第一答',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+      },
+      {
+        seq: 3,
+        turnId: 2,
+        kind: 'user',
+        text: '第二问',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+      },
+      {
+        seq: 4,
+        turnId: 2,
+        kind: 'assistantText',
+        text: '半截',
+        callId: null,
+        name: null,
+        arguments: null,
+        output: null,
+        isError: null,
+        hidden: false,
+        endsQuestion: false,
+        waitingApproval: false,
+        steerId: null,
+        createdAt: 0,
+        limitReached: true,
+      },
+    ]);
+    const first = messages[1];
+    const second = messages[3];
+    expect(first?.role).toBe('assistant');
+    expect(second?.role).toBe('assistant');
+    if (first?.role === 'assistant') expect(first.limitReached).toBeUndefined();
+    if (second?.role === 'assistant') expect(second.limitReached).toBe(true);
+  });
 });

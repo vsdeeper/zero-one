@@ -56,6 +56,7 @@ describe('agent api', () => {
       async (_command: string, args: { channel: InstanceType<typeof ChannelMock> }) => {
         args.channel.onmessage({
           kind: 'textDelta',
+          seq: 1,
           sessionId: 's1',
           agentId: 'main',
           parentAgentId: null,

@@ -17,7 +17,7 @@ pub async fn agent_subscribe(
     state: State<'_, AppState>,
     session_id: String,
     channel: Channel<AgentEventDto>,
-) -> AppResult<()> {
+) -> AppResult<u64> {
     let emit = Arc::new(move |event| channel.send(event).is_ok());
     state.agent.subscribe(&session_id, emit).await
 }
@@ -100,6 +100,15 @@ pub async fn agent_open_workspace(
         .agent
         .open_workspace(&state.workspaces, workspace_id.as_deref())
         .await
+}
+
+/// 读取该工作区会话的当前状态；不改当前工作区，也不记打开时间
+#[tauri::command]
+pub async fn agent_get_session(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<AgentSessionDto> {
+    state.agent.get_session(&workspace_id).await
 }
 
 /// 按轮分页加载历史

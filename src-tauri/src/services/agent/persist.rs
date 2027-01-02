@@ -63,6 +63,9 @@ pub struct StoredItem {
     /// 完成态审批结果
     #[serde(default)]
     pub approval_status: Option<ApprovalStatusDto>,
+    /// 本轮达到轮数上限；只给界面还原，不进入模型请求
+    #[serde(default)]
+    pub limit_reached: bool,
 }
 
 impl StoredItem {
@@ -81,6 +84,7 @@ impl StoredItem {
             question_ended_by_message: false,
             approval: None,
             approval_status: None,
+            limit_reached: false,
         }
     }
 

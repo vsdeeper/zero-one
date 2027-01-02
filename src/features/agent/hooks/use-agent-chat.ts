@@ -7,6 +7,7 @@ import {
   cancelAgent,
   executeAgentPlan,
   getAgentPlan,
+  getAgentSession,
   getAgentUsage,
   listAgentItems,
   openAgentWorkspace,
@@ -21,6 +22,7 @@ import {
   type AgentUsageDto,
   type ApprovalDto,
   type ApprovalDecision,
+  type ApprovalStatusDto,
   type PlanDto,
   type QuestionDto,
   type RunMode,
@@ -161,8 +163,9 @@ export function useAgentChat() {
   const runtimesRef = useRef(new Map<string, SessionRuntime>());
   const processingSessionRef = useRef<string | undefined>(undefined);
   const subscribedRef = useRef(new Map<string, Promise<void>>());
+  /** 打开会话时先收下事件，等历史和状态落地后再按序号重放；owner 是当前这次打开的代次 */
+  const openingEventsRef = useRef(new Map<string, { owner: number; events: AgentEventDto[] }>());
   const openGenerationRef = useRef(0);
-  const titleEpochRef = useRef(new Map<string, number>());
   const userPrefsDirtyRef = useRef(false);
   const [storeEpoch, setStoreEpoch] = useState(0);
   const activeSessionId = () => processingSessionRef.current || sessionIdRef.current;
@@ -459,34 +462,118 @@ export function useAgentChat() {
     runtime.finishedTurn = Math.max(runtime.finishedTurn, session.lastTurn);
   };
 
+  const claimOpening = (sessionId: string, owner: number) => {
+    const existing = openingEventsRef.current.get(sessionId);
+    if (existing) {
+      existing.owner = owner;
+      return existing;
+    }
+    const created = { owner, events: [] as AgentEventDto[] };
+    openingEventsRef.current.set(sessionId, created);
+    return created;
+  };
+
+  /** 只有当前打开代次能释放缓冲；被更新的打开接管后，旧的一次不能删掉新缓冲 */
+  const releaseOpening = (sessionId: string, owner: number) => {
+    const current = openingEventsRef.current.get(sessionId);
+    if (!current || current.owner !== owner) return undefined;
+    openingEventsRef.current.delete(sessionId);
+    return current.events;
+  };
+
+  const replayOpening = (events: AgentEventDto[]) => {
+    events
+      .slice()
+      .sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0))
+      .forEach((event) => handleEventRef.current(event));
+  };
+
+  const abandonOpening = (sessionId: string, owner: number) => {
+    const buffered = releaseOpening(sessionId, owner);
+    if (!buffered) return;
+    // 已缓存会话的界面还在，打开中断后要把期间事件补回去
+    if (runtimeOf(sessionId).loaded) replayOpening(buffered);
+  };
+
   const openWorkspace = useCallback(
     async (id?: string, forceReload = false) => {
       const generation = ++openGenerationRef.current;
-      const titleEpochAtStart = new Map(titleEpochRef.current);
       setSessionReady(false);
       setOpenFailed(false);
       boundSessionRef.current = undefined;
       userPrefsDirtyRef.current = false;
+      let openingSessionId: string | undefined;
+      // 重开当前会话时，打开命令返回前旧订阅仍可能送来事件，先按当前会话收下
+      const previousSessionId = sessionIdRef.current;
+      if (previousSessionId) claimOpening(previousSessionId, generation);
       try {
-        const session = await openAgentWorkspace(id);
-        if (generation !== openGenerationRef.current) return session.workspaceId;
-        const runtime = runtimeOf(session.id);
-        const titleEpochNow = titleEpochRef.current.get(session.id) ?? 0;
-        const titleEpochBefore = titleEpochAtStart.get(session.id) ?? 0;
-        // 打开期间若已收到更新的标题，保留事件结果，避免稍早的快照盖掉
-        if (titleEpochNow <= titleEpochBefore) {
-          runtime.title = session.title?.trim() || undefined;
+        const opened = await openAgentWorkspace(id);
+        openingSessionId = opened.id;
+        if (generation !== openGenerationRef.current) {
+          if (previousSessionId) abandonOpening(previousSessionId, generation);
+          return opened.workspaceId;
         }
+        if (previousSessionId && previousSessionId !== opened.id) {
+          abandonOpening(previousSessionId, generation);
+        }
+        const runtime = runtimeOf(opened.id);
         const cached = !forceReload && runtime.loaded;
+        claimOpening(opened.id, generation);
+        try {
+          await subscribeAgent(opened.id, (event) => handleEventRef.current(event));
+          subscribedRef.current.set(opened.id, Promise.resolve());
+        } catch {
+          // 订阅失败时仍打开会话，发送时再订一次
+          subscribedRef.current.delete(opened.id);
+        }
+        if (generation !== openGenerationRef.current) {
+          abandonOpening(opened.id, generation);
+          return opened.workspaceId;
+        }
+        if (!cached) {
+          const page = await listAgentItems(opened.id);
+          if (generation !== openGenerationRef.current) {
+            abandonOpening(opened.id, generation);
+            return opened.workspaceId;
+          }
+          runtime.messages = itemsToMessages(page.items, page.activeTurn);
+          for (const steer of page.queuedSteers ?? []) {
+            const exists = runtime.messages.some(
+              (item) =>
+                (item.role === 'system' && item.steerId === steer.steerId) ||
+                (item.role === 'user' && item.id === steer.steerId),
+            );
+            if (exists) continue;
+            runtime.messages.push({
+              id: steer.steerId,
+              role: 'system',
+              steerId: steer.steerId,
+              content: steer.text,
+              status: 'queued',
+              waitingApproval: steer.waitingApproval,
+              endsQuestion: steer.endsQuestion,
+              streaming: false,
+            });
+          }
+          runtime.historyCursor = page.items[0]?.seq;
+          runtime.hasMoreHistory = page.hasMore;
+          runtime.lastSeq = page.historySeq ?? 0;
+          runtime.loaded = true;
+          // 重放前只对齐历史页上的轮次，避免提前切到下一轮而丢掉上一轮尾部事件
+          if (page.activeTurn != null) {
+            runtime.currentTurn = Math.max(runtime.currentTurn, page.activeTurn);
+            runtime.finishedTurn = Math.max(runtime.finishedTurn, page.activeTurn - 1);
+          }
+        }
+        const session = await getAgentSession(opened.workspaceId);
+        if (generation !== openGenerationRef.current) {
+          abandonOpening(opened.id, generation);
+          return opened.workspaceId;
+        }
+        runtime.title = session.title?.trim() || undefined;
         if (!cached) {
           persistSessionPrefs(session);
           runtime.plans = session.currentPlan ? [session.currentPlan] : [];
-          const page = await listAgentItems(session.id);
-          if (generation !== openGenerationRef.current) return session.workspaceId;
-          runtime.messages = itemsToMessages(page.items, session.activeTurn);
-          runtime.historyCursor = page.items[0]?.seq;
-          runtime.hasMoreHistory = page.hasMore;
-          runtime.loaded = true;
         } else if (session.currentPlan) {
           runtime.plans = [
             ...runtime.plans.filter(
@@ -495,15 +582,10 @@ export function useAgentChat() {
             session.currentPlan,
           ];
         }
-        applyTurnSnapshot(runtime, session);
         applyPendingSnapshot(runtime, session);
-        try {
-          await subscribeAgent(session.id, (event) => handleEventRef.current(event));
-          subscribedRef.current.set(session.id, Promise.resolve());
-        } catch {
-          // 订阅失败时仍打开会话，发送时再订一次
-          subscribedRef.current.delete(session.id);
-        }
+        const buffered = releaseOpening(opened.id, generation) ?? [];
+        replayOpening(buffered);
+        applyTurnSnapshot(runtime, session);
         await refreshUsage(session.id);
         if (generation !== openGenerationRef.current) return session.workspaceId;
         // 打开完成后再切界面，避免消息区停在半新半旧状态
@@ -516,6 +598,8 @@ export function useAgentChat() {
         setOpenFailed(false);
         return session.workspaceId;
       } catch (error) {
+        if (openingSessionId) abandonOpening(openingSessionId, generation);
+        else if (previousSessionId) abandonOpening(previousSessionId, generation);
         if (generation === openGenerationRef.current) {
           setSessionReady(false);
           setOpenFailed(true);
@@ -537,7 +621,6 @@ export function useAgentChat() {
 
   const reloadFromStore = useCallback(() => {
     runtimesRef.current.clear();
-    titleEpochRef.current.clear();
     subscribedRef.current.clear();
     setSessionReady(false);
     boundSessionRef.current = undefined;
@@ -692,6 +775,44 @@ export function useAgentChat() {
     }));
   };
 
+  const applyApprovalResolved = (callId: string, status: ApprovalStatusDto) => {
+    const decidedAt = Date.now();
+    updateToolPart(callId, (part) => {
+      if (status === 'allowed') {
+        // 本地点击已经落下允许时，重放同一结果不能把完成态改回执行中
+        if (part.approvalStatus === 'allowed') return part;
+        if (part.endedAt != null) return { ...part, approvalStatus: 'allowed' };
+        return {
+          ...part,
+          approvalStatus: 'allowed',
+          toolStatus: 'loading',
+          startedAt: decidedAt,
+          endedAt: null,
+        };
+      }
+      if (status === 'denied') {
+        if (part.approvalStatus === 'denied') return part;
+        return {
+          ...part,
+          approvalStatus: 'denied',
+          toolStatus: 'error',
+          endedAt: part.endedAt ?? decidedAt,
+        };
+      }
+      if (status === 'cancelled') {
+        if (part.approvalStatus === 'cancelled') return part;
+        return {
+          ...part,
+          approvalStatus: 'cancelled',
+          toolStatus: 'error',
+          output: part.output ?? '已取消',
+          endedAt: part.endedAt ?? decidedAt,
+        };
+      }
+      return part;
+    });
+  };
+
   const applyOutputDelta = (callId: string, delta: string) => {
     updateToolPart(callId, (part) => ({
       ...part,
@@ -755,8 +876,28 @@ export function useAgentChat() {
   };
 
   const applySteerQueued = (event: Extract<AgentEventDto, { kind: 'steerQueued' }>) => {
-    setMessages((current) =>
-      current.map((item) =>
+    setMessages((current) => {
+      const exists = current.some(
+        (item) =>
+          (item.role === 'system' && item.steerId === event.steerId) ||
+          (item.role === 'user' && item.id === event.steerId),
+      );
+      if (!exists) {
+        return [
+          ...current,
+          {
+            id: event.steerId,
+            role: 'system',
+            steerId: event.steerId,
+            content: event.text,
+            status: 'queued',
+            waitingApproval: event.waitingApproval,
+            endsQuestion: event.endsQuestion,
+            streaming: false,
+          },
+        ];
+      }
+      return current.map((item) =>
         item.role === 'system' && item.steerId === event.steerId
           ? {
               ...item,
@@ -764,8 +905,8 @@ export function useAgentChat() {
               endsQuestion: event.endsQuestion,
             }
           : item,
-      ),
-    );
+      );
+    });
     if (event.endsQuestion) {
       const pending = pendingQuestionRef.current;
       if (pending) {
@@ -842,10 +983,19 @@ export function useAgentChat() {
 
   const handleEvent = (event: AgentEventDto) => {
     if (event.agentId !== MAIN_AGENT_ID) return;
+    const opening = openingEventsRef.current.get(event.sessionId);
+    if (opening) {
+      opening.events.push(event);
+      return;
+    }
+    const runtime = runtimeOf(event.sessionId);
+    if (typeof event.seq === 'number' && event.seq <= runtime.lastSeq) return;
     processingSessionRef.current = event.sessionId;
-    runtimeOf(event.sessionId);
     try {
       handleSessionEvent(event);
+      if (typeof event.seq === 'number' && event.seq > runtime.lastSeq) {
+        runtime.lastSeq = event.seq;
+      }
     } finally {
       processingSessionRef.current = undefined;
     }
@@ -855,10 +1005,6 @@ export function useAgentChat() {
     if (event.kind === 'titleUpdated') {
       const title = event.title.trim();
       runtimeOf(event.sessionId).title = title || undefined;
-      titleEpochRef.current.set(
-        event.sessionId,
-        (titleEpochRef.current.get(event.sessionId) ?? 0) + 1,
-      );
       if (viewingCurrent() && sessionReadyRef.current) {
         setSessionTitleState(title || undefined);
       }
@@ -931,6 +1077,7 @@ export function useAgentChat() {
     }
     if (event.kind === 'toolFinished') {
       finishTool(event.callId, event.output, event.isError, event.meta);
+      if (pendingQuestionRef.current?.callId === event.callId) clearQuestion();
       return;
     }
     if (event.kind === 'toolOutputDelta') {
@@ -939,6 +1086,10 @@ export function useAgentChat() {
     }
     if (event.kind === 'approvalRequired') {
       applyApprovalRequired(event.callId, event.approval);
+      return;
+    }
+    if (event.kind === 'approvalResolved') {
+      applyApprovalResolved(event.callId, event.status);
       return;
     }
     if (event.kind === 'questionRequired') {
@@ -1006,15 +1157,15 @@ export function useAgentChat() {
   const ensureSubscribed = (sessionId: string) => {
     const existing = subscribedRef.current.get(sessionId);
     if (existing) return existing;
-    const pending = subscribeAgent(sessionId, (event) => handleEventRef.current(event)).catch(
-      (error: unknown) => {
+    const pending = subscribeAgent(sessionId, (event) => handleEventRef.current(event))
+      .then(() => undefined)
+      .catch((error: unknown) => {
         // 失败后丢掉这次订阅，下次发送才能重新订上事件流
         if (subscribedRef.current.get(sessionId) === pending) {
           subscribedRef.current.delete(sessionId);
         }
         throw error;
-      },
-    );
+      });
     subscribedRef.current.set(sessionId, pending);
     return pending;
   };

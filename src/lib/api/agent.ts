@@ -15,6 +15,7 @@ import type { AgentSteerResultDto } from './bindings/AgentSteerResultDto';
 import type { AgentTurnAcceptedDto } from './bindings/AgentTurnAcceptedDto';
 import type { ApprovalDecision } from './bindings/ApprovalDecision';
 import type { ApprovalDto } from './bindings/ApprovalDto';
+import type { ApprovalStatusDto } from './bindings/ApprovalStatusDto';
 import type { PlanDetailDto } from './bindings/PlanDetailDto';
 import type { PlanDto } from './bindings/PlanDto';
 import type { QuestionAnswerDto } from './bindings/QuestionAnswerDto';
@@ -40,6 +41,7 @@ export type {
   AgentTurnAcceptedDto,
   ApprovalDecision,
   ApprovalDto,
+  ApprovalStatusDto,
   PlanDetailDto,
   PlanDto,
   QuestionAnswerDto,
@@ -62,15 +64,15 @@ function toIpcError(error: unknown): IpcError {
 /** 按会话留住 Channel，切走工作区后后台循环仍能把事件送到前端 */
 const sessionChannels = new Map<string, Channel<AgentEventDto>>();
 
-/** 订阅会话事件流；重复订阅时后端只替换接收端，进行中的轮次改走新 Channel */
+/** 订阅会话事件流；重复订阅时后端只替换接收端，并补发尚未写入历史的事件 */
 export async function subscribeAgent(
   sessionId: string,
   onEvent: (event: AgentEventDto) => void,
-): Promise<void> {
+): Promise<number> {
   const channel = new Channel<AgentEventDto>(onEvent);
   sessionChannels.set(sessionId, channel);
   try {
-    await invoke(Command.AgentSubscribe, { sessionId, channel });
+    return await invoke<number>(Command.AgentSubscribe, { sessionId, channel });
   } catch (error) {
     if (sessionChannels.get(sessionId) === channel) {
       sessionChannels.delete(sessionId);
@@ -141,6 +143,11 @@ export function openAgentWorkspace(workspaceId?: string): Promise<AgentSessionDt
   return call<AgentSessionDto>(Command.AgentOpenWorkspace, {
     workspaceId: workspaceId ?? null,
   });
+}
+
+/** 读取该工作区会话的当前状态；不改当前工作区，也不记打开时间 */
+export function getAgentSession(workspaceId: string): Promise<AgentSessionDto> {
+  return call<AgentSessionDto>(Command.AgentGetSession, { workspaceId });
 }
 
 /** 按轮分页加载历史；beforeSeq 为空时取最近一页 */

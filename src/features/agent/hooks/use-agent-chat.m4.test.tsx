@@ -14,6 +14,7 @@ const {
   approveAgent,
   answerAgent,
   openAgentWorkspace,
+  getAgentSession,
   listAgentItems,
   getAgentUsage,
   updateAgentSession,
@@ -27,6 +28,7 @@ const {
   approveAgent: vi.fn(async () => undefined),
   answerAgent: vi.fn(async () => undefined),
   openAgentWorkspace: vi.fn(),
+  getAgentSession: vi.fn(),
   listAgentItems: vi.fn(),
   getAgentUsage: vi.fn(),
   updateAgentSession: vi.fn(),
@@ -45,6 +47,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     approveAgent,
     answerAgent,
     openAgentWorkspace,
+    getAgentSession,
     listAgentItems,
     getAgentUsage,
     updateAgentSession,
@@ -55,6 +58,15 @@ import { useAgentChat } from './use-agent-chat';
 
 let emitTest: ((event: AgentEventDto) => void) | undefined;
 const emit = (event: AgentEventDto) => emitTest?.(event);
+
+/** 测试事件大多写成 seq: 1；按到达顺序改成递增序号，避免后到的事件被当成重复丢掉 */
+function sequenced(onEvent: (event: AgentEventDto) => void) {
+  let seq = 0;
+  return (event: AgentEventDto) => {
+    seq += 1;
+    onEvent(event.seq > 1 ? event : { ...event, seq });
+  };
+}
 
 const flashModel = {
   id: 'deepseek-flash',
@@ -81,7 +93,7 @@ describe('useAgentChat M4 交互', () => {
     startAgent.mockReset();
     subscribeAgent.mockReset();
     subscribeAgent.mockImplementation(async (_sessionId, onEvent) => {
-      emitTest = onEvent;
+      emitTest = sequenced(onEvent);
     });
     startAgent.mockResolvedValue({ turnId: 1 });
     cancelAgent.mockReset();
@@ -106,7 +118,16 @@ describe('useAgentChat M4 交互', () => {
       pendingQuestion: null,
       title: null,
     }));
-    listAgentItems.mockResolvedValue({ items: [], hasMore: false });
+    getAgentSession.mockImplementation(async (workspaceId: string) =>
+      openAgentWorkspace(workspaceId),
+    );
+    listAgentItems.mockResolvedValue({
+      items: [],
+      hasMore: false,
+      historySeq: 0,
+      activeTurn: null,
+      queuedSteers: [],
+    });
     getAgentUsage.mockResolvedValue({
       inputTokens: null,
       contextWindow: 128000,
@@ -132,6 +153,7 @@ describe('useAgentChat M4 交互', () => {
         turnId: 1,
       };
       emit({
+        seq: 1,
         ...base,
         kind: 'toolStarted',
         callId: 'c1',
@@ -140,6 +162,7 @@ describe('useAgentChat M4 交互', () => {
         workspaceRoot: 'C:\\work',
       });
       emit({
+        seq: 1,
         ...base,
         kind: 'approvalRequired',
         callId: 'c1',
@@ -153,12 +176,14 @@ describe('useAgentChat M4 交互', () => {
       });
       finishTurn = () => {
         emit({
+          seq: 1,
           ...base,
           kind: 'toolOutputDelta',
           callId: 'c1',
           delta: 'hi\n',
         });
         emit({
+          seq: 1,
           ...base,
           kind: 'toolFinished',
           callId: 'c1',
@@ -166,7 +191,12 @@ describe('useAgentChat M4 交互', () => {
           isError: false,
           meta: { kind: 'shell', exitCode: 0, timedOut: false, cancelled: false },
         });
-        emit({ ...base, kind: 'turnFinished', cancelled: false });
+        emit({
+          seq: 1,
+          ...base,
+          kind: 'turnFinished',
+          cancelled: false,
+        });
       };
       return { turnId: 1 };
     });
@@ -209,6 +239,7 @@ describe('useAgentChat M4 交互', () => {
         turnId: 1,
       };
       emit({
+        seq: 1,
         ...base,
         kind: 'toolStarted',
         callId: 'q1',
@@ -217,6 +248,7 @@ describe('useAgentChat M4 交互', () => {
         workspaceRoot: 'C:\\work',
       });
       emit({
+        seq: 1,
         ...base,
         kind: 'questionRequired',
         callId: 'q1',
@@ -233,6 +265,7 @@ describe('useAgentChat M4 交互', () => {
       });
       finishTurn = () => {
         emit({
+          seq: 1,
           ...base,
           kind: 'toolFinished',
           callId: 'q1',
@@ -240,7 +273,12 @@ describe('useAgentChat M4 交互', () => {
           isError: false,
           meta: { kind: 'question', answered: true, endedByMessage: false },
         });
-        emit({ ...base, kind: 'turnFinished', cancelled: false });
+        emit({
+          seq: 1,
+          ...base,
+          kind: 'turnFinished',
+          cancelled: false,
+        });
       };
       return { turnId: 1 };
     });
@@ -283,6 +321,7 @@ describe('useAgentChat M4 交互', () => {
         turnId: 1,
       };
       emit({
+        seq: 1,
         ...base,
         kind: 'toolStarted',
         callId: 'q1',
@@ -291,6 +330,7 @@ describe('useAgentChat M4 交互', () => {
         workspaceRoot: 'C:\\work',
       });
       emit({
+        seq: 1,
         ...base,
         kind: 'questionRequired',
         callId: 'q1',
@@ -307,6 +347,7 @@ describe('useAgentChat M4 交互', () => {
       });
       finishTurn = () => {
         emit({
+          seq: 1,
           ...base,
           kind: 'toolFinished',
           callId: 'q1',
@@ -314,7 +355,12 @@ describe('useAgentChat M4 交互', () => {
           isError: false,
           meta: { kind: 'question', answered: false, endedByMessage: true },
         });
-        emit({ ...base, kind: 'turnFinished', cancelled: false });
+        emit({
+          seq: 1,
+          ...base,
+          kind: 'turnFinished',
+          cancelled: false,
+        });
       };
       return { turnId: 1 };
     });
@@ -327,6 +373,7 @@ describe('useAgentChat M4 交互', () => {
       };
       const event: AgentEventDto = {
         ...base,
+        seq: 1,
         kind: 'steerQueued',
         steerId: request.steerId,
         text: request.input,
@@ -372,6 +419,7 @@ describe('useAgentChat M4 交互', () => {
         turnId: 1,
       };
       emit({
+        seq: 1,
         ...base,
         kind: 'toolStarted',
         callId: 'c-list',
@@ -380,6 +428,7 @@ describe('useAgentChat M4 交互', () => {
         workspaceRoot: 'C:\\work',
       });
       emit({
+        seq: 1,
         ...base,
         kind: 'approvalRequired',
         callId: 'c-list',
@@ -423,6 +472,7 @@ describe('useAgentChat M4 交互', () => {
     });
     act(() => {
       emit({
+        seq: 1,
         sessionId: session,
         agentId: 'main',
         parentAgentId: null,
@@ -440,6 +490,7 @@ describe('useAgentChat M4 交互', () => {
     });
     act(() => {
       emit({
+        seq: 1,
         sessionId: session,
         agentId: 'main',
         parentAgentId: null,
@@ -474,6 +525,7 @@ describe('useAgentChat M4 交互', () => {
         turnId: 1,
       };
       emit({
+        seq: 1,
         ...base,
         kind: 'toolStarted',
         callId: 'c1',
@@ -482,6 +534,7 @@ describe('useAgentChat M4 交互', () => {
         workspaceRoot: 'C:\\work',
       });
       emit({
+        seq: 1,
         ...base,
         kind: 'approvalRequired',
         callId: 'c1',
@@ -497,6 +550,7 @@ describe('useAgentChat M4 交互', () => {
     });
     steerAgent.mockImplementation(async (request) => {
       emit({
+        seq: 1,
         kind: 'steerQueued',
         sessionId: request.sessionId,
         agentId: 'main',
@@ -540,6 +594,7 @@ describe('useAgentChat M4 交互', () => {
     };
     act(() => {
       emit({
+        seq: 1,
         ...base,
         kind: 'toolFinished',
         callId: 'c1',
@@ -547,7 +602,12 @@ describe('useAgentChat M4 交互', () => {
         isError: false,
         meta: { kind: 'shell', exitCode: 0, timedOut: false, cancelled: false },
       });
-      emit({ ...base, kind: 'steerInjected', steerIds: steerIds.slice(0, 1) });
+      emit({
+        seq: 1,
+        ...base,
+        kind: 'steerInjected',
+        steerIds: steerIds.slice(0, 1),
+      });
     });
     // 仍在排队的插话留在等待气泡下方
     expect(result.current.messages.map((item) => item.role)).toEqual([
@@ -559,7 +619,12 @@ describe('useAgentChat M4 交互', () => {
     ]);
     expect(result.current.messages[3]).toMatchObject({ streaming: true, parts: [] });
     act(() => {
-      emit({ ...base, kind: 'steerInjected', steerIds: steerIds.slice(1) });
+      emit({
+        seq: 1,
+        ...base,
+        kind: 'steerInjected',
+        steerIds: steerIds.slice(1),
+      });
     });
     // 连续注入只保留最后一条插话下方的等待气泡
     expect(result.current.messages.map((item) => item.role)).toEqual([
@@ -572,8 +637,18 @@ describe('useAgentChat M4 交互', () => {
     const waiting = result.current.messages[4];
     expect(waiting).toMatchObject({ streaming: true, parts: [] });
     act(() => {
-      emit({ ...base, kind: 'textDelta', text: '已停下，等你决定。' });
-      emit({ ...base, kind: 'turnFinished', cancelled: false });
+      emit({
+        seq: 1,
+        ...base,
+        kind: 'textDelta',
+        text: '已停下，等你决定。',
+      });
+      emit({
+        seq: 1,
+        ...base,
+        kind: 'turnFinished',
+        cancelled: false,
+      });
     });
     await act(async () => {
       finishTurn?.();

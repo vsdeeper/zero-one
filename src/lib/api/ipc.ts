@@ -28,6 +28,7 @@ export const Command = {
   AgentGetPlan: 'agent_get_plan',
   AgentExecutePlan: 'agent_execute_plan',
   AgentOpenWorkspace: 'agent_open_workspace',
+  AgentGetSession: 'agent_get_session',
   AgentListItems: 'agent_list_items',
   AgentUpdateSession: 'agent_update_session',
   AgentGetUsage: 'agent_get_usage',

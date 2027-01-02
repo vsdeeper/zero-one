@@ -230,6 +230,7 @@ async fn request_approval(ctx: &ToolContext, approval: ApprovalDto) -> ApprovalO
             ctx.interaction
                 .journal()
                 .mark_execution_started(&ctx.call_id);
+            events.approval_resolved(ctx.call_id.clone(), ApprovalStatusDto::Allowed);
             ApprovalOutcome::Allowed
         }
         Some(ApprovalDecision::Deny) => {
@@ -237,6 +238,7 @@ async fn request_approval(ctx: &ToolContext, approval: ApprovalDto) -> ApprovalO
                 .journal()
                 .record_approval_status(&ctx.call_id, ApprovalStatusDto::Denied);
             ctx.interaction.journal().mark_ended(&ctx.call_id);
+            events.approval_resolved(ctx.call_id.clone(), ApprovalStatusDto::Denied);
             ApprovalOutcome::Denied
         }
         None => {
@@ -244,6 +246,7 @@ async fn request_approval(ctx: &ToolContext, approval: ApprovalDto) -> ApprovalO
                 .journal()
                 .record_approval_status(&ctx.call_id, ApprovalStatusDto::Cancelled);
             ctx.interaction.journal().mark_ended(&ctx.call_id);
+            events.approval_resolved(ctx.call_id.clone(), ApprovalStatusDto::Cancelled);
             ApprovalOutcome::Cancelled
         }
     }

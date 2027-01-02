@@ -884,6 +884,7 @@ pub async fn run(
     runtime.set_generating(false);
     runtime.set_steer_interruptible(false);
     if hit_max_turns {
+        mark_limit_reached(&items, &mut flags, &turns, runtime.persist_turn);
         events.limit_reached();
     }
     discard_steer(&steer, &events, &runtime).await;
@@ -1202,6 +1203,30 @@ async fn publish_history(
 ) {
     if let Some(on_items) = &runtime.on_items {
         on_items(items.to_vec(), flags.to_vec(), turns.to_vec()).await;
+    }
+}
+
+/// 把上限标记写到本轮最后一条未隐藏的思考、正文或工具条目上
+fn mark_limit_reached(items: &[Item], flags: &mut [StoredItem], turns: &[u32], persist_turn: u32) {
+    for index in (0..items.len()).rev() {
+        if turns.get(index).copied() != Some(persist_turn) {
+            continue;
+        }
+        if flags.get(index).is_some_and(|stored| stored.hidden) {
+            continue;
+        }
+        match &items[index] {
+            Item::Reasoning { .. }
+            | Item::AssistantText { .. }
+            | Item::ToolCall { .. }
+            | Item::ToolResult { .. } => {
+                if let Some(stored) = flags.get_mut(index) {
+                    stored.limit_reached = true;
+                }
+                return;
+            }
+            _ => {}
+        }
     }
 }
 

@@ -29,7 +29,7 @@ use crate::dto::agent::{
     AgentSessionDto, AgentStartRequestDto, AgentSteerOutcome, AgentSteerRequestDto,
     AgentSteerResultDto, AgentTurnAcceptedDto, AgentUpdateSessionDto, AgentUsageDto,
     ApprovalDecision, PendingApprovalDto, PendingQuestionDto, PlanDetailDto, PlanDto, PlanStatus,
-    QuestionAnswerDto, RunMode,
+    QuestionAnswerDto, QueuedSteerDto, RunMode,
 };
 use crate::error::{AppError, AppResult};
 use crate::services::llm::{Item, ModelAdapter, OpenAiChatAdapter};
@@ -45,6 +45,16 @@ struct Subscription {
     emit: Arc<std::sync::Mutex<AgentEmit>>,
     send_lock: Arc<std::sync::Mutex<()>>,
     active_cancel: Arc<std::sync::Mutex<Option<(u32, CancellationToken)>>>,
+    /// 已发出的最大事件序号
+    event_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// 历史落库时覆盖到的事件序号
+    history_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// 与这次落库对应的进行中轮次；空闲为 None
+    history_turn: Arc<std::sync::Mutex<Option<u32>>>,
+    /// 与这次落库对应、仍在排队的插话
+    history_steers: Arc<std::sync::Mutex<Vec<QueuedSteerDto>>>,
+    /// 尚未被历史覆盖的事件；重订时补给新接收端
+    pending: Arc<std::sync::Mutex<Vec<AgentEventDto>>>,
 }
 
 /// 一个 agent 的对话历史与运行状态。M2～M6 每个会话只登记主 agent，M7 起同一会话按 agent_id 登记多个，
@@ -300,6 +310,15 @@ pub struct AgentHub {
     /// 单测把主循环轮数上限压低，便于覆盖达到上限时丢弃插话
     #[cfg(test)]
     max_turns_override: std::sync::atomic::AtomicU32,
+    /// 单测在条目已写入、水位尚未推进时暂停，用来确认历史读取会等待
+    #[cfg(test)]
+    persist_hold: Mutex<Option<PersistHold>>,
+}
+
+#[cfg(test)]
+struct PersistHold {
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl AgentHub {
@@ -316,6 +335,8 @@ impl AgentHub {
             title_enabled: std::sync::atomic::AtomicBool::new(!cfg!(test)),
             #[cfg(test)]
             max_turns_override: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            persist_hold: Mutex::new(None),
         }
     }
 
@@ -338,7 +359,8 @@ impl AgentHub {
     }
 
     /// 订阅会话事件。重复订阅时只替换接收端，保留发送锁和取消槽，开发环境 StrictMode 会订两次。
-    pub async fn subscribe(&self, session_id: &str, emit: AgentEmit) -> AppResult<()> {
+    /// 返回当前历史已覆盖到的事件序号。
+    pub async fn subscribe(&self, session_id: &str, emit: AgentEmit) -> AppResult<u64> {
         let session_id = session_id.trim();
         if session_id.is_empty() {
             return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
@@ -347,8 +369,13 @@ impl AgentHub {
         if let Some(existing) = subscriptions.get(session_id) {
             // 与发送共用同一把锁，避免替换过程中同一事件落到新旧两个接收端
             let _guard = existing.send_lock.lock().expect("发送锁 poisoned");
-            *existing.emit.lock().expect("订阅锁 poisoned") = emit;
-            return Ok(());
+            *existing.emit.lock().expect("订阅锁 poisoned") = emit.clone();
+            // 刷新后旧页面已经收过的增量，要补给新页面；已写入历史的由前端按序号丢掉
+            let pending = existing.pending.lock().expect("事件缓冲 poisoned").clone();
+            for event in pending {
+                let _ = emit(event);
+            }
+            return Ok(existing.history_seq.load(Ordering::SeqCst));
         }
         subscriptions.insert(
             session_id.to_string(),
@@ -356,9 +383,14 @@ impl AgentHub {
                 emit: Arc::new(std::sync::Mutex::new(emit)),
                 send_lock: Arc::new(std::sync::Mutex::new(())),
                 active_cancel: Arc::new(std::sync::Mutex::new(None)),
+                event_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                history_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                history_turn: Arc::new(std::sync::Mutex::new(None)),
+                history_steers: Arc::new(std::sync::Mutex::new(Vec::new())),
+                pending: Arc::new(std::sync::Mutex::new(Vec::new())),
             },
         );
-        Ok(())
+        Ok(0)
     }
 
     async fn require_subscription(&self, session_id: &str) -> AppResult<Subscription> {
@@ -370,6 +402,11 @@ impl AgentHub {
                 emit: subscription.emit.clone(),
                 send_lock: subscription.send_lock.clone(),
                 active_cancel: subscription.active_cancel.clone(),
+                event_seq: subscription.event_seq.clone(),
+                history_seq: subscription.history_seq.clone(),
+                history_turn: subscription.history_turn.clone(),
+                history_steers: subscription.history_steers.clone(),
+                pending: subscription.pending.clone(),
             })
             .ok_or_else(|| AppError::InvalidArgument("请先订阅会话事件".into()))
     }
@@ -379,11 +416,26 @@ impl AgentHub {
         let emit = subscription.emit.clone();
         let send_lock = subscription.send_lock.clone();
         let active_cancel = subscription.active_cancel.clone();
+        let event_seq = subscription.event_seq.clone();
+        let history_seq = subscription.history_seq.clone();
+        let pending = subscription.pending.clone();
         let session_id = session_id.to_string();
-        Arc::new(move |event| {
+        Arc::new(move |mut event| {
             let _guard = send_lock.lock().expect("发送锁 poisoned");
+            let seq = event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            event.set_seq(seq);
+            pending
+                .lock()
+                .expect("事件缓冲 poisoned")
+                .push(event.clone());
             let current = emit.lock().expect("订阅锁 poisoned").clone();
-            if current(event) {
+            let delivered = current(event);
+            let covered = history_seq.load(Ordering::SeqCst);
+            pending
+                .lock()
+                .expect("事件缓冲 poisoned")
+                .retain(|item| item.seq() > covered);
+            if delivered {
                 return true;
             }
             tracing::warn!(session_id = %session_id, "会话事件发送失败，取消本轮");
@@ -397,6 +449,73 @@ impl AgentHub {
     async fn session_emit(&self, session_id: &str) -> AppResult<AgentEmit> {
         let subscription = self.require_subscription(session_id).await?;
         Ok(self.serial_emit(session_id, &subscription))
+    }
+
+    async fn history_seq_of(&self, session_id: &str) -> u64 {
+        self.subscriptions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|subscription| subscription.history_seq.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    async fn history_turn_of(&self, session_id: &str) -> Option<u32> {
+        self.subscriptions
+            .lock()
+            .await
+            .get(session_id)
+            .and_then(|subscription| *subscription.history_turn.lock().expect("历史轮次 poisoned"))
+    }
+
+    async fn history_steers_of(&self, session_id: &str) -> Vec<QueuedSteerDto> {
+        self.subscriptions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|subscription| {
+                subscription
+                    .history_steers
+                    .lock()
+                    .expect("历史插话 poisoned")
+                    .clone()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 历史写入成功后推进覆盖序号、对应轮次和排队插话，并丢掉已经写进历史的事件
+    async fn mark_history_seq(
+        &self,
+        session_id: &str,
+        covered: u64,
+        active_turn: Option<u32>,
+        queued_steers: Vec<QueuedSteerDto>,
+    ) {
+        let subscriptions = self.subscriptions.lock().await;
+        let Some(subscription) = subscriptions.get(session_id) else {
+            return;
+        };
+        let _guard = subscription.send_lock.lock().expect("发送锁 poisoned");
+        subscription.history_seq.store(covered, Ordering::SeqCst);
+        *subscription.history_turn.lock().expect("历史轮次 poisoned") = active_turn;
+        *subscription
+            .history_steers
+            .lock()
+            .expect("历史插话 poisoned") = queued_steers;
+        subscription
+            .pending
+            .lock()
+            .expect("事件缓冲 poisoned")
+            .retain(|event| event.seq() > covered);
+    }
+
+    #[cfg(test)]
+    async fn pause_after_persist_write(&self) {
+        let Some(hold) = self.persist_hold.lock().await.take() else {
+            return;
+        };
+        hold.reached.notify_one();
+        hold.release.notified().await;
     }
 
     pub fn with_paths(mut self, paths: AgentPaths) -> Self {
@@ -511,18 +630,51 @@ impl AgentHub {
             return Ok(());
         };
         let _guard = self.persist_lock.lock().await;
-        let (items, flags, turns) = {
+        // 先取出序号计数，再和条目放进同一次会话锁，避免中间新发出的事件被算进已覆盖范围
+        let event_seq = {
+            self.subscriptions
+                .lock()
+                .await
+                .get(session_id)
+                .map(|subscription| subscription.event_seq.clone())
+        };
+        let (items, flags, turns, covered, active_turn, queued_steers) = {
             let sessions = self.sessions.lock().await;
             let Some(agent) = main_slot(&sessions, session_id) else {
                 return Ok(());
             };
+            let covered = event_seq
+                .as_ref()
+                .map(|seq| seq.load(Ordering::SeqCst))
+                .unwrap_or(0);
+            // 先会话后队列，与 steer 入队时相同；steerQueued 也在这两把锁内发出
+            let queued_steers = agent
+                .steer
+                .lock()
+                .await
+                .snapshot()
+                .into_iter()
+                .map(|entry| QueuedSteerDto {
+                    steer_id: entry.id,
+                    text: entry.text,
+                    waiting_approval: entry.waiting_approval,
+                    ends_question: entry.ends_question,
+                })
+                .collect();
             (
                 agent.items.clone(),
                 agent.item_flags.clone(),
                 agent.item_turns.clone(),
+                covered,
+                agent.active_turn,
+                queued_steers,
             )
         };
         session_db::sync_items(db, session_id, &items, &flags, &turns).await?;
+        #[cfg(test)]
+        self.pause_after_persist_write().await;
+        self.mark_history_seq(session_id, covered, active_turn, queued_steers)
+            .await;
         Ok(())
     }
 
@@ -558,6 +710,25 @@ impl AgentHub {
         self.wait_for_titles().await;
         self.sessions.lock().await.clear();
         self.plans.lock().await.clear();
+        {
+            let subscriptions = self.subscriptions.lock().await;
+            for subscription in subscriptions.values() {
+                let _guard = subscription.send_lock.lock().expect("发送锁 poisoned");
+                subscription
+                    .pending
+                    .lock()
+                    .expect("事件缓冲 poisoned")
+                    .clear();
+                let seq = subscription.event_seq.load(Ordering::SeqCst);
+                subscription.history_seq.store(seq, Ordering::SeqCst);
+                *subscription.history_turn.lock().expect("历史轮次 poisoned") = None;
+                subscription
+                    .history_steers
+                    .lock()
+                    .expect("历史插话 poisoned")
+                    .clear();
+            }
+        }
         self.store_generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -727,7 +898,15 @@ impl AgentHub {
         let Some(db) = self.db() else {
             return Err(AppError::Config("会话存储未就绪".into()));
         };
-        session_db::list_item_page(db, session_id, before_seq).await
+        // 装入过程自己会取 persist_lock，这里必须等它结束再持锁，内容和水位才是同一次落库
+        let _guard = self.persist_lock.lock().await;
+        let mut page = session_db::list_item_page(db, session_id, before_seq).await?;
+        page.history_seq = self.history_seq_of(session_id).await;
+        page.active_turn = self.history_turn_of(session_id).await;
+        if before_seq.is_none() {
+            page.queued_steers = self.history_steers_of(session_id).await;
+        }
+        Ok(page)
     }
 
     /// 保存会话的模型、模式与推理
@@ -1720,8 +1899,16 @@ impl AgentHub {
                 return Ok(());
             }
         }
+        // 作废可能发生在写库期间；打开会话读的是库里的标题，取消后要把旧标题写回去
+        let previous = self.previous_title(job).await?;
         session_db::save_session_title(&job.db, &job.session_id, &title).await?;
         if job.store_generation != self.store_generation() || job.cancel.is_cancelled() {
+            session_db::save_session_title(
+                &job.db,
+                &job.session_id,
+                previous.as_deref().unwrap_or(""),
+            )
+            .await?;
             return Ok(());
         }
         {
@@ -1738,6 +1925,7 @@ impl AgentHub {
                 session_id: job.session_id.clone(),
                 agent_id: MAIN_AGENT_ID.to_string(),
                 parent_agent_id: None,
+                seq: 0,
                 title,
             });
         }
@@ -2434,7 +2622,7 @@ fn redact_plan_history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::agent::PlanProgressDto;
+    use crate::dto::agent::{ApprovalStatusDto, PlanProgressDto};
     use std::sync::OnceLock;
     use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -6815,6 +7003,886 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_seq_covers_persisted_events_and_resubscribe_replays_the_rest() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let first = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_clone = first.clone();
+        let subscribed = hub
+            .subscribe(
+                &session.id,
+                Arc::new(move |event| {
+                    first_clone.lock().unwrap().push(event);
+                    true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(subscribed, 0);
+        let accepted = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    mode: RunMode::Execute,
+                    session_id: session.id.clone(),
+                    input: "在吗".into(),
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some(server.uri()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
+                    workspace_id: workspace_id.clone(),
+                },
+                Some("sk-test"),
+                &workspaces,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if first
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, AgentEventDto::TurnStarted { .. }))
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("等待本轮开始超时");
+        let page = hub.list_items(&session.id, None).await.unwrap();
+        let live_seq = first
+            .lock()
+            .unwrap()
+            .iter()
+            .map(AgentEventDto::seq)
+            .max()
+            .unwrap_or(0);
+        assert!(live_seq > page.history_seq);
+
+        let replayed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let replayed_clone = replayed.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                replayed_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(replayed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.seq() > page.history_seq));
+        wait_turn_finished(&replayed, accepted.turn_id).await;
+        let finished = hub.list_items(&session.id, None).await.unwrap();
+        assert!(finished.history_seq > page.history_seq);
+        assert!(finished.history_seq >= live_seq);
+    }
+
+    #[tokio::test]
+    async fn list_items_waits_until_history_seq_matches_written_items() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *hub.persist_hold.lock().await = Some(PersistHold {
+            reached: reached.clone(),
+            release: release.clone(),
+        });
+        let start_hub = hub.clone();
+        let start_session = session.id.clone();
+        let start_workspace = workspace_id.clone();
+        let start_uri = server.uri();
+        let start = tokio::spawn(async move {
+            start_hub
+                .start(
+                    &Client::new(),
+                    AgentStartRequestDto {
+                        mode: RunMode::Execute,
+                        session_id: start_session,
+                        input: "在吗".into(),
+                        model_params: AgentModelParamsDto {
+                            provider_id: "deepseek".into(),
+                            model: "deepseek-flash".into(),
+                            base_url: Some(start_uri),
+                            reasoning_enabled: false,
+                            reasoning_effort: None,
+                            max_output_tokens: None,
+                        },
+                        workspace_id: start_workspace,
+                    },
+                    Some("sk-test"),
+                    &workspaces,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), reached.notified())
+            .await
+            .expect("落库应停在水位推进之前");
+        let list_hub = hub.clone();
+        let list_session = session.id.clone();
+        let listing = tokio::spawn(async move { list_hub.list_items(&list_session, None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!listing.is_finished());
+        release.notify_one();
+        let page = listing.await.unwrap().unwrap();
+        assert!(page
+            .items
+            .iter()
+            .any(|item| item.kind == "user" && item.text.as_deref() == Some("在吗")));
+        assert_eq!(page.active_turn, Some(1));
+        start.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_items_active_turn_matches_persisted_history() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = events.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                collected.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        let accepted = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    mode: RunMode::Execute,
+                    session_id: session.id.clone(),
+                    input: "在吗".into(),
+                    model_params: AgentModelParamsDto {
+                        provider_id: "deepseek".into(),
+                        model: "deepseek-flash".into(),
+                        base_url: Some(server.uri()),
+                        reasoning_enabled: false,
+                        reasoning_effort: None,
+                        max_output_tokens: None,
+                    },
+                    workspace_id: workspace_id.clone(),
+                },
+                Some("sk-test"),
+                &workspaces,
+            )
+            .await
+            .unwrap();
+        wait_for_event(
+            &events,
+            |event| matches!(event, AgentEventDto::TurnStarted { .. }),
+            "等待本轮开始超时",
+        )
+        .await;
+        let running = hub.list_items(&session.id, None).await.unwrap();
+        assert_eq!(running.active_turn, Some(accepted.turn_id));
+        assert!(running
+            .items
+            .iter()
+            .any(|item| item.kind == "user" && item.text.as_deref() == Some("在吗")));
+        wait_turn_finished(&events, accepted.turn_id).await;
+        let finished = hub.list_items(&session.id, None).await.unwrap();
+        assert_eq!(finished.active_turn, None);
+        assert!(finished
+            .items
+            .iter()
+            .any(|item| item.kind == "assistantText" && item.text.as_deref() == Some("你好")));
+    }
+
+    #[tokio::test]
+    async fn queued_steers_stay_on_history_page_after_persist_covers_them() {
+        let server = MockServer::start().await;
+        let command = if cfg!(windows) {
+            "Write-Output approved"
+        } else {
+            "printf approved"
+        };
+        let args = serde_json::json!({ "command": command, "timeout_seconds": 30 }).to_string();
+        mount_once(&server, tool_calls_sse(&[("c1", "run_shell", &args)]), 0).await;
+        mount_once(&server, sse_hello(), 0).await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = events.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                collected.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "看一下路径".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        let call_id = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if let Some(call_id) = events.lock().unwrap().iter().find_map(|event| match event {
+                    AgentEventDto::ApprovalRequired { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                }) {
+                    break call_id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("应进入审批等待");
+        for (id, text) in [("st1", "先停一下"), ("st2", "再补一句")] {
+            let outcome = hub
+                .steer(
+                    &Client::new(),
+                    AgentSteerRequestDto {
+                        workspace_id: workspace_id.clone(),
+                        session_id: session.id.clone(),
+                        ..steer_request(&session.id, id, 1, text, &server.uri())
+                    },
+                    Some("sk-test"),
+                    &workspaces,
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.outcome, AgentSteerOutcome::Queued);
+        }
+        let queued_seq = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                AgentEventDto::SteerQueued { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .max()
+            .expect("应发出排队事件");
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *hub.persist_hold.lock().await = Some(PersistHold {
+            reached: reached.clone(),
+            release: release.clone(),
+        });
+        hub.approve(&session.id, &call_id, ApprovalDecision::Allow)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(8), reached.notified())
+            .await
+            .expect("工具结束后应落库");
+        let list_hub = hub.clone();
+        let list_session = session.id.clone();
+        let listing = tokio::spawn(async move { list_hub.list_items(&list_session, None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!listing.is_finished());
+        release.notify_one();
+        let page = listing.await.unwrap().unwrap();
+        assert!(page.history_seq >= queued_seq);
+        assert_eq!(
+            page.queued_steers
+                .iter()
+                .map(|steer| (steer.steer_id.as_str(), steer.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("st1", "先停一下"), ("st2", "再补一句")]
+        );
+        assert!(page
+            .queued_steers
+            .iter()
+            .all(|steer| steer.waiting_approval));
+        let older = hub
+            .list_items(&session.id, page.items.first().map(|item| item.seq))
+            .await
+            .unwrap();
+        assert!(older.queued_steers.is_empty());
+        wait_turn_finished(&events, 1).await;
+        let finished = hub.list_items(&session.id, None).await.unwrap();
+        assert!(finished.queued_steers.is_empty());
+        assert_eq!(
+            finished
+                .items
+                .iter()
+                .filter(|item| item.steer_id.as_deref() == Some("st1"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            finished
+                .items
+                .iter()
+                .filter(|item| item.steer_id.as_deref() == Some("st2"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_after_pull_clears_queued_steers_on_history_page() {
+        let server = MockServer::start().await;
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 2; Write-Output approved"
+        } else {
+            "sleep 2; printf approved"
+        };
+        let args = serde_json::json!({ "command": command, "timeout_seconds": 30 }).to_string();
+        mount_once(&server, tool_calls_sse(&[("c1", "run_shell", &args)]), 0).await;
+        mount_once(&server, sse_hello(), 0).await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = events.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                collected.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "看一下路径".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        let call_id = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if let Some(call_id) = events.lock().unwrap().iter().find_map(|event| match event {
+                    AgentEventDto::ApprovalRequired { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                }) {
+                    break call_id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("应进入审批等待");
+        hub.steer(
+            &Client::new(),
+            AgentSteerRequestDto {
+                workspace_id: workspace_id.clone(),
+                session_id: session.id.clone(),
+                ..steer_request(&session.id, "st-reset", 1, "换库前插话", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *hub.persist_hold.lock().await = Some(PersistHold {
+            reached: reached.clone(),
+            release: release.clone(),
+        });
+        hub.approve(&session.id, &call_id, ApprovalDecision::Allow)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(8), reached.notified())
+            .await
+            .expect("工具结束后应落库");
+        let list_hub = hub.clone();
+        let list_session = session.id.clone();
+        let listing = tokio::spawn(async move { list_hub.list_items(&list_session, None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!listing.is_finished());
+        release.notify_one();
+        let page = listing.await.unwrap().unwrap();
+        assert_eq!(
+            page.queued_steers
+                .iter()
+                .map(|steer| steer.steer_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["st-reset"]
+        );
+        hub.reset_after_pull().await;
+        let cleared = hub.list_items(&session.id, None).await.unwrap();
+        assert!(cleared.queued_steers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn limit_reached_marker_survives_reload() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(tool_calls_sse(&[("loop", "list_dir", "{}")])),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        hub.set_max_turns(1);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        hub.start_and_wait(
+            &Client::new(),
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 1, "一直查", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        let page = hub.list_items(&session.id, None).await.unwrap();
+        assert_eq!(
+            page.items
+                .iter()
+                .filter(|item| item.limit_reached == Some(true))
+                .count(),
+            1
+        );
+        let reloaded = AgentHub::new().with_db(workspaces.db().clone()).with_paths(
+            crate::services::agent::paths::AgentPaths {
+                plans_dir: Some(workspaces.plans_dir().to_path_buf()),
+                ..crate::services::agent::paths::AgentPaths::isolated()
+            },
+        );
+        let again = reloaded.list_items(&session.id, None).await.unwrap();
+        assert_eq!(
+            again
+                .items
+                .iter()
+                .filter(|item| item.limit_reached == Some(true))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_allow_emits_resolved_and_resubscribe_replays_both() {
+        let server = MockServer::start().await;
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 2; Write-Output approved"
+        } else {
+            "sleep 2; printf approved"
+        };
+        let args = serde_json::json!({ "command": command, "timeout_seconds": 30 }).to_string();
+        mount_once(&server, tool_calls_sse(&[("c1", "run_shell", &args)]), 0).await;
+        mount_once(&server, sse_hello(), 0).await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = events.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                collected.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "跑一下".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        wait_for_event(
+            &events,
+            |event| matches!(event, AgentEventDto::ApprovalRequired { call_id, .. } if call_id == "c1"),
+            "应进入审批等待",
+        )
+        .await;
+        hub.approve(&session.id, "c1", ApprovalDecision::Allow)
+            .await
+            .unwrap();
+        wait_for_event(
+            &events,
+            |event| {
+                matches!(
+                    event,
+                    AgentEventDto::ApprovalResolved {
+                        call_id,
+                        status: ApprovalStatusDto::Allowed,
+                        ..
+                    } if call_id == "c1"
+                )
+            },
+            "批准后应发出已处理事件",
+        )
+        .await;
+        let replayed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let replayed_clone = replayed.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                replayed_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        {
+            let replayed = replayed.lock().unwrap();
+            let required = replayed.iter().position(|event| {
+                matches!(event, AgentEventDto::ApprovalRequired { call_id, .. } if call_id == "c1")
+            });
+            let resolved = replayed.iter().position(|event| {
+                matches!(
+                    event,
+                    AgentEventDto::ApprovalResolved {
+                        call_id,
+                        status: ApprovalStatusDto::Allowed,
+                        ..
+                    } if call_id == "c1"
+                )
+            });
+            let required = required.expect("重订应补发需要审批");
+            let resolved = resolved.expect("重订应补发已处理");
+            assert!(required < resolved);
+        }
+        hub.cancel(&session.id, 1).await.ok();
+    }
+
+    #[tokio::test]
+    async fn approval_deny_and_cancel_emit_resolved() {
+        let server = MockServer::start().await;
+        let command = if cfg!(windows) {
+            "Write-Output approved"
+        } else {
+            "printf approved"
+        };
+        let args = serde_json::json!({ "command": command, "timeout_seconds": 30 }).to_string();
+        mount_once(&server, tool_calls_sse(&[("c1", "run_shell", &args)]), 0).await;
+        mount_once(&server, sse_hello(), 0).await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = events.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                collected.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "跑一下".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        wait_for_event(
+            &events,
+            |event| matches!(event, AgentEventDto::ApprovalRequired { call_id, .. } if call_id == "c1"),
+            "应进入审批等待",
+        )
+        .await;
+        hub.approve(&session.id, "c1", ApprovalDecision::Deny)
+            .await
+            .unwrap();
+        wait_for_event(
+            &events,
+            |event| {
+                matches!(
+                    event,
+                    AgentEventDto::ApprovalResolved {
+                        call_id,
+                        status: ApprovalStatusDto::Denied,
+                        ..
+                    } if call_id == "c1"
+                )
+            },
+            "拒绝后应发出已处理事件",
+        )
+        .await;
+        wait_turn_finished(&events, 1).await;
+
+        let cancel_server = MockServer::start().await;
+        mount_once(
+            &cancel_server,
+            tool_calls_sse(&[("c2", "run_shell", &args)]),
+            0,
+        )
+        .await;
+        let cancel_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cancel_collected = cancel_events.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                cancel_collected.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "再跑一下".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(cancel_server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        wait_for_event(
+            &cancel_events,
+            |event| matches!(event, AgentEventDto::ApprovalRequired { call_id, .. } if call_id == "c2"),
+            "取消前应进入审批等待",
+        )
+        .await;
+        hub.cancel(&session.id, 2).await.unwrap();
+        wait_for_event(
+            &cancel_events,
+            |event| {
+                matches!(
+                    event,
+                    AgentEventDto::ApprovalResolved {
+                        call_id,
+                        status: ApprovalStatusDto::Cancelled,
+                        ..
+                    } if call_id == "c2"
+                )
+            },
+            "取消后应发出已处理事件",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reset_after_pull_drops_pending_events_and_keeps_seq() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_hello()),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, hub, workspace_id) = isolated_persisted().await;
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = events.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                collected.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: session.id.clone(),
+                input: "拉取前".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        wait_turn_finished(&events, 1).await;
+        let last_seq = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(AgentEventDto::seq)
+            .max()
+            .unwrap_or(0);
+        assert!(last_seq > 0);
+        hub.reset_after_pull().await;
+        let replayed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let replayed_clone = replayed.clone();
+        hub.subscribe(
+            &session.id,
+            Arc::new(move |event| {
+                replayed_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(replayed.lock().unwrap().is_empty());
+        let again = hub.get_session(&workspace_id).await.unwrap();
+        let next = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let next_clone = next.clone();
+        hub.subscribe(
+            &again.id,
+            Arc::new(move |event| {
+                next_clone.lock().unwrap().push(event);
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        hub.start(
+            &Client::new(),
+            AgentStartRequestDto {
+                mode: RunMode::Execute,
+                session_id: again.id.clone(),
+                input: "拉取后".into(),
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+                workspace_id: workspace_id.clone(),
+            },
+            Some("sk-test"),
+            &workspaces,
+        )
+        .await
+        .unwrap();
+        wait_turn_finished(&next, 2).await;
+        let next_seq = next
+            .lock()
+            .unwrap()
+            .iter()
+            .map(AgentEventDto::seq)
+            .min()
+            .unwrap_or(0);
+        assert!(next_seq > last_seq);
+    }
+
+    #[tokio::test]
     async fn send_failure_after_resubscribe_cancels_the_turn() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -9382,7 +10450,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
-                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_delay(std::time::Duration::from_millis(800))
                     .set_body_string(
                         "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\ndata: not-json\n\n",
                     ),
@@ -9403,7 +10471,7 @@ mod tests {
             .and(body_string_contains("再补充一点"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_delay(std::time::Duration::from_millis(800))
+                    .set_delay(std::time::Duration::from_millis(2500))
                     .set_body_json(title_json("补充说明")),
             )
             .mount(&server)
@@ -9459,7 +10527,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.outcome, AgentSteerOutcome::Queued);
         wait_turn_finished(&events, accepted.turn_id).await;
-        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
         assert_eq!(
             hub.get_session(&workspace_id)
                 .await

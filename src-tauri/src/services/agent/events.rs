@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use crate::dto::agent::{
-    AgentEventDto, AgentUsageDto, ApprovalDto, PlanDto, QuestionDto, ToolResultMetaDto,
+    AgentEventDto, AgentUsageDto, ApprovalDto, ApprovalStatusDto, PlanDto, QuestionDto,
+    ToolResultMetaDto,
 };
 use crate::services::agent::config::MAIN_AGENT_ID;
 
@@ -61,6 +62,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
             text,
         });
@@ -71,6 +73,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
             text,
         });
@@ -90,6 +93,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
             usage,
         });
@@ -100,6 +104,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
             cancelled,
         });
@@ -110,6 +115,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id,
             steer_id,
         });
@@ -126,6 +132,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
             call_id,
             name,
@@ -145,6 +152,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
             call_id,
             output,
@@ -158,6 +166,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
             call_id,
             delta,
@@ -169,9 +178,22 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
             call_id,
             approval,
+        });
+    }
+
+    pub fn approval_resolved(&self, call_id: String, status: ApprovalStatusDto) {
+        (self.emit)(AgentEventDto::ApprovalResolved {
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
+            turn_id: self.turn_id,
+            call_id,
+            status,
         });
     }
 
@@ -180,6 +202,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
             call_id,
             questions,
@@ -197,6 +220,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             steer_id,
             text,
             waiting_approval,
@@ -209,6 +233,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             steer_ids,
         });
     }
@@ -221,6 +246,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             steer_ids,
         });
     }
@@ -230,6 +256,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
         });
     }
@@ -239,6 +266,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             turn_id: self.turn_id,
             message,
         });
@@ -249,6 +277,7 @@ impl EventSink {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent_agent_id: self.parent_agent_id.clone(),
+            seq: 0,
             plan,
         });
     }

@@ -19,7 +19,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
       snapshotKeep: 3,
     })),
     applyStartupPrefs: vi.fn(async () => undefined),
-    subscribeAgent: vi.fn(async () => undefined),
+    subscribeAgent: vi.fn(async () => 0),
     startAgent: vi.fn(async () => ({ turnId: 1 })),
     cancelAgent: vi.fn(async () => undefined),
     listWorkspaces: vi.fn(async () => [
@@ -33,6 +33,21 @@ vi.mock('@/lib/api', async (importOriginal) => {
         lastOpenedAt: 1,
       },
     ]),
+    getAgentSession: vi.fn(async () => ({
+      id: 's1',
+      workspaceId: 'chat',
+      providerId: null,
+      model: null,
+      mode: 'execute',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: null,
+      lastTurn: 0,
+      pendingApproval: null,
+      pendingQuestion: null,
+      title: null,
+    })),
     openAgentWorkspace: vi.fn(async () => ({
       id: 's1',
       workspaceId: 'chat',
@@ -48,7 +63,13 @@ vi.mock('@/lib/api', async (importOriginal) => {
       pendingQuestion: null,
       title: null,
     })),
-    listAgentItems: vi.fn(async () => ({ items: [], hasMore: false })),
+    listAgentItems: vi.fn(async () => ({
+      items: [],
+      hasMore: false,
+      historySeq: 0,
+      activeTurn: null,
+      queuedSteers: [],
+    })),
     getAgentUsage: vi.fn(async () => ({
       inputTokens: null,
       contextWindow: null,
@@ -67,6 +88,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
 import App from './App';
 import {
   cancelAgent,
+  getAgentSession,
   listAgentItems,
   listWorkspaces,
   openAgentWorkspace,
@@ -89,7 +111,7 @@ function headerHas(text: string) {
 describe('App', () => {
   afterEach(() => {
     vi.mocked(getSetting).mockImplementation(async (_key, fallback) => fallback);
-    vi.mocked(subscribeAgent).mockImplementation(async () => undefined);
+    vi.mocked(subscribeAgent).mockImplementation(async () => 0);
     vi.mocked(openAgentWorkspace).mockImplementation(async () => ({
       id: 's1',
       workspaceId: 'chat',
@@ -105,6 +127,12 @@ describe('App', () => {
       pendingQuestion: null,
       title: null,
     }));
+    vi.mocked(getAgentSession).mockImplementation(async (workspaceId: string) =>
+      openAgentWorkspace(workspaceId),
+    );
+    vi.mocked(getAgentSession).mockImplementation(async (workspaceId: string) =>
+      openAgentWorkspace(workspaceId),
+    );
     vi.mocked(listWorkspaces).mockResolvedValue([
       {
         id: 'chat',
@@ -116,7 +144,13 @@ describe('App', () => {
         lastOpenedAt: 1,
       },
     ]);
-    vi.mocked(listAgentItems).mockResolvedValue({ items: [], hasMore: false });
+    vi.mocked(listAgentItems).mockResolvedValue({
+      items: [],
+      hasMore: false,
+      historySeq: 0,
+      activeTurn: null,
+      queuedSteers: [],
+    });
   });
 
   it('默认展示工作台，点工作区后再回工作台不取消任务', async () => {
@@ -200,6 +234,7 @@ describe('App', () => {
     let emitEvent: ((event: AgentEventDto) => void) | undefined;
     vi.mocked(subscribeAgent).mockImplementation(async (_sessionId, onEvent) => {
       emitEvent = onEvent;
+      return 0;
     });
     render(<App />);
     await user.click(await screen.findByText('聊天'));
@@ -207,6 +242,7 @@ describe('App', () => {
     await waitFor(() => expect(emitEvent).toBeDefined());
     act(() => {
       emitEvent?.({
+        seq: 1,
         kind: 'titleUpdated',
         sessionId: 's1',
         agentId: 'main',
@@ -294,6 +330,9 @@ describe('App', () => {
               },
             ],
       hasMore: false,
+      historySeq: 0,
+      activeTurn: null,
+      queuedSteers: [],
     }));
     render(<App />);
     await user.click(await screen.findByText('聊天'));
@@ -322,6 +361,36 @@ describe('App', () => {
             });
         }),
     );
+    vi.mocked(getAgentSession).mockImplementation(async (workspaceId: string) => ({
+      id: workspaceId === 'other' ? 's-other' : 's1',
+      workspaceId: workspaceId || 'chat',
+      providerId: null,
+      model: null,
+      mode: 'execute',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: null,
+      lastTurn: 0,
+      pendingApproval: null,
+      pendingQuestion: null,
+      title: workspaceId === 'other' ? '另一会话' : '聊天标题',
+    }));
+    vi.mocked(getAgentSession).mockImplementation(async (workspaceId: string) => ({
+      id: workspaceId === 'other' ? 's-other' : 's1',
+      workspaceId: workspaceId || 'chat',
+      providerId: null,
+      model: null,
+      mode: 'execute',
+      reasoningEnabled: true,
+      reasoningEffort: 'high',
+      currentPlan: null,
+      activeTurn: null,
+      lastTurn: 0,
+      pendingApproval: null,
+      pendingQuestion: null,
+      title: workspaceId === 'other' ? '另一会话' : '聊天标题',
+    }));
     await user.click(await screen.findByText('另一工作区'));
     expect(headerHas('聊天标题')).toBeInTheDocument();
     expect(screen.getByText('聊天消息')).toBeInTheDocument();

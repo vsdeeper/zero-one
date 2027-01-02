@@ -427,6 +427,19 @@ export function itemsToMessages(
       }
       assistantLastAt = at || assistantLastAt;
     }
+    if (item.limitReached) {
+      if (assistant) {
+        assistant.limitReached = true;
+      } else {
+        for (let index = messages.length - 1; index >= 0; index -= 1) {
+          const message = messages[index];
+          if (message?.role === 'assistant') {
+            message.limitReached = true;
+            break;
+          }
+        }
+      }
+    }
   }
   const resumeTurn = assistantTurn;
   closeAssistant();

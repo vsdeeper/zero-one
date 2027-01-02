@@ -35,4 +35,8 @@ approval?: ApprovalDto,
 /**
  * 完成态审批结果
  */
-approvalStatus?: ApprovalStatusDto, };
+approvalStatus?: ApprovalStatusDto, 
+/**
+ * 本轮达到轮数上限时标在该轮最后一条可见条目上
+ */
+limitReached?: boolean, };

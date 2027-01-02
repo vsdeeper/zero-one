@@ -71,6 +71,11 @@ impl SteerState {
         self.entries.is_empty()
     }
 
+    /// 按到达顺序读出仍在排队的插话，不取出
+    pub fn snapshot(&self) -> Vec<SteerEntry> {
+        self.entries.iter().cloned().collect()
+    }
+
     pub fn drain(&mut self) -> Vec<SteerEntry> {
         self.entries.drain(..).collect()
     }

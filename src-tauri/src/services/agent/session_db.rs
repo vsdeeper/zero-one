@@ -248,6 +248,9 @@ pub async fn list_item_page(
     Ok(AgentItemPageDto {
         items: page.iter().map(item_dto).collect(),
         has_more,
+        history_seq: 0,
+        active_turn: None,
+        queued_steers: Vec::new(),
     })
 }
 
@@ -275,6 +278,7 @@ fn item_dto(live: &LiveItem) -> AgentItemDto {
         question_ended_by_message: Some(stored.question_ended_by_message),
         approval: stored.approval.clone(),
         approval_status: stored.approval_status,
+        limit_reached: stored.limit_reached.then_some(true),
     };
     match &stored.item {
         Item::System { text } | Item::User { text } | Item::AssistantText { text } => {
