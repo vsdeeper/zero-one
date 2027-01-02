@@ -7,7 +7,11 @@ import type { RunMode } from "./RunMode";
 /**
  * 会话偏好与当前计划，供打开工作区时恢复界面
  */
-export type AgentSessionDto = { id: string, workspaceId: string, providerId: string | null, model: string | null, mode: RunMode, reasoningEnabled: boolean, reasoningEffort: string | null, currentPlan: PlanDto | null, 
+export type AgentSessionDto = { id: string, workspaceId: string, providerId: string | null, model: string | null, mode: RunMode, reasoningEnabled: boolean, reasoningEffort: string | null, 
+/**
+ * 页头标题；尚未生成时为空，界面回落聊天或工作区名
+ */
+title: string | null, currentPlan: PlanDto | null, 
 /**
  * 当前正在跑的轮次；空闲为 null
  */

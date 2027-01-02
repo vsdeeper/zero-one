@@ -3,10 +3,7 @@ import type { ChatMessage } from '../../../types';
 import { isNearBottom, scrollBoxToBottom } from '../utils';
 
 /** 打开会话或消息更新时贴底；用户上翻后不再强行拉回 */
-export function useStickToBottom(
-  resetKey: string | undefined,
-  messages: ChatMessage[],
-): {
+export function useStickToBottom(messages: ChatMessage[]): {
   boxRef: RefObject<HTMLDivElement | null>;
   contentRef: RefObject<HTMLDivElement | null>;
   holdPosition: () => void;
@@ -27,7 +24,7 @@ export function useStickToBottom(
   useLayoutEffect(() => {
     pinnedRef.current = true;
     scrollIfPinned();
-  }, [resetKey]);
+  }, []);
 
   useLayoutEffect(() => {
     scrollIfPinned();

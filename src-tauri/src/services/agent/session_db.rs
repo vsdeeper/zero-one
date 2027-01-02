@@ -13,7 +13,7 @@ use crate::db::plans::{
 };
 use crate::db::sessions::{
     get_session, get_session_by_workspace, insert_session_if_absent, update_session_prefs,
-    SessionPrefsUpdate, SessionRow,
+    update_session_title, SessionPrefsUpdate, SessionRow,
 };
 use crate::db::usage::{insert_usage, list_usage, UsageRow};
 use crate::dto::agent::{
@@ -72,6 +72,7 @@ pub async fn get_or_create_session(db: &DbManager, workspace_id: &str) -> AppRes
         mode: "execute".into(),
         reasoning_enabled: 1,
         reasoning_effort: Some("high".into()),
+        title: None,
         created_at: now,
         updated_at: now,
     };
@@ -120,6 +121,13 @@ pub async fn save_session_prefs(
     Ok(())
 }
 
+/// 保存会话页头标题
+pub async fn save_session_title(db: &DbManager, session_id: &str, title: &str) -> AppResult<()> {
+    let pool = db.get_pool_or_connect().await?;
+    update_session_title(&pool, session_id, title, now_millis()).await?;
+    Ok(())
+}
+
 pub fn session_dto(
     row: &SessionRow,
     current_plan: Option<crate::dto::agent::PlanDto>,
@@ -136,6 +144,7 @@ pub fn session_dto(
         mode: mode_from_str(&row.mode),
         reasoning_enabled: row.reasoning_enabled != 0,
         reasoning_effort: row.reasoning_effort.clone(),
+        title: row.title.clone().filter(|value| !value.trim().is_empty()),
         current_plan,
         active_turn,
         last_turn,

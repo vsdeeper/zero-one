@@ -20,6 +20,7 @@ export type SessionRuntime = {
   selectedModel?: string | null;
   selectedReasoning?: ReasoningTier;
   plans: PlanDto[];
+  title?: string;
   executingPlanId?: string;
   executingTurn?: number;
   errorNotified: boolean;

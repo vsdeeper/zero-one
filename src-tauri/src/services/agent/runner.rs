@@ -77,7 +77,13 @@ pub struct RunContext {
     pub initial_turns: Option<Vec<u32>>,
     /// 条目增删后通知会话落库
     pub on_items: Option<HistorySink>,
+    /// 插话被丢弃后通知会话作废对应标题
+    pub on_steer_discarded: Option<SteerDiscardSink>,
 }
+
+/// 插话丢弃后的回调；会话据此作废尚未写入的标题
+pub type SteerDiscardSink =
+    Arc<dyn Fn(Vec<String>) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
 
 impl RunContext {
     pub fn new(workspace_root: PathBuf) -> Self {
@@ -102,6 +108,7 @@ impl RunContext {
             initial_flags: None,
             initial_turns: None,
             on_items: None,
+            on_steer_discarded: None,
         }
     }
 
@@ -121,6 +128,11 @@ impl RunContext {
         self.initial_flags = Some(flags);
         self.initial_turns = Some(turns);
         self.on_items = Some(on_items);
+        self
+    }
+
+    pub fn with_on_steer_discarded(mut self, on_steer_discarded: SteerDiscardSink) -> Self {
+        self.on_steer_discarded = Some(on_steer_discarded);
         self
     }
 
@@ -267,7 +279,12 @@ pub async fn run(
             runtime.set_generating(false);
             runtime.set_steer_interruptible(false);
             if !pending.is_empty() {
-                events.steer_discarded(pending.into_iter().map(|entry| entry.id).collect());
+                notify_steer_discarded(
+                    &runtime,
+                    &events,
+                    pending.into_iter().map(|entry| entry.id).collect(),
+                )
+                .await;
             }
             cancelled = true;
             break;
@@ -345,7 +362,7 @@ pub async fn run(
                     request_log.failed(&error);
                     runtime.set_generating(false);
                     runtime.set_steer_interruptible(false);
-                    discard_steer(&steer, &events).await;
+                    discard_steer(&steer, &events, &runtime).await;
                     return Err(Box::new(RunFailure {
                         error,
                         items,
@@ -504,7 +521,7 @@ pub async fn run(
                             false,
                         );
                         publish_history(&runtime, &items, &flags, &turns).await;
-                        discard_steer(&steer, &events).await;
+                        discard_steer(&steer, &events, &runtime).await;
                         return Err(Box::new(RunFailure {
                             error,
                             items,
@@ -573,7 +590,7 @@ pub async fn run(
                 &tool_calls,
                 &steer,
                 &events,
-                &runtime.workspace_root,
+                &runtime,
                 turn < config.max_turns,
                 &cancel,
             )
@@ -605,7 +622,7 @@ pub async fn run(
                 false,
             );
             publish_history(&runtime, &items, &flags, &turns).await;
-            discard_steer(&steer, &events).await;
+            discard_steer(&steer, &events, &runtime).await;
             return Err(Box::new(RunFailure {
                 error,
                 items,
@@ -628,7 +645,12 @@ pub async fn run(
             };
             if cancel.is_cancelled() {
                 if !pending.is_empty() {
-                    events.steer_discarded(pending.into_iter().map(|entry| entry.id).collect());
+                    notify_steer_discarded(
+                        &runtime,
+                        &events,
+                        pending.into_iter().map(|entry| entry.id).collect(),
+                    )
+                    .await;
                 }
                 cancelled = true;
                 break;
@@ -672,7 +694,12 @@ pub async fn run(
             );
             publish_history(&runtime, &items, &flags, &turns).await;
             let pending = steer.lock().await.close_and_discard();
-            events.steer_discarded(pending.iter().map(|entry| entry.id.clone()).collect());
+            notify_steer_discarded(
+                &runtime,
+                &events,
+                pending.iter().map(|entry| entry.id.clone()).collect(),
+            )
+            .await;
             return Ok(RunOutcome {
                 items,
                 flags,
@@ -729,7 +756,7 @@ pub async fn run(
                 &tool_calls,
                 &steer,
                 &events,
-                &runtime.workspace_root,
+                &runtime,
                 turn < config.max_turns,
                 &cancel,
             )
@@ -774,7 +801,7 @@ pub async fn run(
                 &tool_calls,
                 &steer,
                 &events,
-                &runtime.workspace_root,
+                &runtime,
                 turn < config.max_turns,
                 &cancel,
             )
@@ -833,7 +860,12 @@ pub async fn run(
         let pending = steer.lock().await.drain();
         if cancel.is_cancelled() {
             if !pending.is_empty() {
-                events.steer_discarded(pending.into_iter().map(|entry| entry.id).collect());
+                notify_steer_discarded(
+                    &runtime,
+                    &events,
+                    pending.into_iter().map(|entry| entry.id).collect(),
+                )
+                .await;
             }
             cancelled = true;
             break;
@@ -854,7 +886,7 @@ pub async fn run(
     if hit_max_turns {
         events.limit_reached();
     }
-    discard_steer(&steer, &events).await;
+    discard_steer(&steer, &events, &runtime).await;
     Ok(RunOutcome {
         items,
         flags,
@@ -1547,7 +1579,7 @@ async fn inject_steer_after_interrupt(
     tool_calls: &[Item],
     steer: &SteerQueue,
     events: &EventSink,
-    workspace_root: &std::path::Path,
+    runtime: &RunContext,
     can_continue: bool,
     cancel: &CancellationToken,
 ) -> bool {
@@ -1561,10 +1593,10 @@ async fn inject_steer_after_interrupt(
         tool_calls,
         "因插话中断，未执行该工具",
         events,
-        workspace_root,
+        &runtime.workspace_root,
     );
     if cancel.is_cancelled() {
-        discard_steer(steer, events).await;
+        discard_steer(steer, events, runtime).await;
         return false;
     }
     let pending = {
@@ -1573,9 +1605,14 @@ async fn inject_steer_after_interrupt(
     };
     if cancel.is_cancelled() {
         if !pending.is_empty() {
-            events.steer_discarded(pending.into_iter().map(|entry| entry.id).collect());
+            notify_steer_discarded(
+                runtime,
+                events,
+                pending.into_iter().map(|entry| entry.id).collect(),
+            )
+            .await;
         }
-        discard_steer(steer, events).await;
+        discard_steer(steer, events, runtime).await;
         return false;
     }
     if pending.is_empty() && !can_continue {
@@ -1622,9 +1659,25 @@ fn push_steer(
     events.steer_injected(ids);
 }
 
-async fn discard_steer(steer: &SteerQueue, events: &EventSink) {
+async fn discard_steer(steer: &SteerQueue, events: &EventSink, runtime: &RunContext) {
     let pending = steer.lock().await.close_and_discard();
-    events.steer_discarded(pending.iter().map(|entry| entry.id.clone()).collect());
+    notify_steer_discarded(
+        runtime,
+        events,
+        pending.iter().map(|entry| entry.id.clone()).collect(),
+    )
+    .await;
+}
+
+/// 先作废这些插话的未写入标题，再通知界面丢弃
+async fn notify_steer_discarded(runtime: &RunContext, events: &EventSink, steer_ids: Vec<String>) {
+    if steer_ids.is_empty() {
+        return;
+    }
+    if let Some(callback) = &runtime.on_steer_discarded {
+        callback(steer_ids.clone()).await;
+    }
+    events.steer_discarded(steer_ids);
 }
 
 #[cfg(test)]

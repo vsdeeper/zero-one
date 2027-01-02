@@ -16,6 +16,7 @@ pub mod session;
 pub mod session_db;
 pub mod shell;
 pub mod steer;
+pub mod title;
 pub mod tool_journal;
 pub mod tools;
 

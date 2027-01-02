@@ -9,12 +9,9 @@ import type { MessageAreaProps } from './types';
 import styles from './MessageArea.module.css';
 
 /** 消息区：用户消息、助手消息和插话；空会话不放引导内容 */
-function MessageArea({ messages, onApprove, hasMore, onLoadMore, resetKey }: MessageAreaProps) {
+function MessageArea({ messages, onApprove, hasMore, onLoadMore }: MessageAreaProps) {
   const loadingMore = useRef(false);
-  const { boxRef, contentRef, holdPosition, releaseHold, syncPinned } = useStickToBottom(
-    resetKey,
-    messages,
-  );
+  const { boxRef, contentRef, holdPosition, releaseHold, syncPinned } = useStickToBottom(messages);
   const { beginAnchor, finishAnchor } = useHistoryAnchor(
     messages,
     boxRef,

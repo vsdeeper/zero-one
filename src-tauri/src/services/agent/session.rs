@@ -1,6 +1,6 @@
 //! 会话表：运行句柄在进程内，条目与计划记录与主库同步。同一 agent 同时只允许一个顶层循环。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -19,6 +19,9 @@ use super::persist::StoredItem;
 use super::plan::{self, PlanRecord, SharedPlan};
 use super::runner::{self, RunContext, SteerEntry, SteerQueue};
 use super::session_db;
+use super::title::{
+    parse_title_decision, title_max_tokens, title_system_prompt, title_user_prompt, TitleDecision,
+};
 use super::tools::{PlanContext, PlanTurnState, ReadState};
 use crate::db::manager::DbManager;
 use crate::dto::agent::{
@@ -81,6 +84,16 @@ struct Session {
     workspace_id: Option<String>,
     current_plan_ids: HashMap<String, String>,
     agents: HashMap<String, AgentSlot>,
+    /// 同一会话的标题任务按到达顺序排队
+    title_queue: VecDeque<TitleJob>,
+    /// 该会话是否已有标题 worker 在跑
+    title_worker: bool,
+    /// 正在执行的标题任务及其取消令牌
+    title_inflight: Option<TitleInflight>,
+    /// 最近一次已经落定的标题，供下一次决定沿用或更换
+    settled_title: Option<String>,
+    /// 标题提交与作废互斥，避免检查通过后仍被取消写入
+    title_commit: Arc<Mutex<()>>,
 }
 
 impl Session {
@@ -94,6 +107,80 @@ impl Session {
 }
 
 type Sessions = HashMap<String, Session>;
+
+/// 一次标题刷新入队所需的参数
+struct TitleRefresh<'a> {
+    http: &'a Client,
+    api_key: Option<&'a str>,
+    session_id: &'a str,
+    turn_id: u32,
+    steer_id: Option<&'a str>,
+    message: &'a str,
+    model_params: &'a AgentModelParamsDto,
+}
+
+/// 后台标题任务；同一会话只按队列顺序执行
+struct TitleJob {
+    db: DbManager,
+    http: Client,
+    api_key: Option<String>,
+    session_id: String,
+    message: String,
+    model_params: AgentModelParamsDto,
+    turn_id: u32,
+    /// 插话任务带上插话 id；开轮消息为空
+    steer_id: Option<String>,
+    cancel: CancellationToken,
+    /// 入队时的内存会话世代；换库后旧任务不得写新库
+    store_generation: u64,
+}
+
+/// 正在执行的标题任务
+struct TitleInflight {
+    turn_id: u32,
+    steer_id: Option<String>,
+    cancel: CancellationToken,
+}
+
+/// 作废尚未写成功的标题任务
+enum TitleAbort {
+    /// 该轮全部未完成任务，含开轮消息
+    Turn(u32),
+    /// 仅作废这些被丢弃插话对应的任务
+    Steers(Vec<String>),
+    /// 该会话全部未完成任务
+    All,
+}
+
+/// 作废尚未写成功的标题任务；`turn_id` 为空时清掉该会话全部未完成任务
+fn abort_unfinished_titles(session: &mut Session, turn_id: Option<u32>) {
+    abort_titles_matching(session, |job_turn, _| {
+        turn_id.map(|id| job_turn == id).unwrap_or(true)
+    });
+}
+
+/// 作废这些插话对应、尚未写成功的标题任务
+fn abort_steer_titles(session: &mut Session, steer_ids: &[String]) {
+    abort_titles_matching(session, |_, steer_id| {
+        steer_id.is_some_and(|id| steer_ids.iter().any(|wanted| wanted == id))
+    });
+}
+
+fn abort_titles_matching(session: &mut Session, should_drop: impl Fn(u32, Option<&str>) -> bool) {
+    session.title_queue.retain(|job| {
+        if should_drop(job.turn_id, job.steer_id.as_deref()) {
+            job.cancel.cancel();
+            false
+        } else {
+            true
+        }
+    });
+    if let Some(inflight) = &session.title_inflight {
+        if should_drop(inflight.turn_id, inflight.steer_id.as_deref()) {
+            inflight.cancel.cancel();
+        }
+    }
+}
 
 fn main_slot<'a>(sessions: &'a Sessions, session_id: &str) -> Option<&'a AgentSlot> {
     sessions.get(session_id).and_then(Session::main)
@@ -162,6 +249,8 @@ struct PreparedTurn {
     turn_plan: Option<PlanContext>,
     adapter: Arc<dyn ModelAdapter>,
     emit: AgentEmit,
+    http: Client,
+    api_key: Option<String>,
 }
 
 /// 一轮结束时的收尾入参
@@ -205,6 +294,11 @@ pub struct AgentHub {
     /// 拉取换库后内存会话作废时递增，供前端判断是否丢掉聊天缓存
     store_generation: AtomicU64,
     db: Option<DbManager>,
+    /// 单测默认关闭，避免标题请求抢走对话 mock；生产与标题用例再打开
+    title_enabled: std::sync::atomic::AtomicBool,
+    /// 单测把主循环轮数上限压低，便于覆盖达到上限时丢弃插话
+    #[cfg(test)]
+    max_turns_override: std::sync::atomic::AtomicU32,
 }
 
 impl AgentHub {
@@ -218,7 +312,22 @@ impl AgentHub {
             load_lock: Mutex::new(()),
             store_generation: AtomicU64::new(0),
             db: None,
+            title_enabled: std::sync::atomic::AtomicBool::new(!cfg!(test)),
+            #[cfg(test)]
+            max_turns_override: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// 打开会话标题生成；单测默认关闭
+    #[cfg(test)]
+    pub fn enable_title_generation(&self) {
+        self.title_enabled.store(true, Ordering::SeqCst);
+    }
+
+    /// 单测覆盖主循环轮数上限；0 表示沿用默认值
+    #[cfg(test)]
+    pub fn set_max_turns(&self, max_turns: u32) {
+        self.max_turns_override.store(max_turns, Ordering::SeqCst);
     }
 
     /// 接入主库后，会话、条目、计划与用量会落库
@@ -436,6 +545,9 @@ impl AgentHub {
 
     /// 拉取换库后丢掉过期内存会话与计划，下次从新库重建
     pub async fn reset_after_pull(&self) {
+        self.wait_for_titles().await;
+        self.abort_all_titles().await;
+        self.wait_for_titles().await;
         self.sessions.lock().await.clear();
         self.plans.lock().await.clear();
         self.store_generation.fetch_add(1, Ordering::SeqCst);
@@ -937,8 +1049,50 @@ impl AgentHub {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        self.wait_for_workspace_titles(workspace_id).await;
         let mut sessions = self.sessions.lock().await;
         sessions.retain(|_, session| session.workspace_id.as_deref() != Some(workspace_id));
+    }
+
+    fn titles_pending(session: &Session) -> bool {
+        session.title_worker || !session.title_queue.is_empty() || session.title_inflight.is_some()
+    }
+
+    /// 等到全部标题任务落定，避免丢掉内存会话或关池时标题还在写库
+    pub async fn wait_for_titles(&self) {
+        loop {
+            let pending = {
+                let sessions = self.sessions.lock().await;
+                sessions.values().any(Self::titles_pending)
+            };
+            if !pending {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_for_workspace_titles(&self, workspace_id: &str) {
+        loop {
+            let pending = {
+                let sessions = self.sessions.lock().await;
+                sessions.values().any(|session| {
+                    session.workspace_id.as_deref() == Some(workspace_id)
+                        && Self::titles_pending(session)
+                })
+            };
+            if !pending {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn abort_all_titles(&self) {
+        let session_ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
+        for session_id in session_ids {
+            self.abort_titles(&session_id, TitleAbort::All).await;
+        }
     }
 
     /// 校验并返回工作区计划目录的待删除目标，不执行删除。
@@ -1003,13 +1157,22 @@ impl AgentHub {
         if session_id.is_empty() {
             return Err(AppError::InvalidArgument("会话 id 不能为空".into()));
         }
-        let mut sessions = self.sessions.lock().await;
-        let agent = ensure_main_slot(&mut sessions, session_id);
-        if agent.active_turn == Some(turn_id) {
-            if let Some(cancel) = &agent.cancel {
-                cancel.cancel();
+        let abort_titles = {
+            let mut sessions = self.sessions.lock().await;
+            let agent = ensure_main_slot(&mut sessions, session_id);
+            if agent.active_turn == Some(turn_id) {
+                if let Some(cancel) = &agent.cancel {
+                    cancel.cancel();
+                }
+                agent.last_cancelled_turn = turn_id;
+                true
+            } else {
+                false
             }
-            agent.last_cancelled_turn = turn_id;
+        };
+        if abort_titles {
+            self.abort_titles(session_id, TitleAbort::Turn(turn_id))
+                .await;
         }
         Ok(())
     }
@@ -1066,15 +1229,20 @@ impl AgentHub {
 
     /// 退出应用时打断所有进行中的循环
     pub async fn cancel_all(&self) {
-        let sessions = self.sessions.lock().await;
-        for agent in sessions
-            .values()
-            .flat_map(|session| session.agents.values())
-        {
-            if let Some(cancel) = &agent.cancel {
-                cancel.cancel();
+        let session_ids: Vec<String> = {
+            let mut sessions = self.sessions.lock().await;
+            for session in sessions.values_mut() {
+                for agent in session.agents.values() {
+                    if let Some(cancel) = &agent.cancel {
+                        cancel.cancel();
+                    }
+                    agent.interaction.clear_all();
+                }
             }
-            agent.interaction.clear_all();
+            sessions.keys().cloned().collect()
+        };
+        for session_id in session_ids {
+            self.abort_titles(&session_id, TitleAbort::All).await;
         }
     }
 
@@ -1170,85 +1338,97 @@ impl AgentHub {
 
         let mut entry = SteerEntry::user(steer_id.clone(), input.clone());
         loop {
-            {
-                let sessions = self.sessions.lock().await;
-                let running =
-                    main_slot(&sessions, &session_id).is_some_and(|agent| agent.cancel.is_some());
-                if running {
-                    let agent = main_slot(&sessions, &session_id).expect("主 agent 已登记");
-                    // 当前已是别的轮次：旧轮插话不能写入新一轮队列
-                    if agent.active_turn != Some(request.turn_id) {
-                        if request.turn_id != 0
-                            && (agent.last_cancelled_turn == request.turn_id
-                                || agent.last_failed_turn == request.turn_id
-                                || request.turn_id <= agent.last_turn)
-                        {
-                            drop(sessions);
-                            EventSink::main(session_id.clone(), emit_fn(&emit))
-                                .steer_discarded(vec![steer_id]);
-                            return Ok(AgentSteerResultDto {
-                                outcome: AgentSteerOutcome::Discarded,
-                                turn_id: request.turn_id,
-                            });
-                        }
-                    } else {
-                        let mut queue = agent.steer.lock().await;
-                        if queue.is_accepting() {
-                            let ends_question = agent.interaction.has_pending_question();
-                            let waiting_approval = agent.interaction.has_pending_approval();
-                            entry.ends_question = ends_question;
-                            entry.waiting_approval = waiting_approval;
-                            queue.push(entry);
-                            if let Some(runtime) = agent.runtime.as_ref() {
-                                if runtime.allows_steer_interrupt() {
-                                    runtime.generation_interrupt.notify_one();
-                                }
-                            }
-                            // 仍握着队列再通知，保证 SteerQueued 先于随后的 SteerInjected
-                            EventSink::main(session_id.clone(), emit_fn(&emit)).steer_queued(
-                                steer_id,
-                                input,
-                                waiting_approval,
-                                ends_question,
-                            );
-                            drop(queue);
-                            if ends_question {
-                                agent.interaction.end_question_by_message();
-                            }
-                            return Ok(AgentSteerResultDto {
-                                outcome: AgentSteerOutcome::Queued,
-                                turn_id: request.turn_id,
-                            });
-                        }
+            let sessions = self.sessions.lock().await;
+            let running =
+                main_slot(&sessions, &session_id).is_some_and(|agent| agent.cancel.is_some());
+            if running {
+                let agent = main_slot(&sessions, &session_id).expect("主 agent 已登记");
+                // 当前已是别的轮次：旧轮插话不能写入新一轮队列
+                if agent.active_turn != Some(request.turn_id) {
+                    if request.turn_id != 0
+                        && (agent.last_cancelled_turn == request.turn_id
+                            || agent.last_failed_turn == request.turn_id
+                            || request.turn_id <= agent.last_turn)
+                    {
+                        drop(sessions);
+                        EventSink::main(session_id.clone(), emit_fn(&emit))
+                            .steer_discarded(vec![steer_id]);
+                        return Ok(AgentSteerResultDto {
+                            outcome: AgentSteerOutcome::Discarded,
+                            turn_id: request.turn_id,
+                        });
                     }
                 } else {
-                    let agent = main_slot(&sessions, &session_id);
-                    if agent.is_some_and(|agent| {
-                        (agent.last_cancelled_turn == request.turn_id
-                            || agent.last_failed_turn == request.turn_id)
-                            && request.turn_id != 0
-                    }) {
+                    let mut queue = agent.steer.lock().await;
+                    if queue.is_accepting() {
+                        let ends_question = agent.interaction.has_pending_question();
+                        let waiting_approval = agent.interaction.has_pending_approval();
+                        entry.ends_question = ends_question;
+                        entry.waiting_approval = waiting_approval;
+                        queue.push(entry);
+                        if let Some(runtime) = agent.runtime.as_ref() {
+                            if runtime.allows_steer_interrupt() {
+                                runtime.generation_interrupt.notify_one();
+                            }
+                        }
+                        // 仍握着队列再通知，保证 SteerQueued 先于随后的 SteerInjected
+                        EventSink::main(session_id.clone(), emit_fn(&emit)).steer_queued(
+                            steer_id.clone(),
+                            input.clone(),
+                            waiting_approval,
+                            ends_question,
+                        );
+                        let interaction = agent.interaction.clone();
+                        drop(queue);
                         drop(sessions);
-                        EventSink::main(session_id.clone(), emit_fn(&emit))
-                            .steer_discarded(vec![steer_id]);
+                        if ends_question {
+                            interaction.end_question_by_message();
+                        }
+                        self.spawn_title_refresh(TitleRefresh {
+                            http,
+                            api_key,
+                            session_id: &session_id,
+                            turn_id: request.turn_id,
+                            steer_id: Some(steer_id.as_str()),
+                            message: &input,
+                            model_params: &request.model_params,
+                        })
+                        .await;
                         return Ok(AgentSteerResultDto {
-                            outcome: AgentSteerOutcome::Discarded,
+                            outcome: AgentSteerOutcome::Queued,
                             turn_id: request.turn_id,
                         });
                     }
-                    if agent.is_some_and(|agent| request.turn_id < agent.last_turn) {
-                        drop(sessions);
-                        EventSink::main(session_id.clone(), emit_fn(&emit))
-                            .steer_discarded(vec![steer_id]);
-                        return Ok(AgentSteerResultDto {
-                            outcome: AgentSteerOutcome::Discarded,
-                            turn_id: request.turn_id,
-                        });
-                    }
-                    drop(sessions);
-                    break;
+                    drop(queue);
                 }
+            } else {
+                let agent = main_slot(&sessions, &session_id);
+                if agent.is_some_and(|agent| {
+                    (agent.last_cancelled_turn == request.turn_id
+                        || agent.last_failed_turn == request.turn_id)
+                        && request.turn_id != 0
+                }) {
+                    drop(sessions);
+                    EventSink::main(session_id.clone(), emit_fn(&emit))
+                        .steer_discarded(vec![steer_id]);
+                    return Ok(AgentSteerResultDto {
+                        outcome: AgentSteerOutcome::Discarded,
+                        turn_id: request.turn_id,
+                    });
+                }
+                if agent.is_some_and(|agent| request.turn_id < agent.last_turn) {
+                    drop(sessions);
+                    EventSink::main(session_id.clone(), emit_fn(&emit))
+                        .steer_discarded(vec![steer_id]);
+                    return Ok(AgentSteerResultDto {
+                        outcome: AgentSteerOutcome::Discarded,
+                        turn_id: request.turn_id,
+                    });
+                }
+                drop(sessions);
+                break;
             }
+            drop(sessions);
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
@@ -1339,6 +1519,253 @@ impl AgentHub {
         let turn_id = running.turn_id;
         self.spawn_turn(running).await;
         Ok(AgentTurnAcceptedDto { turn_id })
+    }
+
+    /// 用户消息发出后把标题任务排进该会话队列；失败只记日志，不打断对话
+    async fn spawn_title_refresh(self: &Arc<Self>, refresh: TitleRefresh<'_>) {
+        if !self.title_enabled.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(db) = self.db().cloned() else {
+            return;
+        };
+        let store_generation = self.store_generation();
+        let should_spawn = {
+            let mut sessions = self.sessions.lock().await;
+            let Some(session) = sessions.get_mut(refresh.session_id) else {
+                return;
+            };
+            let Some(parent) = session.main().and_then(|agent| agent.cancel.clone()) else {
+                return;
+            };
+            session.title_queue.push_back(TitleJob {
+                db,
+                http: refresh.http.clone(),
+                api_key: refresh.api_key.map(str::to_string),
+                session_id: refresh.session_id.to_string(),
+                message: refresh.message.to_string(),
+                model_params: refresh.model_params.clone(),
+                turn_id: refresh.turn_id,
+                steer_id: refresh.steer_id.map(str::to_string),
+                cancel: parent.child_token(),
+                store_generation,
+            });
+            if session.title_worker {
+                false
+            } else {
+                session.title_worker = true;
+                true
+            }
+        };
+        if should_spawn {
+            let hub = Arc::clone(self);
+            let session_id = refresh.session_id.to_string();
+            tokio::spawn(async move {
+                hub.run_title_worker(&session_id, store_generation).await;
+            });
+        }
+    }
+
+    /// 同一会话按队列顺序生成标题；队列空了才停下
+    async fn run_title_worker(self: Arc<Self>, session_id: &str, store_generation: u64) {
+        loop {
+            if self.store_generation() != store_generation {
+                return;
+            }
+            let job = {
+                let mut sessions = self.sessions.lock().await;
+                if self.store_generation() != store_generation {
+                    return;
+                }
+                let Some(session) = sessions.get_mut(session_id) else {
+                    return;
+                };
+                match session.title_queue.pop_front() {
+                    Some(job) => {
+                        session.title_inflight = Some(TitleInflight {
+                            turn_id: job.turn_id,
+                            steer_id: job.steer_id.clone(),
+                            cancel: job.cancel.clone(),
+                        });
+                        job
+                    }
+                    None => {
+                        session.title_worker = false;
+                        session.title_inflight = None;
+                        return;
+                    }
+                }
+            };
+            if !job.cancel.is_cancelled() {
+                if let Err(err) = self.refresh_title(&job).await {
+                    if !job.cancel.is_cancelled() {
+                        tracing::warn!("更新会话标题失败: {err}");
+                    }
+                }
+            }
+            if self.store_generation() != store_generation {
+                return;
+            }
+            let mut sessions = self.sessions.lock().await;
+            if self.store_generation() != store_generation {
+                return;
+            }
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.title_inflight = None;
+            }
+        }
+    }
+
+    async fn previous_title(&self, job: &TitleJob) -> AppResult<Option<String>> {
+        {
+            let sessions = self.sessions.lock().await;
+            if let Some(title) = sessions
+                .get(&job.session_id)
+                .and_then(|session| session.settled_title.clone())
+            {
+                return Ok(Some(title));
+            }
+        }
+        let previous = session_db::load_session_row(&job.db, &job.session_id)
+            .await?
+            .and_then(|row| row.title)
+            .and_then(|title| {
+                let trimmed = title.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            });
+        if let Some(title) = previous.clone() {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(session) = sessions.get_mut(&job.session_id) {
+                if session.settled_title.is_none() {
+                    session.settled_title = Some(title);
+                }
+            }
+        }
+        Ok(previous)
+    }
+
+    async fn refresh_title(&self, job: &TitleJob) -> AppResult<()> {
+        if job.cancel.is_cancelled() {
+            return Ok(());
+        }
+        let previous = self.previous_title(job).await?;
+        let base_url = resolve_base_url(
+            &job.model_params.provider_id,
+            job.model_params.base_url.as_deref(),
+        )?;
+        let secret = match job
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(key) => key.to_string(),
+            None => secrets::get_provider_secret(&job.model_params.provider_id)?,
+        };
+        let adapter = OpenAiChatAdapter::new(job.http.clone(), base_url, secret);
+        let Some(raw) = adapter
+            .complete_text(
+                &job.model_params.model,
+                title_system_prompt(),
+                &title_user_prompt(previous.as_deref(), &job.message),
+                title_max_tokens(),
+                &job.cancel,
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        if job.cancel.is_cancelled() {
+            return Ok(());
+        }
+        let Some(decision) = parse_title_decision(&raw, previous.is_some()) else {
+            return Ok(());
+        };
+        let TitleDecision::Replace(title) = decision else {
+            return Ok(());
+        };
+        self.commit_title(job, title).await
+    }
+
+    /// 任务仍有效时落库、记下已定标题并推送页头；写库失败不改内存、不推事件
+    async fn commit_title(&self, job: &TitleJob, title: String) -> AppResult<()> {
+        let gate = {
+            let sessions = self.sessions.lock().await;
+            sessions
+                .get(&job.session_id)
+                .map(|session| session.title_commit.clone())
+        };
+        let Some(gate) = gate else {
+            return Ok(());
+        };
+        let _commit = gate.lock().await;
+        {
+            let sessions = self.sessions.lock().await;
+            if sessions.get(&job.session_id).is_none()
+                || job.cancel.is_cancelled()
+                || job.store_generation != self.store_generation()
+            {
+                return Ok(());
+            }
+        }
+        session_db::save_session_title(&job.db, &job.session_id, &title).await?;
+        if job.store_generation != self.store_generation() || job.cancel.is_cancelled() {
+            return Ok(());
+        }
+        {
+            let mut sessions = self.sessions.lock().await;
+            if job.store_generation != self.store_generation() {
+                return Ok(());
+            }
+            if let Some(session) = sessions.get_mut(&job.session_id) {
+                session.settled_title = Some(title.clone());
+            }
+        }
+        if let Ok(emit) = self.session_emit(&job.session_id).await {
+            let _ = emit(AgentEventDto::TitleUpdated {
+                session_id: job.session_id.clone(),
+                agent_id: MAIN_AGENT_ID.to_string(),
+                parent_agent_id: None,
+                title,
+            });
+        }
+        Ok(())
+    }
+
+    /// 作废尚未写入的标题；与提交共用同一把锁，避免作废后仍被写入
+    async fn abort_titles(&self, session_id: &str, abort: TitleAbort) {
+        let gate = {
+            let sessions = self.sessions.lock().await;
+            sessions
+                .get(session_id)
+                .map(|session| session.title_commit.clone())
+        };
+        let Some(gate) = gate else {
+            return;
+        };
+        let _commit = gate.lock().await;
+        let mut sessions = self.sessions.lock().await;
+        let Some(session) = sessions.get_mut(session_id) else {
+            return;
+        };
+        match abort {
+            TitleAbort::Turn(turn_id) => abort_unfinished_titles(session, Some(turn_id)),
+            TitleAbort::Steers(steer_ids) => abort_steer_titles(session, &steer_ids),
+            TitleAbort::All => abort_unfinished_titles(session, None),
+        }
+    }
+
+    /// 插话被丢弃后，作废这些插话尚未写入的标题
+    async fn abort_titles_for_steers(&self, session_id: &str, steer_ids: Vec<String>) {
+        if steer_ids.is_empty() {
+            return;
+        }
+        self.abort_titles(session_id, TitleAbort::Steers(steer_ids))
+            .await;
     }
 
     async fn prepare_turn(
@@ -1457,10 +1884,12 @@ impl AgentHub {
             turn_plan,
             adapter,
             emit,
+            http: http.clone(),
+            api_key: api_key.map(str::to_string),
         })
     }
 
-    async fn register_turn(&self, prepared: PreparedTurn) -> AppResult<RunningTurn> {
+    async fn register_turn(self: &Arc<Self>, prepared: PreparedTurn) -> AppResult<RunningTurn> {
         let session_id = prepared.session_id.clone();
         let cancel = CancellationToken::new();
         let (read_state, outside, interaction) = {
@@ -1559,6 +1988,25 @@ impl AgentHub {
             .model_params
             .max_output_tokens
             .filter(|value| *value > 0);
+        #[cfg(test)]
+        {
+            let over = self.max_turns_override.load(Ordering::SeqCst);
+            if over > 0 {
+                config.max_turns = over;
+            }
+        }
+        if !prepared.params.explicit_plan_execution {
+            self.spawn_title_refresh(TitleRefresh {
+                http: &prepared.http,
+                api_key: prepared.api_key.as_deref(),
+                session_id: &session_id,
+                turn_id,
+                steer_id: None,
+                message: &prepared.input,
+                model_params: &prepared.params.model_params,
+            })
+            .await;
+        }
         let events =
             EventSink::main(session_id.clone(), emit_fn(&prepared.emit)).with_turn(turn_id);
         events.turn_started(turn_id, prepared.params.steer_id.clone());
@@ -1633,6 +2081,17 @@ impl AgentHub {
                 })
             }),
         );
+        let discard_hub = Arc::clone(&hub);
+        let discard_session = session_id.clone();
+        running.runtime = running
+            .runtime
+            .with_on_steer_discarded(Arc::new(move |steer_ids| {
+                let hub = Arc::clone(&discard_hub);
+                let session_id = discard_session.clone();
+                Box::pin(async move {
+                    hub.abort_titles_for_steers(&session_id, steer_ids).await;
+                })
+            }));
         let join = tokio::spawn({
             let hub = Arc::clone(&hub);
             async move { hub.execute_turn(running).await }
@@ -1800,12 +2259,17 @@ impl AgentHub {
             plan_update,
             result,
         } = finish;
-        {
-            let mut sessions = self.sessions.lock().await;
+        let leftover_ids = {
             let leftover = steer.lock().await.close_and_discard();
             interaction.clear_all();
             outside.clear_denials();
-            events.steer_discarded(leftover.into_iter().map(|entry| entry.id).collect());
+            let leftover_ids: Vec<String> = leftover.into_iter().map(|entry| entry.id).collect();
+            events.steer_discarded(leftover_ids.clone());
+            leftover_ids
+        };
+        self.abort_titles_for_steers(session_id, leftover_ids).await;
+        {
+            let mut sessions = self.sessions.lock().await;
             if let Some(plan) = plan_update {
                 events.plan_updated(plan);
             }
@@ -1964,7 +2428,7 @@ mod tests {
     use super::*;
     use crate::dto::agent::PlanProgressDto;
     use std::sync::OnceLock;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     struct TestWorkspace {
@@ -7917,5 +8381,1126 @@ mod tests {
         assert_eq!(left.id, right.id);
         assert!(left.current_plan.is_some());
         assert!(right.current_plan.is_some());
+    }
+
+    fn title_json(title: &str) -> serde_json::Value {
+        serde_json::json!({
+            "choices": [{ "message": { "content": format!("{{\"title\":\"{title}\"}}") } }]
+        })
+    }
+
+    async fn mount_stream(server: &MockServer, delay_ms: u64) {
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": true })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(delay_ms))
+                    .set_body_string(sse_hello()),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_title(server: &MockServer, body: serde_json::Value, delay_ms: u64) {
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(delay_ms))
+                    .set_body_json(body),
+            )
+            .mount(server)
+            .await;
+    }
+
+    async fn wait_session_title(hub: &AgentHub, workspace_id: &str, expected: Option<&str>) {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let title = hub.get_session(workspace_id).await.unwrap().title;
+                if title.as_deref() == expected {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("等待会话标题超时");
+    }
+
+    fn title_hub(workspaces: &WorkspaceService) -> Arc<AgentHub> {
+        let hub = Arc::new(AgentHub::new().with_db(workspaces.db().clone()).with_paths(
+            crate::services::agent::paths::AgentPaths {
+                plans_dir: Some(workspaces.plans_dir().to_path_buf()),
+                ..crate::services::agent::paths::AgentPaths::isolated()
+            },
+        ));
+        hub.enable_title_generation();
+        hub
+    }
+
+    #[tokio::test]
+    async fn first_user_message_saves_generated_title() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 0).await;
+        mount_title(&server, title_json("整理标题"), 0).await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let hub = title_hub(&workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        assert!(session.title.is_none());
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        hub.start_and_wait(
+            &Client::new(),
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 1, "帮我整理页头标题", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        wait_session_title(&hub, &workspace_id, Some("整理标题")).await;
+        let requests = server.received_requests().await.unwrap();
+        let title_req = requests
+            .iter()
+            .map(|item| serde_json::from_slice::<serde_json::Value>(&item.body).unwrap())
+            .find(|body| body["stream"] == false)
+            .expect("应发出标题请求");
+        assert_eq!(title_req["thinking"]["type"], "disabled");
+        assert_eq!(title_req["reasoning_effort"], "none");
+    }
+
+    #[tokio::test]
+    async fn opening_existing_session_does_not_generate_title() {
+        let server = MockServer::start().await;
+        mount_title(&server, title_json("不该出现"), 0).await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let hub = title_hub(&workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        session_db::sync_items(
+            workspaces.db(),
+            &session.id,
+            &[Item::User {
+                text: "旧消息".into(),
+            }],
+            &[StoredItem::from_item(Item::User {
+                text: "旧消息".into(),
+            })],
+            &[1],
+        )
+        .await
+        .unwrap();
+        let opened = hub
+            .open_workspace(&workspaces, Some(&workspace_id))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(opened.title.is_none());
+        assert!(hub
+            .get_session(&workspace_id)
+            .await
+            .unwrap()
+            .title
+            .is_none());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn keep_decision_leaves_previous_title() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 0).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(title_json("整理标题")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"keep\":true}" } }]
+            })))
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let hub = title_hub(&workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let http = Client::new();
+        hub.start_and_wait(
+            &http,
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 1, "整理标题", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        wait_session_title(&hub, &workspace_id, Some("整理标题")).await;
+        hub.start_and_wait(
+            &http,
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 2, "继续", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            hub.get_session(&workspace_id)
+                .await
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("整理标题")
+        );
+    }
+
+    #[tokio::test]
+    async fn later_user_message_overrides_unfinished_title() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 0).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("先问一件事"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(250))
+                    .set_body_json(title_json("旧标题")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("改做另一件事"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(title_json("新标题")))
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let hub = title_hub(&workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let http = Client::new();
+        hub.start_and_wait(
+            &http,
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 1, "先问一件事", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        hub.start_and_wait(
+            &http,
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 2, "改做另一件事", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        wait_session_title(&hub, &workspace_id, Some("新标题")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            hub.get_session(&workspace_id)
+                .await
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("新标题")
+        );
+    }
+
+    #[tokio::test]
+    async fn discarded_steer_does_not_generate_title() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 80).await;
+        mount_title(&server, title_json("整理标题"), 0).await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let workspaces: &'static WorkspaceService = Box::leak(Box::new(workspaces));
+        let hub = title_hub(workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        hub.subscribe(
+            &session.id,
+            Arc::new({
+                let events = events.clone();
+                move |event| {
+                    events.lock().unwrap().push(event);
+                    true
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let start = {
+            let hub = hub.clone();
+            let session_id = session.id.clone();
+            let workspace_id = workspace_id.clone();
+            let uri = server.uri();
+            tokio::spawn(async move {
+                hub.start(
+                    &Client::new(),
+                    AgentStartRequestDto {
+                        workspace_id,
+                        ..start_request(&session_id, 1, "先跑一轮", &uri)
+                    },
+                    Some("sk-test"),
+                    workspaces,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, AgentEventDto::TurnStarted { .. }))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        hub.cancel(&session.id, 1).await.unwrap();
+        start.await.unwrap().unwrap();
+        wait_turn_finished(&events, 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let before = server.received_requests().await.unwrap().len();
+        let outcome = hub
+            .steer(
+                &Client::new(),
+                AgentSteerRequestDto {
+                    workspace_id: workspace_id.clone(),
+                    ..steer_request(&session.id, "st-late", 1, "取消后才到", &server.uri())
+                },
+                Some("sk-test"),
+                workspaces,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.outcome, AgentSteerOutcome::Discarded);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn queued_steer_generates_title_from_steer_text() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 200).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("先跑一轮"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(title_json("先跑一轮")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("再补充一点"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(title_json("补充说明")))
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let hub = title_hub(&workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let accepted = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    workspace_id: workspace_id.clone(),
+                    ..start_request(&session.id, 1, "先跑一轮", &server.uri())
+                },
+                Some("sk-test"),
+                &workspaces,
+            )
+            .await
+            .unwrap();
+        let outcome = hub
+            .steer(
+                &Client::new(),
+                AgentSteerRequestDto {
+                    workspace_id: workspace_id.clone(),
+                    ..steer_request(
+                        &session.id,
+                        "st-title",
+                        accepted.turn_id,
+                        "再补充一点",
+                        &server.uri(),
+                    )
+                },
+                Some("sk-test"),
+                &workspaces,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.outcome, AgentSteerOutcome::Queued);
+        wait_session_title(&hub, &workspace_id, Some("补充说明")).await;
+    }
+
+    #[tokio::test]
+    async fn execute_plan_does_not_generate_title() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 0).await;
+        mount_title(&server, title_json("不该出现"), 0).await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let hub = title_hub(&workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let plan = hub
+            .prepare_turn_plan(
+                &session.id,
+                &workspace_id,
+                RunMode::Plan,
+                workspaces.plans_dir(),
+            )
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        std::fs::write(&plan.path, "## 待办\n- [ ] 原步骤\n").unwrap();
+        {
+            let mut record = plan.record.lock().await;
+            record.mark_submitted(std::fs::read(&plan.path).unwrap());
+        }
+        let plan_id = plan.record.lock().await.id.clone();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        hub.execute_plan_and_wait(
+            &Client::new(),
+            AgentExecutePlanRequestDto {
+                session_id: session.id.clone(),
+                plan_id,
+                model_params: AgentModelParamsDto {
+                    provider_id: "deepseek".into(),
+                    model: "deepseek-flash".into(),
+                    base_url: Some(server.uri()),
+                    reasoning_enabled: false,
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(hub
+            .get_session(&workspace_id)
+            .await
+            .unwrap()
+            .title
+            .is_none());
+        let title_calls = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|item| {
+                serde_json::from_slice::<serde_json::Value>(&item.body)
+                    .ok()
+                    .is_some_and(|body| body["stream"] == false)
+            })
+            .count();
+        assert_eq!(title_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn later_message_sees_unfinished_previous_title() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 0).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("先问一件事"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(250))
+                    .set_body_json(title_json("旧标题")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("当前标题：旧标题"))
+            .and(body_string_contains("继续"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"keep\":true}" } }]
+            })))
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let hub = title_hub(&workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let http = Client::new();
+        hub.start_and_wait(
+            &http,
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 1, "先问一件事", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        hub.start_and_wait(
+            &http,
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 2, "继续", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        wait_session_title(&hub, &workspace_id, Some("旧标题")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            hub.get_session(&workspace_id)
+                .await
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("旧标题")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_drops_unfinished_title() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 400).await;
+        mount_title(&server, title_json("不该出现"), 300).await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let workspaces: &'static WorkspaceService = Box::leak(Box::new(workspaces));
+        let hub = title_hub(workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        hub.subscribe(
+            &session.id,
+            Arc::new({
+                let events = events.clone();
+                move |event| {
+                    events.lock().unwrap().push(event);
+                    true
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let start = {
+            let hub = hub.clone();
+            let session_id = session.id.clone();
+            let workspace_id = workspace_id.clone();
+            let uri = server.uri();
+            tokio::spawn(async move {
+                hub.start(
+                    &Client::new(),
+                    AgentStartRequestDto {
+                        workspace_id,
+                        ..start_request(&session_id, 1, "先跑一轮", &uri)
+                    },
+                    Some("sk-test"),
+                    workspaces,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, AgentEventDto::TurnStarted { .. }))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        hub.cancel(&session.id, 1).await.unwrap();
+        start.await.unwrap().unwrap();
+        wait_turn_finished(&events, 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(hub
+            .get_session(&workspace_id)
+            .await
+            .unwrap()
+            .title
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_title_already_saved() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 400).await;
+        mount_title(&server, title_json("整理标题"), 0).await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let workspaces: &'static WorkspaceService = Box::leak(Box::new(workspaces));
+        let hub = title_hub(workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        hub.subscribe(
+            &session.id,
+            Arc::new({
+                let events = events.clone();
+                move |event| {
+                    events.lock().unwrap().push(event);
+                    true
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let start = {
+            let hub = hub.clone();
+            let session_id = session.id.clone();
+            let workspace_id = workspace_id.clone();
+            let uri = server.uri();
+            tokio::spawn(async move {
+                hub.start(
+                    &Client::new(),
+                    AgentStartRequestDto {
+                        workspace_id,
+                        ..start_request(&session_id, 1, "先跑一轮", &uri)
+                    },
+                    Some("sk-test"),
+                    workspaces,
+                )
+                .await
+            })
+        };
+        wait_session_title(&hub, &workspace_id, Some("整理标题")).await;
+        hub.cancel(&session.id, 1).await.unwrap();
+        start.await.unwrap().unwrap();
+        wait_turn_finished(&events, 1).await;
+        assert_eq!(
+            hub.get_session(&workspace_id)
+                .await
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("整理标题")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_drops_unfinished_steer_title() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 500).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("先跑一轮"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(title_json("先跑一轮")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("再补充一点"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(300))
+                    .set_body_json(title_json("补充说明")),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let workspaces: &'static WorkspaceService = Box::leak(Box::new(workspaces));
+        let hub = title_hub(workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let accepted = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    workspace_id: workspace_id.clone(),
+                    ..start_request(&session.id, 1, "先跑一轮", &server.uri())
+                },
+                Some("sk-test"),
+                workspaces,
+            )
+            .await
+            .unwrap();
+        wait_session_title(&hub, &workspace_id, Some("先跑一轮")).await;
+        let outcome = hub
+            .steer(
+                &Client::new(),
+                AgentSteerRequestDto {
+                    workspace_id: workspace_id.clone(),
+                    ..steer_request(
+                        &session.id,
+                        "st-title",
+                        accepted.turn_id,
+                        "再补充一点",
+                        &server.uri(),
+                    )
+                },
+                Some("sk-test"),
+                workspaces,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.outcome, AgentSteerOutcome::Queued);
+        hub.cancel(&session.id, accepted.turn_id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(
+            hub.get_session(&workspace_id)
+                .await
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("先跑一轮")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_steer_title_already_saved() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 500).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("先跑一轮"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(title_json("先跑一轮")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("再补充一点"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(title_json("补充说明")))
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let workspaces: &'static WorkspaceService = Box::leak(Box::new(workspaces));
+        let hub = title_hub(workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        let accepted = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    workspace_id: workspace_id.clone(),
+                    ..start_request(&session.id, 1, "先跑一轮", &server.uri())
+                },
+                Some("sk-test"),
+                workspaces,
+            )
+            .await
+            .unwrap();
+        wait_session_title(&hub, &workspace_id, Some("先跑一轮")).await;
+        let outcome = hub
+            .steer(
+                &Client::new(),
+                AgentSteerRequestDto {
+                    workspace_id: workspace_id.clone(),
+                    ..steer_request(
+                        &session.id,
+                        "st-title",
+                        accepted.turn_id,
+                        "再补充一点",
+                        &server.uri(),
+                    )
+                },
+                Some("sk-test"),
+                workspaces,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.outcome, AgentSteerOutcome::Queued);
+        wait_session_title(&hub, &workspace_id, Some("补充说明")).await;
+        hub.cancel(&session.id, accepted.turn_id).await.unwrap();
+        assert_eq!(
+            hub.get_session(&workspace_id)
+                .await
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("补充说明")
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_failure_still_saves_title() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": true })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\ndata: not-json\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        mount_title(&server, title_json("失败后标题"), 200).await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let hub = title_hub(&workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        hub.start_and_wait(
+            &Client::new(),
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 1, "会失败的一轮", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap_err();
+        wait_session_title(&hub, &workspace_id, Some("失败后标题")).await;
+    }
+
+    #[tokio::test]
+    async fn failed_turn_discards_steer_title() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": true })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_delay(std::time::Duration::from_millis(400))
+                    .set_body_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\ndata: not-json\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("先跑一轮"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(title_json("先跑一轮")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("再补充一点"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(800))
+                    .set_body_json(title_json("补充说明")),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let workspaces: &'static WorkspaceService = Box::leak(Box::new(workspaces));
+        let hub = title_hub(workspaces);
+        hub.set_max_turns(1);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        hub.subscribe(
+            &session.id,
+            Arc::new({
+                let events = events.clone();
+                move |event| {
+                    events.lock().unwrap().push(event);
+                    true
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let accepted = hub
+            .start(
+                &Client::new(),
+                AgentStartRequestDto {
+                    workspace_id: workspace_id.clone(),
+                    ..start_request(&session.id, 1, "先跑一轮", &server.uri())
+                },
+                Some("sk-test"),
+                workspaces,
+            )
+            .await
+            .unwrap();
+        wait_session_title(&hub, &workspace_id, Some("先跑一轮")).await;
+        let outcome = hub
+            .steer(
+                &Client::new(),
+                AgentSteerRequestDto {
+                    workspace_id: workspace_id.clone(),
+                    ..steer_request(
+                        &session.id,
+                        "st-fail",
+                        accepted.turn_id,
+                        "再补充一点",
+                        &server.uri(),
+                    )
+                },
+                Some("sk-test"),
+                workspaces,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.outcome, AgentSteerOutcome::Queued);
+        wait_turn_finished(&events, accepted.turn_id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        assert_eq!(
+            hub.get_session(&workspace_id)
+                .await
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("先跑一轮")
+        );
+        assert!(events.lock().unwrap().iter().any(|event| {
+            matches!(event, AgentEventDto::SteerDiscarded { steer_ids, .. } if steer_ids.iter().any(|id| id == "st-fail"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn cancel_on_turn_started_drops_title_before_start_returns() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 400).await;
+        mount_title(&server, title_json("不该出现"), 300).await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let workspaces: &'static WorkspaceService = Box::leak(Box::new(workspaces));
+        let hub = title_hub(workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        hub.subscribe(
+            &session.id,
+            Arc::new({
+                let events = events.clone();
+                move |event| {
+                    events.lock().unwrap().push(event);
+                    true
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let start = {
+            let hub = hub.clone();
+            let session_id = session.id.clone();
+            let workspace_id = workspace_id.clone();
+            let uri = server.uri();
+            tokio::spawn(async move {
+                hub.start(
+                    &Client::new(),
+                    AgentStartRequestDto {
+                        workspace_id,
+                        ..start_request(&session_id, 1, "启动后立刻取消", &uri)
+                    },
+                    Some("sk-test"),
+                    workspaces,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, AgentEventDto::TurnStarted { .. }))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        hub.cancel(&session.id, 1).await.unwrap();
+        start.await.unwrap().unwrap();
+        wait_turn_finished(&events, 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(hub
+            .get_session(&workspace_id)
+            .await
+            .unwrap()
+            .title
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn archive_waits_for_unfinished_title() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 0).await;
+        mount_title(&server, title_json("归档标题"), 300).await;
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = open_test_workspaces(dir.path());
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let added = workspaces.add(&project.to_string_lossy()).await.unwrap();
+        let hub = Arc::new(AgentHub::new().with_db(workspaces.db().clone()).with_paths(
+            crate::services::agent::paths::AgentPaths {
+                plans_dir: Some(dir.path().join("plans")),
+                ..crate::services::agent::paths::AgentPaths::isolated()
+            },
+        ));
+        hub.enable_title_generation();
+        let session = hub.get_session(&added.id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        hub.start_and_wait(
+            &Client::new(),
+            AgentStartRequestDto {
+                workspace_id: added.id.clone(),
+                ..start_request(&session.id, 1, "归档前生成标题", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        hub.archive_workspace(&workspaces, &added.id).await.unwrap();
+        assert_eq!(
+            super::session_db::load_session_row(workspaces.db(), &session.id)
+                .await
+                .unwrap()
+                .and_then(|row| row.title)
+                .as_deref(),
+            Some("归档标题")
+        );
+        let restored = workspaces.add(&project.to_string_lossy()).await.unwrap();
+        assert_eq!(restored.id, added.id);
+        assert_eq!(
+            hub.get_session(&added.id).await.unwrap().title.as_deref(),
+            Some("归档标题")
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_after_pull_keeps_settled_title_and_ignores_stale_worker() {
+        let server = MockServer::start().await;
+        mount_stream(&server, 0).await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("换库前"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(300))
+                    .set_body_json(title_json("换库前标题")),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": false })))
+            .and(body_string_contains("换库后"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(title_json("换库后标题")))
+            .mount(&server)
+            .await;
+        let (_dir, workspaces, _hub, workspace_id) = isolated_persisted().await;
+        let hub = title_hub(&workspaces);
+        let session = hub.get_session(&workspace_id).await.unwrap();
+        hub.subscribe(&session.id, Arc::new(|_| true))
+            .await
+            .unwrap();
+        hub.start_and_wait(
+            &Client::new(),
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 1, "换库前", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        hub.reset_after_pull().await;
+        assert_eq!(
+            hub.get_session(&workspace_id)
+                .await
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("换库前标题")
+        );
+        hub.start_and_wait(
+            &Client::new(),
+            AgentStartRequestDto {
+                workspace_id: workspace_id.clone(),
+                ..start_request(&session.id, 2, "换库后", &server.uri())
+            },
+            Some("sk-test"),
+            &workspaces,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        wait_session_title(&hub, &workspace_id, Some("换库后标题")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(
+            hub.get_session(&workspace_id)
+                .await
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("换库后标题")
+        );
     }
 }

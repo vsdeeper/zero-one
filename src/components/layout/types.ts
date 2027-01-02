@@ -7,6 +7,8 @@ export type AppLayoutProps = {
   title?: string;
   /** 侧栏设置上方的导航，工作台与工作区共用一套 Conversations */
   siderExtra?: ReactNode;
+  /** 打开完成后的工作区；变化时重建主栏，标题和消息一起换 */
+  contentKey?: string;
   children: ReactNode;
 };
 

@@ -38,7 +38,6 @@ export default function AgentPage({ chat, workspace, unavailable }: AgentPagePro
         onApprove={chat.sessionReady ? chat.approve : async () => undefined}
         hasMore={chat.hasMoreHistory}
         onLoadMore={chat.loadMoreHistory}
-        resetKey={chat.workspaceId}
       />
       <PlanCards
         plan={planVisible && !questionOpen ? currentPlan : undefined}

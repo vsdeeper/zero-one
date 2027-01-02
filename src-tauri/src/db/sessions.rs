@@ -14,6 +14,7 @@ pub struct SessionRow {
     pub mode: String,
     pub reasoning_enabled: i64,
     pub reasoning_effort: Option<String>,
+    pub title: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -35,7 +36,7 @@ where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
     sqlx::query_as::<_, SessionRow>(
-        "SELECT id, workspace_id, provider_id, model, mode, reasoning_enabled, reasoning_effort, created_at, updated_at
+        "SELECT id, workspace_id, provider_id, model, mode, reasoning_enabled, reasoning_effort, title, created_at, updated_at
          FROM agent_sessions WHERE workspace_id = ?",
     )
     .bind(workspace_id)
@@ -46,7 +47,7 @@ where
 /// 按会话 id 读取
 pub async fn get_session(pool: &DbPool, id: &str) -> Result<Option<SessionRow>, sqlx::Error> {
     sqlx::query_as::<_, SessionRow>(
-        "SELECT id, workspace_id, provider_id, model, mode, reasoning_enabled, reasoning_effort, created_at, updated_at
+        "SELECT id, workspace_id, provider_id, model, mode, reasoning_enabled, reasoning_effort, title, created_at, updated_at
          FROM agent_sessions WHERE id = ?",
     )
     .bind(id)
@@ -57,8 +58,8 @@ pub async fn get_session(pool: &DbPool, id: &str) -> Result<Option<SessionRow>, 
 /// 插入会话
 pub async fn insert_session(pool: &DbPool, row: &SessionRow) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO agent_sessions (id, workspace_id, provider_id, model, mode, reasoning_enabled, reasoning_effort, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO agent_sessions (id, workspace_id, provider_id, model, mode, reasoning_enabled, reasoning_effort, title, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&row.id)
     .bind(&row.workspace_id)
@@ -67,6 +68,7 @@ pub async fn insert_session(pool: &DbPool, row: &SessionRow) -> Result<(), sqlx:
     .bind(&row.mode)
     .bind(row.reasoning_enabled)
     .bind(&row.reasoning_effort)
+    .bind(&row.title)
     .bind(row.created_at)
     .bind(row.updated_at)
     .execute(pool)
@@ -77,8 +79,8 @@ pub async fn insert_session(pool: &DbPool, row: &SessionRow) -> Result<(), sqlx:
 /// 按工作区插入会话；已存在时保持原行
 pub async fn insert_session_if_absent(pool: &DbPool, row: &SessionRow) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO agent_sessions (id, workspace_id, provider_id, model, mode, reasoning_enabled, reasoning_effort, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO agent_sessions (id, workspace_id, provider_id, model, mode, reasoning_enabled, reasoning_effort, title, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(workspace_id) DO NOTHING",
     )
     .bind(&row.id)
@@ -88,6 +90,7 @@ pub async fn insert_session_if_absent(pool: &DbPool, row: &SessionRow) -> Result
     .bind(&row.mode)
     .bind(row.reasoning_enabled)
     .bind(&row.reasoning_effort)
+    .bind(&row.title)
     .bind(row.created_at)
     .bind(row.updated_at)
     .execute(pool)
@@ -122,6 +125,26 @@ pub async fn update_session_prefs(
     .bind(if prefs.reasoning_enabled { 1 } else { 0 })
     .bind(prefs.reasoning_effort)
     .bind(prefs.updated_at)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 写入会话页头标题
+pub async fn update_session_title(
+    pool: &DbPool,
+    id: &str,
+    title: &str,
+    updated_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE agent_sessions
+         SET title = ?, updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(title)
+    .bind(updated_at)
     .bind(id)
     .execute(pool)
     .await?;

@@ -101,6 +101,7 @@ describe('useAgentChat', () => {
       lastTurn: 0,
       pendingApproval: null,
       pendingQuestion: null,
+      title: null,
     }));
     listAgentItems.mockResolvedValue({ items: [], hasMore: false });
     getAgentUsage.mockResolvedValue({
@@ -176,6 +177,7 @@ describe('useAgentChat', () => {
       expect(finished.startedAt).toEqual(expect.any(Number));
       expect(finished.endedAt).toEqual(expect.any(Number));
     }
+    expect(result.current.sessionTitle).toBeUndefined();
     expect(startAgent).toHaveBeenCalledWith(
       expect.objectContaining({
         providerId: 'deepseek',
@@ -1975,6 +1977,7 @@ describe('useAgentChat', () => {
         lastTurn: 0,
         pendingApproval: null,
         pendingQuestion: null,
+        title: null,
       });
     });
     await waitFor(() => expect(result.current.sessionReady).toBe(true));
@@ -2791,6 +2794,7 @@ describe('useAgentChat', () => {
       lastTurn: 1,
       pendingApproval: null,
       pendingQuestion: null,
+      title: null,
     }));
     listAgentItems.mockResolvedValue({
       items: [
@@ -2901,6 +2905,7 @@ describe('useAgentChat', () => {
       lastTurn: 1,
       pendingApproval: null,
       pendingQuestion: null,
+      title: null,
     }));
     const { result } = await renderChat();
     const assistant = result.current.messages.find((item) => item.role === 'assistant');
@@ -2938,6 +2943,7 @@ describe('useAgentChat', () => {
         },
       },
       pendingQuestion: null,
+      title: null,
     }));
     listAgentItems.mockResolvedValue({
       items: [
@@ -3000,6 +3006,7 @@ describe('useAgentChat', () => {
       activeTurn: 1,
       lastTurn: 1,
       pendingApproval: null,
+      title: null,
       pendingQuestion: {
         callId: 'q1',
         turnId: 1,
@@ -3121,6 +3128,7 @@ describe('useAgentChat', () => {
       activeTurn: 1,
       lastTurn: 1,
       pendingApproval: null,
+      title: null,
       pendingQuestion: {
         callId: 'q1',
         turnId: 1,
@@ -3233,5 +3241,87 @@ describe('useAgentChat', () => {
     expect(result.current.usage?.contextWindow).toBe(128000);
     expect(result.current.usage?.totals.inputTokens).toBe(7);
     expect(getAgentUsage.mock.calls.length).toBe(usageCalls);
+  });
+
+  it('收到标题更新后记下会话标题', async () => {
+    const { result } = await renderChat();
+    expect(result.current.sessionTitle).toBeUndefined();
+    act(() => {
+      emitTest?.({
+        kind: 'titleUpdated',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        title: '整理同步预览',
+      });
+    });
+    expect(result.current.sessionTitle).toBe('整理同步预览');
+  });
+
+  it('重新打开时保留打开期间到达的新标题', async () => {
+    const { result } = await renderChat();
+    let release: ((value: unknown) => void) | undefined;
+    openAgentWorkspace.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    act(() => {
+      result.current.selectWorkspace('chat');
+    });
+    await waitFor(() => expect(result.current.sessionReady).toBe(false));
+    act(() => {
+      emitTest?.({
+        kind: 'titleUpdated',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        title: '整理同步预览',
+      });
+    });
+    expect(result.current.sessionTitle).toBeUndefined();
+    await act(async () => {
+      release?.({
+        id: 's1',
+        workspaceId: 'chat',
+        providerId: 'deepseek',
+        model: 'deepseek-flash',
+        mode: 'execute',
+        reasoningEnabled: true,
+        reasoningEffort: 'high',
+        currentPlan: null,
+        activeTurn: null,
+        lastTurn: 0,
+        pendingApproval: null,
+        pendingQuestion: null,
+        title: null,
+      });
+    });
+    await waitFor(() => expect(result.current.sessionReady).toBe(true));
+    expect(result.current.sessionTitle).toBe('整理同步预览');
+  });
+
+  it('打开失败时保留当前会话标题', async () => {
+    const { result } = await renderChat();
+    await waitFor(() => expect(result.current.sessionReady).toBe(true));
+    act(() => {
+      emitTest?.({
+        kind: 'titleUpdated',
+        sessionId: 's1',
+        agentId: 'main',
+        parentAgentId: null,
+        title: '聊天标题',
+      });
+    });
+    expect(result.current.sessionTitle).toBe('聊天标题');
+    openAgentWorkspace.mockRejectedValueOnce(new Error('工作区不可用'));
+    await act(async () => {
+      result.current.selectWorkspace('other');
+    });
+    await waitFor(() => expect(result.current.openFailed).toBe(true));
+    expect(result.current.sessionReady).toBe(false);
+    expect(result.current.sessionTitle).toBe('聊天标题');
+    expect(result.current.workspaceId).toBe('chat');
   });
 });

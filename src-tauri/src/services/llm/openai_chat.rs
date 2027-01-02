@@ -28,6 +28,66 @@ impl OpenAiChatAdapter {
             api_key: api_key.into(),
         }
     }
+
+    /// 一次非流式短回复：关闭思考，只取第一条助手正文。取消后返回空，不把迟到结果当成功。
+    pub async fn complete_text(
+        &self,
+        model: &str,
+        system: &str,
+        user: &str,
+        max_tokens: u64,
+        cancel: &CancellationToken,
+    ) -> AppResult<Option<String>> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let url = format!("{}/chat/completions", self.base_url);
+        let body = json!({
+            "model": model,
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user },
+            ],
+            "stream": false,
+            "thinking": { "type": "disabled" },
+            "reasoning_effort": "none",
+            "max_tokens": max_tokens,
+        });
+        let send = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send();
+        let response = tokio::select! {
+            _ = cancel.cancelled() => return Ok(None),
+            result = send => result.map_err(AppError::from)?,
+        };
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(AppError::Config(format!("模型请求失败 ({status}): {text}")));
+        }
+        let payload: ChatCompletion = response.json().await.map_err(AppError::from)?;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        payload
+            .choices
+            .into_iter()
+            .find_map(|choice| {
+                choice
+                    .message
+                    .and_then(|message| message.content)
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty())
+            })
+            .map(Some)
+            .ok_or_else(|| AppError::Config("模型没有返回标题".into()))
+    }
 }
 
 #[async_trait]
@@ -446,6 +506,24 @@ fn build_request_body(req: &ModelRequest) -> Value {
     }
 
     body
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletion {
+    #[serde(default)]
+    choices: Vec<ChatCompletionChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionChoice {
+    #[serde(default)]
+    message: Option<ChatCompletionMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionMessage {
+    #[serde(default)]
+    content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -936,6 +1014,36 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert!(body.get("max_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn complete_text_disables_thinking_and_reads_message() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(json!({
+                "stream": false,
+                "thinking": { "type": "disabled" },
+                "reasoning_effort": "none"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{ "message": { "content": "{\"title\":\"整理标题\"}" } }]
+            })))
+            .mount(&server)
+            .await;
+
+        let adapter = OpenAiChatAdapter::new(Client::new(), server.uri(), "sk-test");
+        let text = adapter
+            .complete_text(
+                "deepseek-flash",
+                "sys",
+                "用户消息",
+                64,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text.as_deref(), Some("{\"title\":\"整理标题\"}"));
     }
 
     #[tokio::test]

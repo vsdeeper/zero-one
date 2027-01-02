@@ -104,6 +104,7 @@ describe('useAgentChat M4 交互', () => {
       lastTurn: 0,
       pendingApproval: null,
       pendingQuestion: null,
+      title: null,
     }));
     listAgentItems.mockResolvedValue({ items: [], hasMore: false });
     getAgentUsage.mockResolvedValue({

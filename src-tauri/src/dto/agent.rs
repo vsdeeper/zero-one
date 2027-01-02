@@ -298,6 +298,8 @@ pub struct AgentSessionDto {
     pub mode: RunMode,
     pub reasoning_enabled: bool,
     pub reasoning_effort: Option<String>,
+    /// 页头标题；尚未生成时为空，界面回落聊天或工作区名
+    pub title: Option<String>,
     pub current_plan: Option<PlanDto>,
     /// 当前正在跑的轮次；空闲为 null
     pub active_turn: Option<u32>,
@@ -482,6 +484,13 @@ pub enum AgentEventDto {
         agent_id: String,
         parent_agent_id: Option<String>,
         plan: PlanDto,
+    },
+    #[serde(rename_all = "camelCase")]
+    TitleUpdated {
+        session_id: String,
+        agent_id: String,
+        parent_agent_id: Option<String>,
+        title: String,
     },
     #[serde(rename_all = "camelCase")]
     TextDelta {

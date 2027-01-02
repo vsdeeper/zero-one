@@ -62,6 +62,8 @@ pub async fn pull(
     manager.begin_swap();
     let _swap = SwapGuard { manager };
     reject_if_agent_busy(agent).await?;
+    // 轮次已结束时标题请求仍可能在写库，关池前等它落定
+    agent.wait_for_titles().await;
     // 等正在进行的工作区读写结束，再关池换库，避免写入落到即将被替换的旧库
     let _workspace_lock = workspaces.lock_exclusive().await;
     let result = run_pull(manager, paths, agent).await;
@@ -236,6 +238,7 @@ async fn replace_from_remote(
 
     // 备份期间仍可能启动对话
     reject_if_agent_busy(agent).await?;
+    agent.wait_for_titles().await;
 
     // 释放本地库占用，后续镜像与替换才能在 Windows 上成功
     manager.close().await?;

@@ -162,6 +162,7 @@ export function useAgentChat() {
   const processingSessionRef = useRef<string | undefined>(undefined);
   const subscribedRef = useRef(new Map<string, Promise<void>>());
   const openGenerationRef = useRef(0);
+  const titleEpochRef = useRef(new Map<string, number>());
   const userPrefsDirtyRef = useRef(false);
   const [storeEpoch, setStoreEpoch] = useState(0);
   const activeSessionId = () => processingSessionRef.current || sessionIdRef.current;
@@ -251,7 +252,9 @@ export function useAgentChat() {
   };
   const [workspaceId, setWorkspaceId] = useState<string>();
   const workspaceRef = useRef<string | undefined>(undefined);
+  const [sessionTitle, setSessionTitleState] = useState<string>();
   const [sessionReady, setSessionReadyState] = useState(false);
+  const [openFailed, setOpenFailed] = useState(false);
   const setSessionReady = (value: boolean) => {
     sessionReadyRef.current = value;
     setSessionReadyState(value);
@@ -359,6 +362,7 @@ export function useAgentChat() {
     setExecutingPlanIdState(runtime.executingPlanId);
     setSelectedModelState(runtime.selectedModel);
     setSelectedReasoningState(runtime.selectedReasoning);
+    setSessionTitleState(runtime.title);
   };
 
   const persistUserPrefs = () => {
@@ -458,13 +462,21 @@ export function useAgentChat() {
   const openWorkspace = useCallback(
     async (id?: string, forceReload = false) => {
       const generation = ++openGenerationRef.current;
+      const titleEpochAtStart = new Map(titleEpochRef.current);
       setSessionReady(false);
+      setOpenFailed(false);
       boundSessionRef.current = undefined;
       userPrefsDirtyRef.current = false;
       try {
         const session = await openAgentWorkspace(id);
         if (generation !== openGenerationRef.current) return session.workspaceId;
         const runtime = runtimeOf(session.id);
+        const titleEpochNow = titleEpochRef.current.get(session.id) ?? 0;
+        const titleEpochBefore = titleEpochAtStart.get(session.id) ?? 0;
+        // 打开期间若已收到更新的标题，保留事件结果，避免稍早的快照盖掉
+        if (titleEpochNow <= titleEpochBefore) {
+          runtime.title = session.title?.trim() || undefined;
+        }
         const cached = !forceReload && runtime.loaded;
         if (!cached) {
           persistSessionPrefs(session);
@@ -501,10 +513,12 @@ export function useAgentChat() {
         applyRuntimeToView(runtime);
         boundSessionRef.current = { workspaceId: session.workspaceId, sessionId: session.id };
         setSessionReady(true);
+        setOpenFailed(false);
         return session.workspaceId;
       } catch (error) {
         if (generation === openGenerationRef.current) {
           setSessionReady(false);
+          setOpenFailed(true);
           message.error(toErrorMessage(error));
         }
         return undefined;
@@ -523,6 +537,7 @@ export function useAgentChat() {
 
   const reloadFromStore = useCallback(() => {
     runtimesRef.current.clear();
+    titleEpochRef.current.clear();
     subscribedRef.current.clear();
     setSessionReady(false);
     boundSessionRef.current = undefined;
@@ -837,6 +852,18 @@ export function useAgentChat() {
   };
 
   const handleSessionEvent = (event: AgentEventDto) => {
+    if (event.kind === 'titleUpdated') {
+      const title = event.title.trim();
+      runtimeOf(event.sessionId).title = title || undefined;
+      titleEpochRef.current.set(
+        event.sessionId,
+        (titleEpochRef.current.get(event.sessionId) ?? 0) + 1,
+      );
+      if (viewingCurrent() && sessionReadyRef.current) {
+        setSessionTitleState(title || undefined);
+      }
+      return;
+    }
     if (event.kind === 'planUpdated') {
       if (event.plan.status === 'completed' || event.plan.status === 'discarded') {
         setPlans((current) => current.filter((plan) => plan.id !== event.plan.id));
@@ -1401,7 +1428,9 @@ export function useAgentChat() {
     plans: plans.filter((plan) => plan.workspaceId === workspaceId),
     executingPlanId,
     workspaceId,
+    sessionTitle,
     sessionReady,
+    openFailed,
     selectWorkspace,
     openWorkspace,
     modelOptions,

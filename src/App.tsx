@@ -65,6 +65,11 @@ function AppShell() {
     workspaces.restore(chat.workspaceId);
   }, [chat.sessionReady, chat.workspaceId, workspaces.restore]);
 
+  useEffect(() => {
+    if (!chat.openFailed || !chat.workspaceId) return;
+    workspaces.restore(chat.workspaceId);
+  }, [chat.openFailed, chat.workspaceId, workspaces.restore]);
+
   const selectMenu = (key: MenuKey) => {
     menuPickedRef.current = true;
     setActiveKey(key);
@@ -80,7 +85,12 @@ function AppShell() {
     <AppLayout
       items={MENU_ITEMS}
       activeKey={activeKey}
-      title={activeKey === 'chat' ? (workspaces.selected?.name ?? '工作区') : undefined}
+      title={
+        activeKey === 'chat'
+          ? chat.sessionTitle?.trim() || workspaces.selected?.name || '工作区'
+          : undefined
+      }
+      contentKey={chat.workspaceId}
       siderExtra={
         <WorkspaceList
           workspaces={workspaces.workspaces}

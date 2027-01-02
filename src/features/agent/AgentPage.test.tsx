@@ -157,6 +157,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
       lastTurn: 0,
       pendingApproval: null,
       pendingQuestion: null,
+      title: null,
     }),
     listAgentItems: async () => ({ items: [], hasMore: false }),
     getAgentUsage: async () => ({
@@ -260,7 +261,9 @@ function createChat(overrides: Partial<AgentChatController> = {}): AgentChatCont
     cascaderValue: ['deepseek::deepseek-flash', 'high'],
     setCascaderValue: vi.fn(),
     workspaceId: 'chat',
+    sessionTitle: undefined,
     sessionReady: true,
+    openFailed: false,
     selectWorkspace: vi.fn(),
     openWorkspace: vi.fn(async () => 'chat'),
     send: vi.fn(async () => true),

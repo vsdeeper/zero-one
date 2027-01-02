@@ -13,6 +13,7 @@ export default function AppLayout({
   activeKey,
   title,
   siderExtra,
+  contentKey,
   children,
 }: AppLayoutProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -27,7 +28,7 @@ export default function AppLayout({
         </div>
         <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
       </Layout.Sider>
-      <Layout className={styles.main}>
+      <Layout key={contentKey} className={styles.main}>
         <AppHeader title={activeTitle} />
         {/* 默认 Divider 带上下边距，页头分割线需要贴齐 */}
         <Divider style={{ margin: 0 }} />

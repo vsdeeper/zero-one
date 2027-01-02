@@ -67,7 +67,6 @@ function LoadMoreHarness({ onLoadMore }: { onLoadMore: () => Promise<void> }) {
         await onLoadMore();
         setCurrent(olderMessages);
       }}
-      resetKey="chat"
     />
   );
 }
@@ -81,16 +80,14 @@ describe('MessageArea', () => {
     const scrollTop = vi.fn();
     mockScrollMetrics({ current: 800 }, scrollTop);
 
-    renderWithProviders(
-      <MessageArea messages={messages} onApprove={async () => undefined} resetKey="chat" />,
-    );
+    renderWithProviders(<MessageArea messages={messages} onApprove={async () => undefined} />);
 
     expect(scrollTop).toHaveBeenCalledWith(800);
   });
 
   it('Bubble.List 不再作为内部滚动层', () => {
     const { container } = renderWithProviders(
-      <MessageArea messages={messages} onApprove={async () => undefined} resetKey="chat" />,
+      <MessageArea messages={messages} onApprove={async () => undefined} />,
     );
 
     const list = container.querySelector('.ant-bubble-list');

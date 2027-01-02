@@ -16,6 +16,7 @@
 
 .modeDescription {
   color: var(--app-color-text-tertiary);
+  font-size: var(--app-font-size-sm);
 }
 
 .senderArea .modeTag {
@@ -23,6 +24,7 @@
   align-items: center;
   gap: var(--app-margin-xxs);
   height: var(--app-control-height);
+  font-size: var(--app-font-size);
   border-radius: calc(var(--app-control-height) / 2);
   padding: 0 var(--app-padding-sm) !important;
 }
@@ -32,5 +34,5 @@
 }
 
 .senderArea .modeTag :global(.ant-tag-close-icon:hover) {
-  opacity: 0.85;
+  opacity: 0.8;
 }
